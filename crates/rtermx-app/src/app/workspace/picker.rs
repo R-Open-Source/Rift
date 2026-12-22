@@ -407,6 +407,9 @@ impl RtermxApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let narrow = width < 540.;
+        // The available space excludes the sidebar. The full Ctrl+Shift+K
+        // hint can otherwise crowd out the search input on small windows.
+        let show_details = width > 400.;
         let choices = self.session_choices();
         let search = div()
             .id("session-search-bar")
@@ -446,8 +449,10 @@ impl RtermxApp {
                 p,
                 cx,
             ))
-            .when(self.ui.picker.query.is_empty(), |s| {
-                s.child(keycap(shortcut("K"), p))
+            .when(show_details && self.ui.picker.query.is_empty(), |s| {
+                s.child(
+                    keycap(shortcut("K"), p).debug_selector(|| "session-search-shortcut".into()),
+                )
             })
             .when(!self.ui.picker.query.is_empty(), |s| {
                 s.child(
@@ -622,21 +627,18 @@ impl RtermxApp {
                             )
                         }),
                 )
-                .when(
-                    !choice.detail.is_empty() && (!narrow || width > 400.),
-                    |s| {
-                        s.child(
-                            div()
-                                .min_w(px(0.))
-                                .max_w(gpui::relative(0.45))
-                                .truncate()
-                                .text_ellipsis_middle()
-                                .text_size(px(12.))
-                                .text_color(p.text_muted)
-                                .child(choice.detail),
-                        )
-                    },
-                )
+                .when(!choice.detail.is_empty() && show_details, |s| {
+                    s.child(
+                        div()
+                            .min_w(px(0.))
+                            .max_w(gpui::relative(0.45))
+                            .truncate()
+                            .text_ellipsis_middle()
+                            .text_size(px(12.))
+                            .text_color(p.text_muted)
+                            .child(choice.detail),
+                    )
+                })
                 .when(active, |s| s.child(Icon::Return.draw(15., p.accent)))
                 .when(live && !active, |s| {
                     s.child(Icon::Chevron.draw(14., p.text_muted))

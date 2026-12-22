@@ -888,6 +888,7 @@ fn new_session_search_quick_filter_rename_and_reuse(cx: &mut TestAppContext) {
     click(cx, "btn-new-session");
     shortcut(cx, "t");
     assert!(cx.debug_bounds("session-search").is_some());
+    assert!(cx.debug_bounds("session-search-shortcut").is_some());
     assert!(cx.debug_bounds("terminal-viewport").is_none());
     view.read_with(cx, |app, _| {
         assert_eq!(app.tabs().len(), 1);
@@ -947,8 +948,22 @@ fn new_session_search_quick_filter_rename_and_reuse(cx: &mut TestAppContext) {
     click(cx, "btn-new-session");
     cx.simulate_resize(size(px(500.), px(365.)));
     cx.run_until_parked();
-    let input = cx.debug_bounds("session-search").unwrap();
-    assert!(input.left() > px(170.) && input.right() <= px(500.) && input.size.width > px(100.));
+    let check_search = |cx: &mut VisualTestContext| {
+        let sidebar = cx.debug_bounds("sidebar").unwrap();
+        let input = cx.debug_bounds("session-search").unwrap();
+        assert!(cx.debug_bounds("session-search-shortcut").is_none());
+        assert!(
+            input.left() > sidebar.right()
+                && input.right() <= px(500.)
+                && input.size.width > px(100.),
+            "search {input:?} next to sidebar {sidebar:?}"
+        );
+    };
+    check_search(cx);
+    cx.simulate_input("个人");
+    cx.run_until_parked();
+    check_search(cx);
+    click(cx, "session-clear");
     click(cx, "session-profile-local-default");
     view.read_with(cx, |app, _| {
         assert_eq!(app.tabs().len(), 2);

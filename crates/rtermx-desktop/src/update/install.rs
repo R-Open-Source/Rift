@@ -117,7 +117,7 @@ impl Updater {
     /// Verify in a sibling directory on the same filesystem. No writes to
     /// the running executable or any file inside a running signed bundle.
     pub fn install(&self, update: &Update, progress: &Progress) -> Result<InstalledUpdate> {
-        let location = self.0.as_ref().ok_or("请从打包后的 rtermx 应用中更新")?;
+        let location = self.0.as_ref().ok_or("请从打包后的 rTermX 应用中更新")?;
         progress.check()?;
         let _lock = location.lock(&location.running)?;
         let stage = tempfile::Builder::new()

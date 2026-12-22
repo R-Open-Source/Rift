@@ -8,8 +8,8 @@ use reqwest::{
 use serde::Deserialize;
 use std::{io::Read, time::Duration};
 
-const RELEASES: &str = "https://api.github.com/repos/AyasukaRan/rtermx/releases";
-const WEB: &str = "https://github.com/AyasukaRan/rtermx/releases";
+const RELEASES: &str = "https://api.github.com/repos/Ran-Open-Source/rTermX/releases";
+const WEB: &str = "https://github.com/Ran-Open-Source/rTermX/releases";
 const MAX_METADATA: u64 = 1024 * 1024;
 
 #[derive(Deserialize)]
@@ -70,8 +70,8 @@ fn allowed(url: &Url) -> bool {
         && url.username().is_empty()
         && url.password().is_none()
         && match url.host_str() {
-            Some("github.com") => url.path().starts_with("/AyasukaRan/rtermx/releases/"),
-            Some("api.github.com") => url.path().starts_with("/repos/AyasukaRan/rtermx/releases/"),
+            Some("github.com") => url.path().starts_with("/Ran-Open-Source/rTermX/releases/"),
+            Some("api.github.com") => url.path().starts_with("/repos/Ran-Open-Source/rTermX/releases/"),
             Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com") => true,
             _ => false,
         }

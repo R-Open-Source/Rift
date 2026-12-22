@@ -30,7 +30,7 @@ fn main() {
                     // hold clicks on tab controls while waiting for a titlebar drag.
                     app_owns_titlebar_drag: cfg!(target_os = "macos"),
                     titlebar: Some(TitlebarOptions {
-                        title: Some("rtermx".into()),
+                        title: Some("rTermX".into()),
                         appears_transparent: cfg!(target_os = "macos"),
                         traffic_light_position: cfg!(target_os = "macos")
                             .then(|| gpui::point(px(14.), px(16.))),
@@ -53,7 +53,7 @@ fn main() {
                     })
                     .await
                 {
-                    eprintln!("failed to open rtermx GPUI window: {err:#}");
+                    eprintln!("failed to open rTermX GPUI window: {err:#}");
                     cx.update(|cx| cx.quit());
                 }
             })

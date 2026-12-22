@@ -108,8 +108,8 @@ def package_mac(build, *, stage_update=False, release_asset=False):
         for name, source in LICENSES.items():
             install(source, app / "Resources/Licenses" / name)
         info = dict(
-            CFBundleDisplayName="rtermx", CFBundleExecutable="rtermx",
-            CFBundleIdentifier=BUNDLE_ID, CFBundleName="rtermx",
+            CFBundleDisplayName="rTermX", CFBundleExecutable="rtermx",
+            CFBundleIdentifier=BUNDLE_ID, CFBundleName="rTermX",
             CFBundlePackageType="APPL", CFBundleShortVersionString=VERSION,
             CFBundleVersion="1", NSHighResolutionCapable=True,
         )

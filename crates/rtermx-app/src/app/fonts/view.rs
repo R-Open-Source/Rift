@@ -270,7 +270,7 @@ impl RtermxApp {
                                         s.child(icon_button(
                                             format!("remove-font-{i}"),
                                             Icon::Trash,
-                                            "从 rtermx 移除字体副本",
+                                            "从 rTermX 移除字体副本",
                                             p,
                                             cx.listener(move |app, _, _, cx| {
                                                 app.font_job(Job::Remove(family.clone()), cx)

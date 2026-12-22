@@ -1741,7 +1741,7 @@ impl RtermxApp {
                 div()
                     .flex()
                     .items_center()
-                    .child(div().text_color(p.success).child("rtermx "))
+                    .child(div().text_color(p.success).child("rTermX "))
                     .child(div().text_color(p.accent).child("~ $ "))
                     .child("echo '你好，世界'"),
             )

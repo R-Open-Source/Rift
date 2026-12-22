@@ -29,7 +29,7 @@ impl ProtocolKind {
 
     pub const fn display_name(self) -> &'static str {
         match self {
-            Self::LocalTerminal => "Local Terminal",
+            Self::LocalTerminal => "本地终端",
             Self::Ssh => "SSH",
             Self::Sftp => "SFTP",
             Self::Smb => "SMB",
@@ -39,7 +39,7 @@ impl ProtocolKind {
 
     pub const fn short_label(self) -> &'static str {
         match self {
-            Self::LocalTerminal => "LOCAL",
+            Self::LocalTerminal => "本地",
             Self::Ssh => "SSH",
             Self::Sftp => "SFTP",
             Self::Smb => "SMB",
@@ -72,22 +72,6 @@ impl ProtocolKind {
 
     pub const fn supports_filesystem(self) -> bool {
         matches!(self, Self::Sftp | Self::Smb | Self::S3)
-    }
-
-    /// Returns true if this protocol is delivered as an on-demand plugin rather than compiled
-    /// into the lightweight core binary.
-    pub const fn is_plugin_protocol(self) -> bool {
-        matches!(self, Self::Sftp | Self::Smb | Self::S3)
-    }
-
-    /// Returns the official plugin package identifier for plugin-managed protocols.
-    pub const fn official_plugin_id(self) -> Option<&'static str> {
-        match self {
-            Self::Sftp => Some("rtermx-plugin-sftp"),
-            Self::Smb => Some("rtermx-plugin-smb"),
-            Self::S3 => Some("rtermx-plugin-s3"),
-            Self::LocalTerminal | Self::Ssh => None,
-        }
     }
 
     pub fn from_scheme(scheme: &str) -> Option<Self> {
@@ -158,6 +142,10 @@ pub struct SshConfig {
     pub auth: SshAuth,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jump_host: Option<String>,
+    /// A link to another saved SSH profile. Resolve it at connect time so
+    /// changing the gateway does not require editing every destination.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jump_profile_id: Option<String>,
     #[serde(default = "default_keepalive")]
     pub keepalive_secs: u16,
     /// Optional per-profile terminal target override (Embedded vs external terminal like Ghostty).
@@ -173,6 +161,7 @@ impl Default for SshConfig {
             username: default_username(),
             auth: SshAuth::Agent,
             jump_host: None,
+            jump_profile_id: None,
             keepalive_secs: default_keepalive(),
             terminal_target: None,
         }
@@ -252,6 +241,25 @@ pub struct S3Config {
     pub use_tls: bool,
 }
 
+impl S3Config {
+    /// An IP literal cannot have a bucket subdomain. Resolve this at runtime
+    /// so old bookmarks keep both their stored preferences and vault identity.
+    pub fn endpoint_requires_path_style(endpoint: &str) -> bool {
+        parse_http_host_port(endpoint.trim()).is_some_and(|(host, _)| {
+            host.parse::<std::net::IpAddr>().is_ok()
+                || host.trim_end_matches('.').eq_ignore_ascii_case("localhost")
+        })
+    }
+
+    pub fn uses_path_style(&self) -> bool {
+        self.force_path_style
+            || self
+                .endpoint
+                .as_deref()
+                .is_some_and(Self::endpoint_requires_path_style)
+    }
+}
+
 impl Default for S3Config {
     fn default() -> Self {
         Self {
@@ -295,9 +303,7 @@ impl ConnectionConfig {
                 if let Some(shell) = &cfg.shell
                     && shell.trim().is_empty()
                 {
-                    return Err(CoreError::Validation(
-                        "local terminal shell override cannot be blank".into(),
-                    ));
+                    return Err(CoreError::Validation("指定的本地 Shell 不能为空".into()));
                 }
                 if let Some(target) = &cfg.terminal_target {
                     target.validate()?;
@@ -309,21 +315,15 @@ impl ConnectionConfig {
                 validate_port(cfg.port, "SSH")?;
                 validate_ssh_username(&cfg.username, "SSH")?;
                 validate_ssh_auth(&cfg.auth)?;
+                if let Some(id) = &cfg.jump_profile_id {
+                    validate_non_empty(id, "跳板机连接")?;
+                    if cfg.jump_host.is_some() {
+                        return Err(CoreError::Validation("只能选择一种跳板机来源".into()));
+                    }
+                }
                 if let Some(jump) = &cfg.jump_host {
-                    let trimmed = jump.trim();
-                    if trimmed.is_empty() {
-                        return Err(CoreError::Validation(
-                            "SSH jump host cannot be blank when specified".into(),
-                        ));
-                    }
-                    if trimmed.starts_with('-')
-                        || trimmed.contains(char::is_whitespace)
-                        || trimmed.chars().any(char::is_control)
-                    {
-                        return Err(CoreError::Validation(format!(
-                            "SSH jump host '{trimmed}' contains invalid characters or leading '-'"
-                        )));
-                    }
+                    let mut seen = std::collections::HashSet::from([ssh_endpoint(cfg)]);
+                    validate_jumps(jump, &mut seen)?;
                 }
                 if let Some(target) = &cfg.terminal_target {
                     target.validate()?;
@@ -336,63 +336,72 @@ impl ConnectionConfig {
                 validate_ssh_username(&cfg.username, "SFTP")?;
                 validate_ssh_auth(&cfg.auth)?;
                 if cfg.remote_path.trim().is_empty() {
-                    return Err(CoreError::Validation(
-                        "SFTP remote path cannot be empty".into(),
-                    ));
+                    return Err(CoreError::Validation("SFTP 远程路径不能为空".into()));
                 }
                 Ok(())
             }
             Self::Smb(cfg) => {
                 validate_host(&cfg.host, "SMB")?;
                 validate_port(cfg.port, "SMB")?;
-                validate_non_empty(&cfg.share, "SMB share name")?;
+                if cfg
+                    .username
+                    .as_deref()
+                    .is_some_and(|u| u.contains(':') || u.chars().any(char::is_control))
+                {
+                    return Err(CoreError::Validation(
+                        "SMB 用户名不能包含密码或控制字符".into(),
+                    ));
+                }
+                validate_non_empty(&cfg.share, "SMB 共享名称")?;
                 if cfg.share.contains('/')
                     || cfg.share.contains('\\')
                     || cfg.share.chars().any(char::is_control)
                 {
                     return Err(CoreError::Validation(
-                        "SMB share name must not contain path separators or control characters"
-                            .into(),
+                        "SMB 共享名称不能包含路径分隔符或控制字符".into(),
                     ));
                 }
                 Ok(())
             }
             Self::S3(cfg) => {
-                validate_non_empty(&cfg.bucket, "S3 bucket")?;
-                validate_non_empty(&cfg.region, "S3 region")?;
+                validate_non_empty(&cfg.bucket, "S3 存储桶")?;
+                validate_non_empty(&cfg.region, "S3 区域")?;
                 if cfg.bucket.contains('/')
                     || cfg.bucket.contains(char::is_whitespace)
                     || cfg.bucket.chars().any(char::is_control)
                 {
                     return Err(CoreError::Validation(
-                        "S3 bucket name must not contain spaces, control chars, or '/'".into(),
+                        "S3 存储桶名称不能包含空格、控制字符或“/”".into(),
                     ));
                 }
                 if let Some(endpoint) = &cfg.endpoint {
                     let trimmed = endpoint.trim();
                     if trimmed.is_empty() {
-                        return Err(CoreError::Validation(
-                            "S3 endpoint cannot be blank when specified".into(),
-                        ));
+                        return Err(CoreError::Validation("指定的 S3 服务地址不能为空".into()));
                     }
                     if trimmed.contains(char::is_whitespace)
                         || trimmed.chars().any(char::is_control)
                     {
                         return Err(CoreError::Validation(
-                            "S3 endpoint must not contain whitespace or control characters".into(),
+                            "S3 服务地址不能包含空白或控制字符".into(),
                         ));
                     }
                     if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
                         return Err(CoreError::Validation(
-                            "S3 endpoint must start with 'https://' or 'http://'".into(),
+                            "S3 服务地址必须以 https:// 或 http:// 开头".into(),
+                        ));
+                    }
+                    if trimmed.contains(['@', '?', '#']) {
+                        return Err(CoreError::Validation(
+                            "S3 服务地址不能包含凭据、查询或片段".into(),
                         ));
                     }
                     let Some((host, _port)) = parse_http_host_port(trimmed) else {
                         return Err(CoreError::Validation(format!(
-                            "S3 endpoint '{trimmed}' has an invalid host or port"
+                            "S3 服务地址“{trimmed}”的主机或端口无效"
                         )));
                     };
-                    validate_host(&host, "S3 endpoint")?;
+                    validate_host(&host, "S3 服务地址")?;
                 }
                 Ok(())
             }
@@ -403,7 +412,7 @@ impl ConnectionConfig {
     pub fn endpoint_summary(&self) -> String {
         match self {
             Self::LocalTerminal(cfg) => {
-                let shell = cfg.shell.as_deref().unwrap_or("default shell");
+                let shell = cfg.shell.as_deref().unwrap_or("系统默认 Shell");
                 match &cfg.working_dir {
                     Some(dir) => format!("{shell} ({})", dir.display()),
                     None => shell.to_string(),
@@ -510,6 +519,18 @@ impl ConnectionProfile {
         self.config.endpoint_summary()
     }
 
+    /// Use the same label for older starter profiles without rewriting saved names.
+    pub fn display_name(&self) -> &str {
+        if self.id == "local-default"
+            && self.kind() == ProtocolKind::LocalTerminal
+            && matches!(self.name.as_str(), "Local Shell" | "本地终端" | "本机")
+        {
+            "本机终端"
+        } else {
+            &self.name
+        }
+    }
+
     /// Returns this profile's explicit terminal target override, if any.
     pub fn terminal_target(&self) -> Option<&TerminalTarget> {
         match &self.config {
@@ -520,8 +541,8 @@ impl ConnectionProfile {
     }
 
     pub fn validate(&self) -> Result<(), CoreError> {
-        validate_non_empty(&self.id, "profile id")?;
-        validate_non_empty(&self.name, "profile name")?;
+        validate_non_empty(&self.id, "连接标识")?;
+        validate_non_empty(&self.name, "连接名称")?;
         self.config.validate()
     }
 }
@@ -537,13 +558,13 @@ impl ConnectionProfile {
 pub fn parse_quick_uri(raw: &str) -> Result<ConnectionProfile, CoreError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(CoreError::InvalidUri("URI cannot be empty".into()));
+        return Err(CoreError::InvalidUri("连接地址不能为空".into()));
     }
     let (scheme, rest) = trimmed
         .split_once("://")
-        .ok_or_else(|| CoreError::InvalidUri("expected '<scheme>://...' format".into()))?;
+        .ok_or_else(|| CoreError::InvalidUri("连接地址格式应为“协议://...”".into()))?;
     let kind = ProtocolKind::from_scheme(scheme)
-        .ok_or_else(|| CoreError::InvalidUri(format!("unsupported protocol scheme '{scheme}'")))?;
+        .ok_or_else(|| CoreError::InvalidUri(format!("不支持“{scheme}”协议")))?;
 
     let (config, name) = match kind {
         ProtocolKind::LocalTerminal => {
@@ -555,8 +576,8 @@ pub fn parse_quick_uri(raw: &str) -> Result<ConnectionProfile, CoreError> {
             };
             let terminal_target = parse_terminal_query(query_part);
             let name = match &working_dir {
-                Some(dir) => format!("Local ({})", dir.display()),
-                None => "Local Terminal".to_string(),
+                Some(dir) => format!("本地（{}）", dir.display()),
+                None => "本地终端".to_string(),
             };
             (
                 ConnectionConfig::LocalTerminal(LocalTerminalConfig {
@@ -572,7 +593,7 @@ pub fn parse_quick_uri(raw: &str) -> Result<ConnectionProfile, CoreError> {
             let (authority, path) = split_authority_and_path(base_part);
             if !path.is_empty() && path != "/" {
                 return Err(CoreError::InvalidUri(
-                    "SSH URI must not include a file path; use sftp:// for remote paths".into(),
+                    "SSH 连接地址不能包含文件路径；访问远程路径请使用 sftp://".into(),
                 ));
             }
             let (user, host, port) = parse_authority(authority, 22)?;
@@ -623,7 +644,7 @@ pub fn parse_quick_uri(raw: &str) -> Result<ConnectionProfile, CoreError> {
             };
             if share.is_empty() {
                 return Err(CoreError::InvalidUri(
-                    "SMB URI must include a share name (smb://host/share)".into(),
+                    "SMB 连接地址必须包含共享名称，例如 smb://主机/共享".into(),
                 ));
             }
             let name = format!("SMB {host}/{share}");
@@ -650,7 +671,7 @@ pub fn parse_quick_uri(raw: &str) -> Result<ConnectionProfile, CoreError> {
             };
             if bucket.is_empty() {
                 return Err(CoreError::InvalidUri(
-                    "S3 URI must include a bucket name (s3://bucket/prefix)".into(),
+                    "S3 连接地址必须包含存储桶名称，例如 s3://存储桶/前缀".into(),
                 ));
             }
             let mut region = default_s3_region();
@@ -698,7 +719,7 @@ pub fn parse_quick_uri(raw: &str) -> Result<ConnectionProfile, CoreError> {
 
 fn validate_non_empty(value: &str, field: &str) -> Result<(), CoreError> {
     if value.trim().is_empty() {
-        return Err(CoreError::Validation(format!("{field} cannot be empty")));
+        return Err(CoreError::Validation(format!("{field}不能为空")));
     }
     Ok(())
 }
@@ -706,13 +727,11 @@ fn validate_non_empty(value: &str, field: &str) -> Result<(), CoreError> {
 fn validate_host(host: &str, proto: &str) -> Result<(), CoreError> {
     let trimmed = host.trim();
     if trimmed.is_empty() {
-        return Err(CoreError::Validation(format!(
-            "{proto} host cannot be empty"
-        )));
+        return Err(CoreError::Validation(format!("{proto} 主机不能为空")));
     }
     if trimmed.starts_with('-') {
         return Err(CoreError::Validation(format!(
-            "{proto} host '{trimmed}' cannot start with '-'"
+            "{proto} 主机“{trimmed}”不能以“-”开头"
         )));
     }
     if trimmed.contains(char::is_whitespace)
@@ -720,25 +739,26 @@ fn validate_host(host: &str, proto: &str) -> Result<(), CoreError> {
         || trimmed.chars().any(char::is_control)
     {
         return Err(CoreError::Validation(format!(
-            "{proto} host '{trimmed}' contains invalid characters"
+            "{proto} 主机“{trimmed}”包含无效字符"
         )));
     }
     Ok(())
 }
 
-fn validate_ssh_username(username: &str, proto: &str) -> Result<(), CoreError> {
+pub(crate) fn validate_ssh_username(username: &str, proto: &str) -> Result<(), CoreError> {
     let trimmed = username.trim();
     if trimmed.is_empty() {
-        return Err(CoreError::Validation(format!(
-            "{proto} username cannot be empty"
-        )));
+        return Err(CoreError::Validation(format!("{proto} 用户名不能为空")));
+    }
+    if trimmed.contains(':') {
+        return Err(CoreError::Validation(format!("{proto} 用户名不能包含密码")));
     }
     if trimmed.starts_with('-')
         || trimmed.contains(char::is_whitespace)
         || trimmed.chars().any(char::is_control)
     {
         return Err(CoreError::Validation(format!(
-            "{proto} username '{trimmed}' contains invalid characters or leading '-'"
+            "{proto} 用户名“{trimmed}”包含无效字符或以“-”开头"
         )));
     }
     Ok(())
@@ -747,8 +767,79 @@ fn validate_ssh_username(username: &str, proto: &str) -> Result<(), CoreError> {
 fn validate_port(port: u16, proto: &str) -> Result<(), CoreError> {
     if port == 0 {
         return Err(CoreError::Validation(format!(
-            "{proto} port must be between 1 and 65535"
+            "{proto} 端口必须在 1 到 65535 之间"
         )));
+    }
+    Ok(())
+}
+
+fn endpoint_key(host: &str, port: u16) -> (String, u16) {
+    let name = host.trim().trim_matches(['[', ']']);
+    let name = name.parse::<std::net::IpAddr>().map_or_else(
+        |_| name.trim_end_matches('.').to_ascii_lowercase(),
+        |ip| ip.to_string(),
+    );
+    (name, port)
+}
+
+pub(crate) fn ssh_endpoint(cfg: &SshConfig) -> (String, u16) {
+    endpoint_key(&cfg.host, cfg.port)
+}
+
+/// Validate the literal ProxyJump form without interpreting SSH config
+/// aliases or exposing the input (which might contain an accidental password).
+pub(crate) fn validate_jumps(
+    value: &str,
+    seen: &mut std::collections::HashSet<(String, u16)>,
+) -> Result<(), CoreError> {
+    let invalid =
+        || CoreError::Validation("跳板机格式应为 [用户名@]主机[:端口]，多跳用逗号分隔".into());
+    for entry in value.trim().split(',') {
+        let name = |s: &str| {
+            !s.is_empty()
+                && !s.starts_with('-')
+                && s.chars().all(|c| c.is_alphanumeric() || "._-".contains(c))
+        };
+        let authority = if let Some((user, host)) = entry.split_once('@') {
+            if !name(user) {
+                return Err(invalid());
+            }
+            host
+        } else {
+            entry
+        };
+        let (host, port) = if let Some(ip) = authority.strip_prefix('[') {
+            let (ip, rest) = ip.split_once(']').ok_or_else(invalid)?;
+            ip.parse::<std::net::Ipv6Addr>().map_err(|_| invalid())?;
+            (
+                ip,
+                if rest.is_empty() {
+                    None
+                } else {
+                    Some(rest.strip_prefix(':').ok_or_else(invalid)?)
+                },
+            )
+        } else {
+            let (host, port) = authority
+                .split_once(':')
+                .map_or((authority, None), |(h, p)| (h, Some(p)));
+            if !name(host) || host.eq_ignore_ascii_case("none") {
+                return Err(invalid());
+            }
+            (host, port)
+        };
+        let port = match port {
+            Some(s) if s.bytes().all(|c| c.is_ascii_digit()) => s
+                .parse::<u16>()
+                .ok()
+                .filter(|n| *n != 0)
+                .ok_or_else(invalid)?,
+            Some(_) => return Err(invalid()),
+            None => 22,
+        };
+        if !seen.insert(endpoint_key(host, port)) {
+            return Err(CoreError::Validation("跳板路径重复或指向了目标主机".into()));
+        }
     }
     Ok(())
 }
@@ -758,14 +849,12 @@ fn validate_ssh_auth(auth: &SshAuth) -> Result<(), CoreError> {
         SshAuth::Agent => Ok(()),
         SshAuth::PrivateKey { key_path, .. } => {
             if key_path.as_os_str().is_empty() {
-                return Err(CoreError::Validation(
-                    "SSH private key path cannot be empty".into(),
-                ));
+                return Err(CoreError::Validation("SSH 私钥路径不能为空".into()));
             }
             Ok(())
         }
         SshAuth::PasswordRef { keyring_account } => {
-            validate_non_empty(keyring_account, "keyring account")
+            validate_non_empty(keyring_account, "钥匙串账号")
         }
     }
 }
@@ -806,14 +895,17 @@ fn parse_authority(
     default_port: u16,
 ) -> Result<(Option<String>, String, u16), CoreError> {
     if authority.is_empty() {
-        return Err(CoreError::InvalidUri("missing host in URI".into()));
+        return Err(CoreError::InvalidUri("连接地址缺少主机".into()));
     }
     let (user, host_port) = match authority.rsplit_once('@') {
         Some((u, hp)) => {
-            if u.trim().is_empty() {
+            if u.contains(':') {
                 return Err(CoreError::InvalidUri(
-                    "username before '@' cannot be empty".into(),
+                    "请勿在地址中填写密码，请在连接时输入".into(),
                 ));
+            }
+            if u.trim().is_empty() {
+                return Err(CoreError::InvalidUri("“@”前的用户名不能为空".into()));
             }
             (Some(u.to_string()), hp)
         }
@@ -824,9 +916,9 @@ fn parse_authority(
         // IPv6 literal: [::1] or [::1]:2222
         let (addr, tail) = rest
             .split_once(']')
-            .ok_or_else(|| CoreError::InvalidUri("unclosed IPv6 bracket in host".into()))?;
+            .ok_or_else(|| CoreError::InvalidUri("IPv6 地址的方括号未闭合".into()))?;
         if addr.is_empty() {
-            return Err(CoreError::InvalidUri("empty IPv6 address".into()));
+            return Err(CoreError::InvalidUri("IPv6 地址不能为空".into()));
         }
         let port = if tail.is_empty() {
             default_port
@@ -834,18 +926,18 @@ fn parse_authority(
             parse_port(port_str)?
         } else {
             return Err(CoreError::InvalidUri(format!(
-                "unexpected characters after IPv6 address: '{tail}'"
+                "IPv6 地址后存在无效字符：“{tail}”"
             )));
         };
         (addr.to_string(), port)
     } else if let Some((h, p)) = host_port.rsplit_once(':') {
         if h.contains(':') {
             return Err(CoreError::InvalidUri(
-                "IPv6 addresses must be enclosed in brackets, e.g. [::1]:22".into(),
+                "IPv6 地址必须使用方括号，例如 [::1]:22".into(),
             ));
         }
         if h.is_empty() {
-            return Err(CoreError::InvalidUri("missing host before ':'".into()));
+            return Err(CoreError::InvalidUri("“:”前缺少主机".into()));
         }
         (h.to_string(), parse_port(p)?)
     } else {
@@ -853,7 +945,7 @@ fn parse_authority(
     };
 
     if host.is_empty() {
-        return Err(CoreError::InvalidUri("missing host in URI".into()));
+        return Err(CoreError::InvalidUri("连接地址缺少主机".into()));
     }
     Ok((user, host, port))
 }
@@ -861,9 +953,9 @@ fn parse_authority(
 fn parse_port(raw: &str) -> Result<u16, CoreError> {
     let port: u16 = raw
         .parse()
-        .map_err(|_| CoreError::InvalidUri(format!("invalid port '{raw}'")))?;
+        .map_err(|_| CoreError::InvalidUri(format!("端口“{raw}”无效")))?;
     if port == 0 {
-        return Err(CoreError::InvalidUri("port cannot be 0".into()));
+        return Err(CoreError::InvalidUri("端口不能为 0".into()));
     }
     Ok(port)
 }
@@ -949,7 +1041,7 @@ mod tests {
     fn quick_uri_parses_all_five_protocols() {
         let local = parse_quick_uri("local:///tmp").unwrap();
         assert_eq!(local.kind(), ProtocolKind::LocalTerminal);
-        assert_eq!(local.endpoint_summary(), "default shell (/tmp)");
+        assert_eq!(local.endpoint_summary(), "系统默认 Shell (/tmp)");
 
         let ssh = parse_quick_uri("ssh://alice@10.0.0.5:2222").unwrap();
         assert_eq!(ssh.kind(), ProtocolKind::Ssh);
@@ -983,6 +1075,42 @@ mod tests {
             Some(("minio.local".to_string(), 9000))
         );
         assert!(s3.endpoint_summary().contains("s3://backups/2026"));
+    }
+
+    #[test]
+    fn s3_ip_endpoints_are_path_style_even_in_old_profiles() {
+        for endpoint in [
+            "http://10.0.0.8",
+            "http://10.0.0.8:80",
+            "https://127.0.0.1:9000/",
+            "http://[::1]:9000",
+            "https://[2001:db8::1]",
+            "http://localhost:9000",
+            "http://LOCALHOST./",
+            "https://192.0.2.3/storage",
+        ] {
+            let profile =
+                parse_quick_uri(&format!("s3://demo-bucket?endpoint={endpoint}")).unwrap();
+            let ConnectionConfig::S3(config) = profile.config else {
+                unreachable!()
+            };
+            assert!(!config.force_path_style);
+            assert!(config.uses_path_style(), "{endpoint}");
+        }
+        for endpoint in [
+            None,
+            Some("https://store.example.net"),
+            Some("https://10.0.0.1.example.com:9000"),
+            Some("https://localhost.example.net"),
+        ] {
+            let mut config = S3Config {
+                endpoint: endpoint.map(String::from),
+                ..Default::default()
+            };
+            assert!(!config.uses_path_style());
+            config.force_path_style = true;
+            assert!(config.uses_path_style());
+        }
     }
 
     #[test]
@@ -1089,7 +1217,7 @@ mod tests {
     }
 
     #[test]
-    fn quick_uri_supports_terminal_query_and_plugin_protocol_metadata() {
+    fn quick_uri_supports_terminal_query_and_filesystem_capabilities() {
         let local_ghostty = parse_quick_uri("local:///tmp?terminal=ghostty").unwrap();
         assert_eq!(
             local_ghostty.terminal_target(),
@@ -1108,22 +1236,61 @@ mod tests {
             Some(&TerminalTarget::Embedded)
         );
 
-        assert!(!ProtocolKind::LocalTerminal.is_plugin_protocol());
-        assert!(!ProtocolKind::Ssh.is_plugin_protocol());
-        assert!(ProtocolKind::Sftp.is_plugin_protocol());
-        assert!(ProtocolKind::Smb.is_plugin_protocol());
-        assert!(ProtocolKind::S3.is_plugin_protocol());
-        assert_eq!(
-            ProtocolKind::Sftp.official_plugin_id(),
-            Some("rtermx-plugin-sftp")
-        );
-        assert_eq!(
-            ProtocolKind::Smb.official_plugin_id(),
-            Some("rtermx-plugin-smb")
-        );
-        assert_eq!(
-            ProtocolKind::S3.official_plugin_id(),
-            Some("rtermx-plugin-s3")
+        assert!(!ProtocolKind::LocalTerminal.supports_filesystem());
+        assert!(!ProtocolKind::Ssh.supports_filesystem());
+        for kind in [ProtocolKind::Sftp, ProtocolKind::Smb, ProtocolKind::S3] {
+            assert!(kind.supports_filesystem());
+        }
+    }
+}
+
+#[cfg(test)]
+mod jump_tests {
+    use super::*;
+    #[test]
+    fn manual_jumps_accept_chains_and_reject_malformed_or_ambiguous_input() {
+        let check = |jump: &str| {
+            ConnectionConfig::Ssh(SshConfig {
+                host: "target.example".into(),
+                username: "ops".into(),
+                jump_host: Some(jump.into()),
+                ..Default::default()
+            })
+            .validate()
+        };
+        for s in [
+            "relay",
+            "dev@relay:2200",
+            "dev@relay,root@[::1]:2222",
+            "[2001:db8::1]",
+        ] {
+            assert!(check(s).is_ok(), "{s}");
+        }
+        for s in [
+            "-p22",
+            "ops:secret@jump",
+            "host:65536",
+            "jump:0",
+            "jump:-2",
+            "one,,two",
+            "foo;bar",
+            "ssh://user@host",
+            "foo@bar@baz",
+            "a,b,a",
+            "target.example:22",
+            "target.example.",
+            "[::1],[0:0:0:0:0:0:0:1]",
+            "none",
+            "a\nb",
+            "[bad]",
+        ] {
+            assert!(check(s).is_err(), "{s}");
+        }
+        assert!(
+            !check("ops:secret@jump")
+                .unwrap_err()
+                .to_string()
+                .contains("secret")
         );
     }
 }

@@ -4,31 +4,38 @@
 //! - Local PTY spawning via `portable-pty` ([`LocalPtySession`], [`LocalPtyShellProvider`])
 //! - Auto-detection & detached launching of custom external terminals such as **Ghostty**,
 //!   WezTerm, Alacritty, Kitty, iTerm2, macOS Terminal, and Windows Terminal
-//! - Out-of-process NDJSON JSON-RPC plugin execution ([`ProcessRemoteFs`],
-//!   [`ProcessPluginProvider`]) and lightweight `file://` / `https://` on-demand downloading
+//! - Built-in file connections with per-endpoint system credentials.
 
+#[cfg(unix)]
+pub mod control;
+mod credentials;
+mod recycle;
+pub use recycle::{TRASH_LABEL, move_to_trash};
+pub mod remote_edit;
+mod ssh;
+pub use credentials::{CredentialVault, LoginKey, STORE_NAME};
+pub use ssh::keys::{generate_key, public_companion, read_public_key};
+pub use ssh::{SshLink, SshOptions, SshPrompt, change_forward, handle_askpass};
 mod external_terminal;
-mod plugin_host;
 mod pty;
+mod storage;
+pub mod update;
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use rtermx_plugins::PluginManager;
 use rtermx_protocols::ProtocolRegistry;
 
 pub use external_terminal::{
     DetectedTerminal, SystemTerminalLauncher, TerminalLauncher, detect_installed_terminals,
     launch_profile_in_terminal,
 };
-pub use plugin_host::{DesktopPluginDownloader, ProcessPluginProvider, ProcessRemoteFs};
 pub use pty::{LocalPtySession, LocalPtyShellProvider};
+pub use storage::open_saved_storage;
 
-/// Builds a [`ProtocolRegistry`] wired with desktop Local PTY support and dynamic out-of-process
-/// plugin loading (for SFTP, SMB, S3, and third-party plugins).
-pub fn build_desktop_registry(plugin_manager: Arc<Mutex<PluginManager>>) -> ProtocolRegistry {
+/// Attach the local PTY to the built-in file protocols.
+pub fn build_desktop_registry() -> ProtocolRegistry {
     let mut registry = ProtocolRegistry::new();
     registry.register_shell_provider(Arc::new(LocalPtyShellProvider));
-    registry.register_remote_fs_provider(Arc::new(ProcessPluginProvider::new(plugin_manager)));
     registry
 }
 
@@ -44,7 +51,6 @@ mod tests {
         ConnectionConfig, ConnectionProfile, LaunchSpec, LocalTerminalConfig, ProtocolError,
         ShellSession, SshConfig, TerminalSize, TerminalSnapshot, builtin_terminal_presets_for_os,
     };
-    use rtermx_plugins::PluginDownloader;
     use rtermx_terminal::WakeCallback;
 
     use super::*;
@@ -193,13 +199,6 @@ mod tests {
         assert!(ssh_spec.args.contains(&"ssh".to_string()));
         assert!(ssh_spec.args.contains(&"ops@10.0.0.10".to_string()));
         assert_eq!(launcher.specs.lock().unwrap().len(), 2);
-    }
-
-    #[test]
-    fn desktop_downloader_rejects_insecure_http_urls() {
-        let dl = DesktopPluginDownloader;
-        assert!(dl.download("http://example.com/plugin").is_err());
-        assert!(dl.download("ftp://example.com/plugin").is_err());
     }
 
     #[test]

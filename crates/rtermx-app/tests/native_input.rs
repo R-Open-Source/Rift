@@ -1,0 +1,263 @@
+use gpui::{EntityInputHandler, Focusable, TestAppContext};
+use rtermx_app::{FocusedTarget, RtermxApp};
+use rtermx_core::{ProfileStore, ProtocolKind};
+
+#[gpui::test]
+fn native_ime_composition_and_utf16_selection_replace_only_marked_text(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(|_, cx| RtermxApp::new(ProfileStore::new_in_memory(), cx));
+    view.update_in(cx, |app, window, cx| {
+        app.open_new_profile_modal(Some(ProtocolKind::Ssh));
+        app.set_focused_target(FocusedTarget::ProfileName);
+        window.focus(&app.focus_handle(cx), cx);
+        app.replace_text_in_range(None, "A🙂Z", window, cx);
+        app.set_selected_text_range(1..3, window, cx);
+        app.replace_and_mark_text_in_range(None, "zhong", Some(5..5), window, cx);
+        assert_eq!(app.draft_mut().name, "AzhongZ");
+        assert_eq!(app.marked_text_range(window, cx), Some(1..6));
+        app.replace_and_mark_text_in_range(None, "中文", Some(2..2), window, cx);
+        assert_eq!(app.draft_mut().name, "A中文Z");
+        assert_eq!(app.marked_text_range(window, cx), Some(1..3));
+        app.replace_text_in_range(None, "中文", window, cx);
+        assert_eq!(app.draft_mut().name, "A中文Z");
+        assert_eq!(app.marked_text_range(window, cx), None);
+        assert_eq!(
+            app.selected_text_range(false, window, cx).unwrap().range,
+            3..3
+        );
+    });
+}
+
+#[gpui::test]
+fn native_field_editing_supports_navigation_selection_delete_and_clipboard(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = cx.add_window_view(|_, cx| RtermxApp::new(ProfileStore::new_in_memory(), cx));
+    view.update_in(cx, |app, window, cx| {
+        app.open_new_profile_modal(Some(ProtocolKind::Ssh));
+        app.set_focused_target(FocusedTarget::ProfileName);
+        window.focus(&app.focus_handle(cx), cx);
+        app.replace_text_in_range(None, "A🙂中Z", window, cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("left shift-left backspace");
+    view.update(cx, |app, _| assert_eq!(app.draft_mut().name, "A🙂Z"));
+    cx.simulate_keystrokes("home right delete");
+    view.update(cx, |app, _| assert_eq!(app.draft_mut().name, "AZ"));
+    let modifier = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+    cx.simulate_keystrokes(&format!("{modifier}-a {modifier}-c end {modifier}-v"));
+    view.update(cx, |app, _| assert_eq!(app.draft_mut().name, "AZAZ"));
+    cx.simulate_keystrokes(&format!("{modifier}-a {modifier}-x"));
+    view.update(cx, |app, _| assert_eq!(app.draft_mut().name, ""));
+    cx.simulate_keystrokes(&format!("{modifier}-v"));
+    view.update(cx, |app, _| assert_eq!(app.draft_mut().name, "AZAZ"));
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn rejected_terminal_writes_preserve_commands_and_ime_composition(cx: &mut TestAppContext) {
+    use rtermx_app::TabKind;
+    use rtermx_core::{LocalTerminalConfig, ShellSession};
+
+    let (view, cx) = cx.add_window_view(|_, cx| RtermxApp::new(ProfileStore::new_in_memory(), cx));
+    view.update_in(cx, |app, window, cx| {
+        app.open_embedded_local_terminal(
+            "closed-input-test".into(),
+            LocalTerminalConfig {
+                shell: Some("/bin/sh".into()),
+                ..LocalTerminalConfig::default()
+            },
+        );
+        if let TabKind::LocalTerminal { session, .. } = &app.active_tab().unwrap().kind {
+            session.close().unwrap();
+        } else {
+            panic!("expected terminal");
+        }
+        app.send_active_terminal_command(Some("echo keep_this_command".into()));
+        if let TabKind::LocalTerminal { command_input, .. } = &app.active_tab().unwrap().kind {
+            assert_eq!(command_input, "echo keep_this_command");
+        }
+        assert!(app.status_message().contains("失败"));
+
+        app.set_focused_target(FocusedTarget::TerminalViewport);
+        app.replace_and_mark_text_in_range(None, "中文", Some(2..2), window, cx);
+        app.replace_text_in_range(None, "中文", window, cx);
+        assert!(app.status_message().contains("终端未接收输入"));
+        assert_eq!(app.marked_text_range(window, cx), Some(0..2));
+        let mut actual = None;
+        assert_eq!(
+            app.text_for_range(0..2, &mut actual, window, cx).as_deref(),
+            Some("中文")
+        );
+    });
+}
+
+// AppKit gives GPUI both the key name and a character for Return and Tab.
+// dispatch_keystroke() simulates a text insertion when propagation continues,
+// which can hide a missing control key or turn Return into LF in a test.
+#[cfg(unix)]
+fn dispatch_native_key(cx: &mut gpui::VisualTestContext, key: &'static str, text: &str) -> bool {
+    let mut keystroke = gpui::Keystroke::parse(key).unwrap();
+    keystroke.key_char = Some(text.to_owned());
+    cx.update(|window, app| {
+        !window
+            .dispatch_event(
+                gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                    keystroke,
+                    is_held: false,
+                    prefer_character_input: false,
+                }),
+                app,
+            )
+            .propagate
+    })
+}
+
+#[cfg(unix)]
+fn wait_for_terminal(
+    view: &gpui::Entity<RtermxApp>,
+    cx: &mut gpui::VisualTestContext,
+    expected: &str,
+) {
+    use rtermx_core::ShellSession;
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        cx.executor().advance_clock(Duration::from_millis(17));
+        cx.run_until_parked();
+        let lines = view.read_with(cx, |app, _| {
+            let rtermx_app::TabKind::LocalTerminal { session, .. } =
+                &app.active_tab().unwrap().kind
+            else {
+                panic!("missing terminal")
+            };
+            session.snapshot().lines
+        });
+        if lines.iter().any(|line| line.trim() == expected) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "missing {expected:?} in {lines:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn native_return_and_tab_are_single_control_bytes_in_a_raw_pty(cx: &mut TestAppContext) {
+    use std::time::{Duration, Instant};
+    let root = tempfile::tempdir().unwrap();
+    let (view, cx) = cx.add_window_view(|_, cx| RtermxApp::new(ProfileStore::new_in_memory(), cx));
+    view.update_in(cx, |app, window, cx| {
+        app.open_embedded_local_terminal(
+            "raw".into(),
+            rtermx_core::LocalTerminalConfig {
+                shell: Some("/bin/sh".into()),
+                args: vec![
+                    "-c".into(),
+                    "stty raw -echo && printf 'READY' && exec cat > received".into(),
+                ],
+                working_dir: Some(root.path().to_owned()),
+                ..Default::default()
+            },
+        );
+        window.focus(&app.focus_handle(cx), cx);
+        cx.notify();
+    });
+    wait_for_terminal(&view, cx, "READY");
+    // A Return meant for an active IME must not submit the pending shell line.
+    view.update_in(cx, |app, window, cx| {
+        app.replace_and_mark_text_in_range(None, "zhong", Some(5..5), window, cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("terminal-ime-hint").is_some());
+    assert!(!dispatch_native_key(cx, "enter", "\n"));
+    view.update_in(cx, |app, window, cx| {
+        app.replace_text_in_range(None, "中", window, cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("terminal-ime-hint").is_none());
+    let handled = [
+        dispatch_native_key(cx, "enter", "\n"),
+        dispatch_native_key(cx, "tab", "\t"),
+        dispatch_native_key(cx, "shift-tab", "\t"),
+        dispatch_native_key(cx, "enter", "\r"),
+    ];
+    view.update(cx, |app, _| {
+        app.send_active_terminal_command(Some("run".into()))
+    });
+    // No terminal line discipline, simulated IME, or echoed command can
+    // disguise a swallowed key, an LF, or a duplicate here.
+    view.read_with(cx, |app, _| {
+        app.active_tab()
+            .unwrap()
+            .write_terminal_bytes(b"!")
+            .unwrap()
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let actual = loop {
+        let bytes = std::fs::read(root.path().join("received")).unwrap_or_default();
+        if bytes.ends_with(b"!") {
+            break bytes;
+        }
+        assert!(Instant::now() < deadline, "PTY input did not drain");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(
+        actual,
+        "中\r\t\x1b[Z\rrun\r!".as_bytes(),
+        "handled by terminal: {handled:?}"
+    );
+    assert!(handled.into_iter().all(|h| h));
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn native_return_executes_ls_in_zsh_with_and_without_the_file_panel(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("archive.tar.gz"), b"data").unwrap();
+    let (view, cx) = cx.add_window_view(|_, cx| RtermxApp::new(ProfileStore::new_in_memory(), cx));
+    cx.simulate_resize(gpui::size(gpui::px(1260.), gpui::px(780.)));
+    view.update_in(cx, |app, window, cx| {
+        app.open_embedded_local_terminal(
+            "zsh".into(),
+            rtermx_core::LocalTerminalConfig {
+                shell: Some("/bin/zsh".into()),
+                args: vec!["-f".into(), "-i".into()],
+                working_dir: Some(root.path().to_owned()),
+                env: [
+                    ("PS1".into(), "READY> ".into()),
+                    ("ZDOTDIR".into(), root.path().display().to_string()),
+                ]
+                .into(),
+                ..Default::default()
+            },
+        );
+        window.focus(&app.focus_handle(cx), cx);
+        cx.notify();
+    });
+    wait_for_terminal(&view, cx, "READY>");
+    cx.simulate_input("ls");
+    dispatch_native_key(cx, "enter", "\n");
+    wait_for_terminal(&view, cx, "archive.tar.gz");
+    view.update(cx, |app, cx| app.toggle_files_panel(cx));
+    cx.run_until_parked();
+    cx.simulate_input("ls -l");
+    assert!(dispatch_native_key(cx, "enter", "\n"));
+    for _ in 0..200 {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(17));
+        cx.run_until_parked();
+        if cx.debug_bounds("terminal-file-4").is_some() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("ls -l did not render an interactive file row");
+}

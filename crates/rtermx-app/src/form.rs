@@ -1,22 +1,26 @@
 use std::path::PathBuf;
 
+use crate::argv::parse_args;
+
 use rtermx_core::{
     ConnectionConfig, ConnectionProfile, CoreError, ExternalTerminalProfile, LocalTerminalConfig,
     ProfileStore, ProtocolKind, S3Config, SftpConfig, SmbConfig, SshAuth, SshConfig,
     TerminalPreset, TerminalTarget,
 };
 
-/// Editable form state for creating a new connection profile across all 5 protocols.
+/// Editable form state for creating or updating a connection profile.
 #[derive(Debug, Clone)]
 pub struct ConnectionDraft {
     pub protocol: ProtocolKind,
     pub name: String,
     pub group: String,
+    pub tags: String,
     pub host: String,
     pub port: String,
     pub username: String,
     pub key_path: String,
     pub jump_host: String,
+    pub jump_profile_id: Option<String>,
     pub remote_path: String,
     pub smb_share: String,
     pub smb_domain: String,
@@ -40,6 +44,58 @@ impl Default for ConnectionDraft {
 }
 
 impl ConnectionDraft {
+    /// Copies the editable fields without losing the source profile's identity or hidden settings.
+    /// Use [`Self::build_updated_profile`] when saving an existing profile.
+    pub fn from_profile(profile: &ConnectionProfile) -> Self {
+        let mut draft = Self::for_protocol(profile.kind());
+        draft.name = profile.name.clone();
+        draft.group = profile.group.clone().unwrap_or_default();
+        draft.tags = profile.tags.join(", ");
+        draft.notes = profile.notes.clone();
+        draft.terminal_target = profile.terminal_target().cloned();
+        match &profile.config {
+            ConnectionConfig::LocalTerminal(config) => {
+                draft.local_shell = config.shell.clone().unwrap_or_default();
+                draft.local_working_dir = config
+                    .working_dir
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+            }
+            ConnectionConfig::Ssh(config) => {
+                draft.host = config.host.clone();
+                draft.port = config.port.to_string();
+                draft.username = config.username.clone();
+                draft.key_path = ssh_key_path(&config.auth);
+                draft.jump_host = config.jump_host.clone().unwrap_or_default();
+                draft.jump_profile_id = config.jump_profile_id.clone();
+            }
+            ConnectionConfig::Sftp(config) => {
+                draft.host = config.host.clone();
+                draft.port = config.port.to_string();
+                draft.username = config.username.clone();
+                draft.key_path = ssh_key_path(&config.auth);
+                draft.remote_path = config.remote_path.clone();
+            }
+            ConnectionConfig::Smb(config) => {
+                draft.host = config.host.clone();
+                draft.port = config.port.to_string();
+                draft.username = config.username.clone().unwrap_or_default();
+                draft.smb_share = config.share.clone();
+                draft.smb_domain = config.domain.clone().unwrap_or_default();
+                draft.remote_path = config.remote_path.clone();
+            }
+            ConnectionConfig::S3(config) => {
+                draft.s3_bucket = config.bucket.clone();
+                draft.s3_region = config.region.clone();
+                draft.s3_endpoint = config.endpoint.clone().unwrap_or_default();
+                draft.s3_prefix = config.prefix.clone();
+                draft.s3_path_style = config.force_path_style;
+            }
+        }
+        draft
+    }
+
     pub fn for_protocol(protocol: ProtocolKind) -> Self {
         let port = protocol
             .default_port()
@@ -52,11 +108,13 @@ impl ConnectionDraft {
             protocol,
             name: String::new(),
             group: String::new(),
+            tags: String::new(),
             host: String::new(),
             port,
             username: default_user,
             key_path: String::new(),
             jump_host: String::new(),
+            jump_profile_id: None,
             remote_path: "/".to_string(),
             smb_share: String::new(),
             smb_domain: String::new(),
@@ -108,6 +166,7 @@ impl ConnectionDraft {
                     username: self.username.trim().to_string(),
                     auth: build_ssh_auth(&self.key_path),
                     jump_host: non_empty(&self.jump_host),
+                    jump_profile_id: self.jump_profile_id.clone(),
                     keepalive_secs: 30,
                     terminal_target: self.terminal_target.clone(),
                 })
@@ -156,7 +215,7 @@ impl ConnectionDraft {
         config.validate()?;
 
         let display_name = non_empty(&self.name).unwrap_or_else(|| match &config {
-            ConnectionConfig::LocalTerminal(_) => "Local Shell".to_string(),
+            ConnectionConfig::LocalTerminal(_) => "本地终端".to_string(),
             ConnectionConfig::Ssh(c) => format!("SSH {}@{}", c.username, c.host),
             ConnectionConfig::Sftp(c) => format!("SFTP {}@{}", c.username, c.host),
             ConnectionConfig::Smb(c) => format!("SMB {}/{}", c.host, c.share),
@@ -166,9 +225,76 @@ impl ConnectionDraft {
         let id = store.next_unique_id(self.protocol, &display_name);
         let mut profile = ConnectionProfile::new(id, display_name, config);
         profile.group = non_empty(&self.group);
+        let mut seen = std::collections::HashSet::new();
+        profile.tags = self
+            .tags
+            .split([',', '，'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && seen.insert(s.to_lowercase()))
+            .map(str::to_owned)
+            .collect();
         profile.notes = self.notes.trim().to_string();
         profile.validate()?;
         Ok(profile)
+    }
+
+    /// Applies the form to an existing profile while retaining data the form cannot edit.
+    pub fn build_updated_profile(
+        &self,
+        original: &ConnectionProfile,
+        store: &ProfileStore,
+    ) -> Result<ConnectionProfile, CoreError> {
+        let mut profile = self.build_profile(store)?;
+        profile.id.clone_from(&original.id);
+        if self.tags == original.tags.join(", ") {
+            profile.tags.clone_from(&original.tags);
+        }
+        if self.notes == original.notes {
+            profile.notes.clone_from(&original.notes);
+        }
+        match (&mut profile.config, &original.config) {
+            (ConnectionConfig::LocalTerminal(updated), ConnectionConfig::LocalTerminal(old)) => {
+                updated.args.clone_from(&old.args);
+                updated.env.clone_from(&old.env);
+                // Retain exact native paths when the user has not edited their display value.
+                if self.local_working_dir
+                    == old
+                        .working_dir
+                        .as_ref()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                {
+                    updated.working_dir.clone_from(&old.working_dir);
+                }
+            }
+            (ConnectionConfig::Ssh(updated), ConnectionConfig::Ssh(old)) => {
+                updated.keepalive_secs = old.keepalive_secs;
+                if self.key_path == ssh_key_path(&old.auth) {
+                    updated.auth.clone_from(&old.auth);
+                }
+            }
+            (ConnectionConfig::Sftp(updated), ConnectionConfig::Sftp(old)) => {
+                if self.key_path == ssh_key_path(&old.auth) {
+                    updated.auth.clone_from(&old.auth);
+                }
+            }
+            (ConnectionConfig::S3(updated), ConnectionConfig::S3(old)) => {
+                updated.access_key_id.clone_from(&old.access_key_id);
+                if updated.endpoint == old.endpoint {
+                    updated.use_tls = old.use_tls;
+                }
+            }
+            _ => {}
+        }
+        profile.validate()?;
+        Ok(profile)
+    }
+}
+
+fn ssh_key_path(auth: &SshAuth) -> String {
+    match auth {
+        SshAuth::PrivateKey { key_path, .. } => key_path.to_string_lossy().into_owned(),
+        SshAuth::Agent | SshAuth::PasswordRef { .. } => String::new(),
     }
 }
 
@@ -209,10 +335,10 @@ impl CustomTerminalDraft {
             name,
             preset: TerminalPreset::Custom,
             program,
-            base_args: split_whitespace_args(&self.base_args),
-            working_dir_args: split_whitespace_args(&self.working_dir_args),
+            base_args: parse_args(&self.base_args)?,
+            working_dir_args: parse_args(&self.working_dir_args)?,
             title_args: Vec::new(),
-            exec_args: split_whitespace_args(&self.exec_args),
+            exec_args: parse_args(&self.exec_args)?,
             app_bundle: None,
             env: Default::default(),
             builtin: false,
@@ -242,10 +368,6 @@ fn slugify_terminal_id(name: &str) -> String {
     }
 }
 
-fn split_whitespace_args(raw: &str) -> Vec<String> {
-    raw.split_whitespace().map(ToString::to_string).collect()
-}
-
 fn non_empty(value: &str) -> Option<String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -270,13 +392,11 @@ fn parse_port_field(raw: &str, default_port: u16) -> Result<u16, CoreError> {
     if trimmed.is_empty() {
         return Ok(default_port);
     }
-    let port: u16 = trimmed
-        .parse()
-        .map_err(|_| CoreError::Validation(format!("invalid port '{trimmed}'")))?;
+    let port: u16 = trimmed.parse().map_err(|_| {
+        CoreError::Validation(format!("端口“{trimmed}”无效，请输入 1 到 65535 之间的整数"))
+    })?;
     if port == 0 {
-        return Err(CoreError::Validation(
-            "port must be between 1 and 65535".into(),
-        ));
+        return Err(CoreError::Validation("端口必须在 1 到 65535 之间".into()));
     }
     Ok(port)
 }

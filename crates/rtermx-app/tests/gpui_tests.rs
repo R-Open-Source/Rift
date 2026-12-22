@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::fs;
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -16,10 +15,6 @@ use rtermx_core::{
     ProtocolError, ProtocolKind, S3Config, SettingsStore, ShellSession, SshConfig, TerminalTarget,
 };
 use rtermx_desktop::TerminalLauncher;
-use rtermx_plugins::{
-    PluginArtifact, PluginDownloader, PluginError, PluginInstallStatus, PluginManager,
-    compute_sha256_hex, current_target_triple,
-};
 use rtermx_protocols::LocalFs;
 
 fn unique_temp_dir(label: &str) -> PathBuf {
@@ -50,32 +45,6 @@ impl TerminalLauncher for RecordingLauncher {
     fn launch(&self, spec: &LaunchSpec) -> Result<(), ProtocolError> {
         self.launched.lock().unwrap().push(spec.clone());
         Ok(())
-    }
-}
-
-struct MockDownloader {
-    files: Mutex<BTreeMap<String, Vec<u8>>>,
-}
-
-impl MockDownloader {
-    fn new(entries: impl IntoIterator<Item = (String, Vec<u8>)>) -> Self {
-        Self {
-            files: Mutex::new(entries.into_iter().collect()),
-        }
-    }
-}
-
-impl PluginDownloader for MockDownloader {
-    fn download(&self, url: &str) -> Result<Vec<u8>, PluginError> {
-        self.files
-            .lock()
-            .unwrap()
-            .get(url)
-            .cloned()
-            .ok_or_else(|| PluginError::DownloadFailed {
-                url: url.to_string(),
-                detail: "not found in mock downloader".to_string(),
-            })
     }
 }
 
@@ -128,172 +97,105 @@ fn gpui_window_renders_theme_filters_and_profile_crud(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn custom_terminal_ghostty_default_and_ssh_uri_handoff(cx: &mut TestAppContext) {
-    let temp = unique_temp_dir("terminals");
+fn legacy_external_defaults_and_uri_overrides_keep_sessions_embedded(cx: &mut TestAppContext) {
+    let temp = unique_temp_dir("embedded-only");
     let launcher = Arc::new(RecordingLauncher::default());
     let launcher_trait: Arc<dyn TerminalLauncher> = launcher.clone();
-    let plugin_manager = Arc::new(Mutex::new(PluginManager::new(
-        temp.join("plugins"),
-        temp.join("plugins.toml"),
-    )));
-    let downloader: Arc<dyn PluginDownloader> = Arc::new(MockDownloader::new([]));
-
     let (view, visual_cx) = cx.add_window_view(|_window, cx| {
         RtermxApp::with_dependencies(
             ProfileStore::with_starter_profiles(),
             SettingsStore::new_in_memory(),
-            plugin_manager,
             launcher_trait,
-            downloader,
             cx,
         )
     });
-    visual_cx.run_until_parked();
+
+    // Reserve a loopback endpoint for the SSH process: no test contacts a remote machine.
+    #[cfg(unix)]
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
 
     view.update(visual_cx, |app, cx| {
-        app.open_terminals_manager_tab();
-        assert!(matches!(
-            app.active_tab().map(|t| &t.kind),
-            Some(TabKind::TerminalsManager)
-        ));
-
-        // Create a custom Ghostty terminal definition and set it as default.
+        // Recreate a persisted external-terminal default from an older version.
         app.custom_term_draft_mut().id = "ghostty-custom".into();
         app.custom_term_draft_mut().name = "Ghostty Custom".into();
-        app.custom_term_draft_mut().program =
-            "/Applications/Ghostty.app/Contents/MacOS/ghostty".into();
-        app.custom_term_draft_mut().working_dir_args = "--working-directory={cwd}".into();
-        app.custom_term_draft_mut().exec_args = "-e".into();
+        app.custom_term_draft_mut().program = "ghostty".into();
         assert!(app.save_custom_terminal_draft());
-
         app.set_default_terminal(TerminalTarget::external("ghostty-custom"));
 
-        // Opening a local profile now launches in our custom Ghostty instead of opening an embedded tab.
-        let local = ConnectionProfile::new(
-            "local-work",
-            "Work",
-            ConnectionConfig::LocalTerminal(LocalTerminalConfig {
-                working_dir: Some(PathBuf::from("/tmp")),
-                ..LocalTerminalConfig::default()
-            }),
-        );
-        app.open_profile(local);
+        for (id, override_target) in [
+            ("legacy-default", None),
+            (
+                "legacy-override",
+                Some(TerminalTarget::external("ghostty-custom")),
+            ),
+        ] {
+            app.open_profile(ConnectionProfile::new(
+                id,
+                id,
+                ConnectionConfig::LocalTerminal(LocalTerminalConfig {
+                    shell: Some(if cfg!(windows) { "cmd.exe" } else { "/bin/sh" }.into()),
+                    working_dir: Some(temp.clone()),
+                    terminal_target: override_target,
+                    ..LocalTerminalConfig::default()
+                }),
+            ));
+            assert!(matches!(
+                app.active_tab().map(|tab| &tab.kind),
+                Some(TabKind::LocalTerminal { .. })
+            ));
+            assert_eq!(
+                app.active_tab().unwrap().protocol(),
+                ProtocolKind::LocalTerminal
+            );
+        }
+        assert_eq!(app.tabs().len(), 2);
 
-        // Quick URI with `?terminal=ghostty-custom` hands off SSH directly to Ghostty!
-        app.set_quick_uri("ssh://ops@10.0.1.9:2222?terminal=ghostty-custom");
-        app.open_quick_uri();
+        #[cfg(unix)]
+        {
+            // The legacy URI option is accepted, but its session stays inside rtermx.
+            let port = listener.local_addr().unwrap().port();
+            app.set_quick_uri(format!(
+                "ssh://ops@127.0.0.1:{port}?terminal=ghostty-custom"
+            ));
+            app.open_quick_uri_async(cx);
+            assert_eq!(app.tabs().len(), 3);
+            let tab = app.active_tab().unwrap();
+            assert_eq!(tab.protocol(), ProtocolKind::Ssh);
+            let TabKind::LocalTerminal { config, .. } = &tab.kind else {
+                panic!("SSH URI must open an embedded PTY");
+            };
+            assert_eq!(config.shell.as_deref(), Some("ssh"));
+            assert!(config.args.contains(&"ops@127.0.0.1".to_string()));
+        }
+        assert!(
+            launcher.specs().is_empty(),
+            "opening a profile must never launch an external terminal"
+        );
+        while !app.tabs().is_empty() {
+            app.close_tab(0);
+        }
         cx.notify();
     });
     visual_cx.run_until_parked();
-
-    let specs = launcher.specs();
-    assert_eq!(specs.len(), 2);
-    assert_eq!(
-        specs[0].program,
-        "/Applications/Ghostty.app/Contents/MacOS/ghostty"
-    );
-    assert!(
-        specs[0]
-            .args
-            .contains(&"--working-directory=/tmp".to_string())
-    );
-    assert_eq!(
-        specs[1].program,
-        "/Applications/Ghostty.app/Contents/MacOS/ghostty"
-    );
-    assert!(specs[1].args.contains(&"ssh".to_string()));
-    assert!(specs[1].args.contains(&"ops@10.0.1.9".to_string()));
-
+    assert!(launcher.specs().is_empty());
     let _ = fs::remove_dir_all(&temp);
 }
 
 #[gpui::test]
-fn gpui_plugin_manager_handles_on_demand_s3_plugin_lifecycle(cx: &mut TestAppContext) {
-    let temp = unique_temp_dir("plugins");
-    let payload = b"#!/bin/sh\necho mock-s3-plugin\n".to_vec();
-    let sha = compute_sha256_hex(&payload);
-    let url = "https://example.invalid/rtermx-plugin-s3".to_string();
-    let target = current_target_triple();
-
-    let mut mgr = PluginManager::new(temp.join("plugins"), temp.join("plugins.toml"));
-    let entry = mgr
-        .catalog_mut()
-        .plugins
-        .iter_mut()
-        .find(|p| p.id == "rtermx-plugin-s3")
-        .unwrap();
-    entry.artifacts.insert(
-        target,
-        PluginArtifact {
-            url: url.clone(),
-            sha256: sha,
-            entrypoint: "rtermx-plugin-s3".into(),
-            size_kb: 1,
-        },
-    );
-
-    let plugin_manager = Arc::new(Mutex::new(mgr));
-    let launcher: Arc<dyn TerminalLauncher> = Arc::new(RecordingLauncher::default());
-    let downloader: Arc<dyn PluginDownloader> = Arc::new(MockDownloader::new([(url, payload)]));
-
-    let (view, visual_cx) = cx.add_window_view(|_window, cx| {
-        RtermxApp::with_dependencies(
-            ProfileStore::with_starter_profiles(),
-            SettingsStore::new_in_memory(),
-            plugin_manager,
-            launcher,
-            downloader,
-            cx,
-        )
-    });
-    visual_cx.run_until_parked();
-
-    view.update(visual_cx, |app, cx| {
-        // Opening S3 before installing plugin shows PluginRequired guidance.
-        app.set_quick_uri("s3://rtermx-backups/daily?region=ap-east-1");
-        app.open_quick_uri();
-        assert_eq!(app.tabs().len(), 1);
-        match &app.active_tab().unwrap().kind {
-            TabKind::RemoteProfile {
-                plugin_required_id, ..
-            } => {
-                assert_eq!(plugin_required_id.as_deref(), Some("rtermx-plugin-s3"));
-            }
-            _ => panic!("expected RemoteProfile tab prompting for S3 plugin"),
-        }
-
-        // Open Plugin Manager and install S3 plugin on demand.
-        app.open_plugins_manager_tab();
-        app.install_catalog_plugin("rtermx-plugin-s3");
-        assert!(app.status_message().contains("SHA-256 verified"));
-
-        {
-            let guard = app.plugin_manager().lock().unwrap();
-            assert_eq!(
-                guard.get_installed("rtermx-plugin-s3").unwrap().status,
-                PluginInstallStatus::InstalledEnabled
-            );
-        }
-
-        app.set_plugin_enabled("rtermx-plugin-s3", false);
-        {
-            let guard = app.plugin_manager().lock().unwrap();
-            assert_eq!(
-                guard.get_installed("rtermx-plugin-s3").unwrap().status,
-                PluginInstallStatus::InstalledDisabled
-            );
-        }
-
-        app.uninstall_plugin("rtermx-plugin-s3");
-        {
-            let guard = app.plugin_manager().lock().unwrap();
-            assert!(guard.get_installed("rtermx-plugin-s3").is_none());
-        }
-        cx.notify();
-    });
-    visual_cx.run_until_parked();
-
-    let _ = fs::remove_dir_all(&temp);
+fn storage_opens_directly_to_authentication_without_extension_setup(cx: &mut TestAppContext) {
+    for uri in ["s3://example", "smb://ops@localhost/public"] {
+        let (view, ui) =
+            cx.add_window_view(|_, cx| RtermxApp::new(ProfileStore::new_in_memory(), cx));
+        view.update(ui, |app, cx| {
+            app.set_quick_uri(uri);
+            app.open_quick_uri_async(cx);
+        });
+        ui.run_until_parked();
+        assert!(ui.debug_bounds("file-auth-secret").is_some());
+        assert!(ui.debug_bounds("remote-install-plugin").is_none());
+        assert!(ui.debug_bounds("remote-open-plugins").is_none());
+        assert_eq!(view.read_with(ui, |app, _| app.tabs().len()), 1);
+    }
 }
 
 #[gpui::test]
@@ -369,7 +271,9 @@ fn embedded_terminal_local_files_and_tcp_probe_work_end_to_end(cx: &mut TestAppC
         let tab = app.active_tab_mut().unwrap();
         tab.navigate_dir(subdir.display().to_string()).unwrap();
         let file_entry = match &tab.kind {
-            TabKind::FileBrowser { entries, .. } => entries
+            TabKind::FileBrowser { browser } => browser
+                .current()
+                .entries
                 .iter()
                 .find(|e| e.name == "hello.txt")
                 .cloned()
@@ -378,10 +282,10 @@ fn embedded_terminal_local_files_and_tcp_probe_work_end_to_end(cx: &mut TestAppC
         };
         tab.preview_file(&file_entry).unwrap();
         match &tab.kind {
-            TabKind::FileBrowser {
-                selected_preview: Some(preview),
-                ..
-            } => assert_eq!(preview.body, "rtermx gpui preview body"),
+            TabKind::FileBrowser { browser } => assert_eq!(
+                browser.current().selected_preview.as_ref().unwrap().body,
+                "rtermx gpui preview body"
+            ),
             _ => panic!("expected file preview"),
         }
 
@@ -390,7 +294,7 @@ fn embedded_terminal_local_files_and_tcp_probe_work_end_to_end(cx: &mut TestAppC
         app.open_profile(ssh);
         app.run_active_probe();
         assert!(
-            app.status_message().contains("TCP reachable"),
+            app.status_message().contains("TCP 连接成功"),
             "unexpected status: {}",
             app.status_message()
         );
@@ -435,16 +339,21 @@ fn gpui_keystrokes_drive_inputs_modal_escape_and_direct_pty_typing(cx: &mut Test
     visual_cx.run_until_parked();
     assert!(!view.read_with(visual_cx, |app, _| app.is_new_profile_modal_open()));
 
-    // 2. Focus QuickUri and type invalid URI via real GPUI keystrokes + Enter.
-    view.update(visual_cx, |app, cx| {
-        app.set_focused_target(FocusedTarget::QuickUri);
-        cx.notify();
+    // 2. An invalid URI stays in the session search. Escape clears, then exits.
+    visual_cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-k"
+    } else {
+        "ctrl-shift-k"
     });
-    visual_cx.simulate_keystrokes("b a d enter");
     visual_cx.run_until_parked();
-    assert!(view.read_with(visual_cx, |app, _| {
-        app.status_message().contains("expected '<scheme>://...'")
-    }));
+    assert!(visual_cx.debug_bounds("session-search").is_some());
+    visual_cx.simulate_input("ssh://@");
+    visual_cx.simulate_keystrokes("enter");
+    visual_cx.run_until_parked();
+    assert!(visual_cx.debug_bounds("session-error").is_some());
+    visual_cx.simulate_keystrokes("escape escape");
+    visual_cx.run_until_parked();
+    assert!(visual_cx.debug_bounds("session-search").is_none());
 
     // 3. Open live embedded terminal and type a command directly via GPUI keystrokes into PTY!
     view.update(visual_cx, |app, cx| {
@@ -469,7 +378,7 @@ fn gpui_keystrokes_drive_inputs_modal_escape_and_direct_pty_typing(cx: &mut Test
                     .snapshot()
                     .lines
                     .iter()
-                    .any(|line| line.contains("KEY_OK"));
+                    .any(|line| line.trim() == "KEY_OK");
             }
             false
         });
@@ -482,7 +391,7 @@ fn gpui_keystrokes_drive_inputs_modal_escape_and_direct_pty_typing(cx: &mut Test
 }
 
 #[gpui::test]
-fn gpui_layout_bounds_custom_terminal_modal_and_click_focus_work(cx: &mut TestAppContext) {
+fn gpui_layout_bounds_embedded_modal_and_click_focus_work(cx: &mut TestAppContext) {
     let mut store = ProfileStore::new_in_memory();
     store
         .add(ConnectionProfile::new(
@@ -499,28 +408,26 @@ fn gpui_layout_bounds_custom_terminal_modal_and_click_focus_work(cx: &mut TestAp
     visual_cx.simulate_resize(size(px(1260.0), px(780.0)));
     visual_cx.run_until_parked();
 
-    // 1. Verify sidebar-search-input does NOT stretch vertically (regression for `.flex_1()` in flex_col).
+    // 1. Verify connection-search does NOT stretch vertically (regression for `.flex_1()` in flex_col).
     let search_bounds = visual_cx
-        .debug_bounds("sidebar-search-input")
-        .expect("sidebar-search-input bounds");
+        .debug_bounds("connection-search")
+        .expect("connection-search bounds");
     let list_bounds = visual_cx
-        .debug_bounds("sidebar-profile-list")
-        .expect("sidebar-profile-list bounds");
+        .debug_bounds("library-results")
+        .expect("library-results bounds");
     let search_h = f32::from(search_bounds.size.height);
     let list_h = f32::from(list_bounds.size.height);
     assert!(
         (16.0..=60.0).contains(&search_h),
-        "sidebar search input should be single-line height, got {search_h}px"
+        "connection search should be single-line height, got {search_h}px"
     );
     assert!(
         list_h > 300.0,
-        "sidebar profile list should receive remaining height, got {list_h}px"
+        "library results should receive remaining height, got {list_h}px"
     );
 
-    // 2. Add a custom terminal, open New Profile modal, and verify:
-    //    (a) custom terminal IS visible/selectable (regression for `.take(4)` hiding custom terminals)
-    //    (b) single-column inputs inside modal have proper non-collapsed single-line heights
-    //    (c) Tab cycles form focus cleanly and clicking backdrop closes the modal.
+    // 2. Legacy external terminal configuration must not reintroduce handoff controls.
+    // Modal fields remain editable with tab navigation and correct single-line bounds.
     view.update(visual_cx, |app, cx| {
         app.custom_term_draft_mut().id = "ghostty-nightly".into();
         app.custom_term_draft_mut().name = "Ghostty Nightly".into();
@@ -530,11 +437,12 @@ fn gpui_layout_bounds_custom_terminal_modal_and_click_focus_work(cx: &mut TestAp
         cx.notify();
     });
     visual_cx.run_until_parked();
-
-    let custom_term_btn = visual_cx
-        .debug_bounds("modal-term-ghostty-nightly")
-        .expect("custom terminal must appear in New Profile modal");
-    assert!(f32::from(custom_term_btn.size.width) > 20.0);
+    assert!(
+        visual_cx
+            .debug_bounds("modal-term-ghostty-nightly")
+            .is_none()
+    );
+    assert!(visual_cx.debug_bounds("modal-term-default").is_none());
 
     for selector in [
         "modal-profile-name",
@@ -580,7 +488,7 @@ fn gpui_layout_bounds_custom_terminal_modal_and_click_focus_work(cx: &mut TestAp
     visual_cx.run_until_parked();
     assert!(!view.read_with(visual_cx, |app, _| app.is_new_profile_modal_open()));
 
-    // 3. Click the sidebar "Open" button WITHOUT any manual window.focus() call in the test,
+    // 3. Click the connection in the library WITHOUT any manual window.focus() call in the test,
     //    then immediately type keystrokes and verify the PTY executes them AND resizes dynamically!
     let open_btn = visual_cx
         .debug_bounds("open-local-click")
@@ -602,7 +510,7 @@ fn gpui_layout_bounds_custom_terminal_modal_and_click_focus_work(cx: &mut TestAp
                     .snapshot()
                     .lines
                     .iter()
-                    .any(|line| line.contains("CLICK_FOCUS_OK"));
+                    .any(|line| line.trim() == "CLICK_FOCUS_OK");
             }
             false
         });
@@ -613,7 +521,7 @@ fn gpui_layout_bounds_custom_terminal_modal_and_click_focus_work(cx: &mut TestAp
     }
     assert!(
         found,
-        "clicking sidebar Open button must focus window so direct PTY typing works immediately"
+        "opening a connection from the library must focus window so direct PTY typing works immediately"
     );
 
     // Resizing window dynamically resizes the embedded PTY grid.
@@ -633,8 +541,8 @@ fn gpui_layout_bounds_custom_terminal_modal_and_click_focus_work(cx: &mut TestAp
     );
 }
 
-#[gpui::test]
-fn plugin_catalog_url_refresh_in_place_retry_and_protocol_parent_paths(cx: &mut TestAppContext) {
+#[test]
+fn protocol_parent_paths() {
     // 1. Verify protocol-aware parent paths for S3, SFTP, and SMB.
     assert_eq!(
         parent_path_for_protocol(ProtocolKind::S3, "logs/2026", ""),
@@ -655,108 +563,10 @@ fn plugin_catalog_url_refresh_in_place_retry_and_protocol_parent_paths(cx: &mut 
     );
     assert_eq!(parent_path_for_protocol(ProtocolKind::Sftp, "/", "/"), None);
 
-    // 2. Verify catalog URL refresh + in-place retry upgrading RemoteProfile -> FileBrowser
-    //    without duplicating tabs!
-    let temp = unique_temp_dir("inplace-retry");
-    let target = current_target_triple();
-    let payload = br#"#!/bin/sh
-while IFS= read -r line; do
-  case "$line" in
-    *'"handshake"'*)
-      echo '{"id":1,"result":{"plugin_id":"rtermx-plugin-s3","version":"0.1.0","api_version":1,"protocols":["s3"],"capabilities":["remote_fs"]}}'
-      ;;
-    *'"fs.connect"'*)
-      echo '{"id":2,"result":{"session_id":"sess-1","protocol":"s3","root_path":""}}'
-      ;;
-    *'"fs.list_dir"'*)
-      echo '{"id":3,"result":{"entries":[{"name":"readme.txt","path":"readme.txt","kind":"file","size":5}]}}'
-      ;;
-    *'"shutdown"'*)
-      exit 0
-      ;;
-    *)
-      echo '{"id":99,"result":{"ok":true}}'
-      ;;
-  esac
-done
-"#
-    .to_vec();
-    let sha = compute_sha256_hex(&payload);
-    let bin_url = "https://example.invalid/s3.bin".to_string();
-    let cat_url = "https://example.invalid/catalog.toml".to_string();
-
-    let mut cat = rtermx_plugins::default_official_catalog();
-    cat.plugins
-        .iter_mut()
-        .find(|p| p.id == "rtermx-plugin-s3")
-        .unwrap()
-        .artifacts
-        .insert(
-            target,
-            PluginArtifact {
-                url: bin_url.clone(),
-                sha256: sha,
-                entrypoint: "rtermx-plugin-s3".into(),
-                size_kb: 1,
-            },
-        );
-    let cat_bytes = cat.to_toml_string().unwrap().into_bytes();
-
-    let plugin_manager = Arc::new(Mutex::new(PluginManager::new(
-        temp.join("plugins"),
-        temp.join("plugins.toml"),
-    )));
-    let launcher: Arc<dyn TerminalLauncher> = Arc::new(RecordingLauncher::default());
-    let downloader: Arc<dyn PluginDownloader> = Arc::new(MockDownloader::new([
-        (cat_url.clone(), cat_bytes),
-        (bin_url, payload),
-    ]));
-
-    let (view, visual_cx) = cx.add_window_view(|_window, cx| {
-        RtermxApp::with_dependencies(
-            ProfileStore::with_starter_profiles(),
-            SettingsStore::new_in_memory(),
-            plugin_manager,
-            launcher,
-            downloader,
-            cx,
-        )
-    });
-    visual_cx.run_until_parked();
-
-    view.update(visual_cx, |app, cx| {
-        app.set_quick_uri("s3://demo-bucket/logs?region=us-east-1");
-        app.open_quick_uri();
-        assert_eq!(app.tabs().len(), 1);
-
-        // Retry before plugin install updates tab in place (does NOT open duplicate tab).
-        assert!(!app.retry_active_remote_profile());
-        assert_eq!(app.tabs().len(), 1);
-
-        // Refresh catalog via URL and install plugin on demand.
-        assert!(app.refresh_plugin_catalog_from_url(&cat_url));
-        assert!(app.install_catalog_plugin("rtermx-plugin-s3"));
-        assert!(app.status_message().contains("SHA-256 verified"));
-
-        // On Unix where `/bin/sh` runs our test plugin script, retrying upgrades the RemoteProfile
-        // tab IN PLACE into a live FileBrowser tab (tab count stays 1, no duplicate!).
-        #[cfg(unix)]
-        {
-            assert!(app.retry_active_remote_profile());
-            assert_eq!(app.tabs().len(), 1);
-            match &app.active_tab().unwrap().kind {
-                TabKind::FileBrowser { entries, .. } => {
-                    assert_eq!(entries.len(), 1);
-                    assert_eq!(entries[0].name, "readme.txt");
-                }
-                _ => panic!("expected RemoteProfile tab to upgrade in place into FileBrowser"),
-            }
-        }
-        cx.notify();
-    });
-    visual_cx.run_until_parked();
-
-    let _ = fs::remove_dir_all(&temp);
+    assert_eq!(
+        parent_path_for_protocol(ProtocolKind::Smb, "/public/folder", "/"),
+        Some("/public".into())
+    );
 }
 
 #[test]
@@ -854,23 +664,19 @@ fn narrow_window_layout_keeps_actions_and_status_within_bounds(cx: &mut TestAppC
         );
     };
 
-    // 1. TerminalsManager preset action button stays inside 860px window.
+    // 1. The font-size control stays inside the narrow window.
     view.update(visual_cx, |app, cx| {
         app.open_terminals_manager_tab();
         cx.notify();
     });
     visual_cx.run_until_parked();
-    assert_within_window(visual_cx, "term-set-default-embedded");
+    assert_within_window(visual_cx, "terminal-font-reset");
     assert_within_window(visual_cx, "status-bar-summary");
 
-    // 2. PluginsManager install buttons stay inside 860px window.
-    view.update(visual_cx, |app, cx| {
-        app.open_plugins_manager_tab();
-        cx.notify();
-    });
-    visual_cx.run_until_parked();
-    assert_within_window(visual_cx, "plugin-install-rtermx-plugin-sftp");
-    assert_within_window(visual_cx, "plugin-install-rtermx-plugin-s3");
+    // 2. The persistent shortcuts stay inside the narrow viewport.
+    for id in ["show-transfers", "btn-port-forwards", "btn-terminals"] {
+        assert_within_window(visual_cx, id);
+    }
 
     // 3. RemoteProfile header button & status bar summary stay inside 860px window even with long name/URI.
     view.update(visual_cx, |app, cx| {
@@ -882,13 +688,29 @@ fn narrow_window_layout_keeps_actions_and_status_within_bounds(cx: &mut TestAppC
     assert_within_window(visual_cx, "remote-probe");
     assert_within_window(visual_cx, "status-bar-summary");
 
-    // 4. LocalTerminal header buttons (including rightmost Restart) stay inside 860px window.
+    // 4. Keep the terminal full height. Session actions are reachable by right-click.
     view.update(visual_cx, |app, cx| {
         let p = app.store().get("local-narrow").unwrap().clone();
         app.open_profile(p);
         cx.notify();
     });
     visual_cx.run_until_parked();
-    assert_within_window(visual_cx, "term-restart");
+    assert!(visual_cx.debug_bounds("workspace-tools").is_none());
     assert_within_window(visual_cx, "status-bar-summary");
+    let viewport = visual_cx.debug_bounds("terminal-viewport").unwrap();
+    assert!(viewport.size.height >= px(530.0));
+    assert!(visual_cx.debug_bounds("term-command-input").is_none());
+    visual_cx.simulate_mouse_down(
+        viewport.center(),
+        gpui::MouseButton::Right,
+        Modifiers::none(),
+    );
+    visual_cx.simulate_mouse_up(
+        viewport.center(),
+        gpui::MouseButton::Right,
+        Modifiers::none(),
+    );
+    visual_cx.run_until_parked();
+    assert_within_window(visual_cx, "term-restart");
+    assert_within_window(visual_cx, "term-clear");
 }

@@ -1,0 +1,307 @@
+//! Terminal gestures are decided at mouse-down. The GPUI file drag handler
+//! must never get a pending press when the user wants to copy terminal text.
+use super::*;
+use crate::terminal_listing::{self, ListingItem};
+use rtermx_core::TerminalSnapshot;
+use std::ops::Range;
+
+#[derive(Default, Debug, Copy, Clone, PartialEq, Eq)]
+pub(in crate::app) enum TerminalIntent {
+    #[default]
+    Copy,
+    Select,
+    Drag,
+    Open,
+}
+
+impl TerminalIntent {
+    pub(in crate::app) fn for_modifiers(mods: gpui::Modifiers, cx: &gpui::App) -> Self {
+        // The pointing action wins even when a multi-selection already
+        // exists. Shift can start a drag before Ctrl / Command is released.
+        if mods.alt {
+            Self::Open
+        } else if mods.shift {
+            Self::Drag
+        } else if mods.secondary(cx) {
+            Self::Select
+        } else {
+            Self::Copy
+        }
+    }
+}
+
+pub(super) enum SelectionDrag {
+    Text(Option<Box<ListingItem>>),
+    Files,
+}
+
+pub(super) struct Listing {
+    pub(super) tab: u64,
+    pub(super) pid: Option<u32>,
+    pub(super) directory: Option<Arc<str>>,
+    pub(super) items: Vec<ListingItem>,
+}
+
+type Span = (usize, Range<usize>);
+
+pub(super) fn overlaps((row, range): &Span, (line, span): &Span) -> bool {
+    row == line && range.start < span.end && span.start < range.end
+}
+
+impl Listing {
+    pub(super) fn pick(&self, items: Vec<ListingItem>) -> TerminalPick {
+        TerminalPick::new(self.tab, self.pid, items.into(), self.directory.as_deref())
+    }
+
+    /// Intersect cells, not the string on the clipboard. A selection can
+    /// contain permissions, dates, table padding and parts of two filenames.
+    pub(super) fn in_selection(&self, spans: &[Span]) -> Vec<ListingItem> {
+        let mut selected = Vec::new();
+        for item in &self.items {
+            if item
+                .spans
+                .iter()
+                .any(|span| spans.iter().any(|s| overlaps(span, s)))
+                && !selected
+                    .iter()
+                    .any(|e: &ListingItem| e.name == item.name && e.shares_parent(item))
+            {
+                selected.push(item.clone());
+            }
+        }
+        selected
+    }
+}
+
+impl RtermxApp {
+    pub(super) fn terminal_listing(
+        &self,
+        tab: &WorkspaceTab,
+        screen: &TerminalSnapshot,
+    ) -> Option<Listing> {
+        let TabKind::LocalTerminal {
+            session, config, ..
+        } = &tab.kind
+        else {
+            return None;
+        };
+        if screen.alternate_screen
+            || !screen.alive
+            || (tab.protocol() == ProtocolKind::Ssh && tab.ssh_socket().is_none())
+        {
+            return None;
+        }
+        let names = if tab.protocol() == ProtocolKind::Ssh
+            && let Some(panel) = tab.files().map(|b| &b.panes[RIGHT])
+            && panel.ssh_socket.as_deref() == tab.ssh_socket()
+            && !panel.choose_server
+            && screen
+                .reported_directory
+                .as_ref()
+                .is_none_or(|d| d == &panel.current_path)
+        {
+            panel.terminal_names()
+        } else {
+            &self.file_ui.shell_names
+        };
+        let directory = if tab.protocol() == ProtocolKind::Ssh {
+            screen
+                .reported_directory
+                .clone()
+                .filter(|_| screen.scrollback_offset == 0)
+        } else {
+            self.file_ui
+                .shell_directory
+                .as_ref()
+                .filter(|(id, _)| *id == tab.id)
+                .map(|(_, s)| s.clone())
+                .or_else(|| config.working_dir.as_deref()?.to_str().map(str::to_owned))
+        };
+        let mut listing = Listing {
+            tab: tab.id,
+            pid: session.process_id(),
+            directory: directory.map(Arc::from),
+            items: terminal_listing::detect(screen, names),
+        };
+        // A single explicit path in unrecognized output is still draggable.
+        // Do not replace real filenames with a fragment or a whole ls row.
+        if self.file_ui.picked.is_none()
+            && let Some(manual) = self
+                .terminal_view_state
+                .borrow()
+                .selected_path(tab.id, screen)
+            && !listing.items.iter().any(|item| {
+                item.spans
+                    .iter()
+                    .any(|span| manual.spans.iter().any(|s| overlaps(s, span)))
+            })
+        {
+            let at = listing
+                .items
+                .partition_point(|i| i.location() < manual.location());
+            listing.items.insert(at, manual);
+        }
+        Some(listing)
+    }
+
+    /// A resize changes the physical row of every item after a new wrap.
+    /// Keep the original paths and metadata, updating only their hit areas.
+    pub(in crate::app) fn reanchor_terminal_selection(&mut self, tab_id: u64) {
+        let Some((pick, false)) = &self.file_ui.picked else {
+            return;
+        };
+        let Some(tab) = self
+            .active_tab()
+            .filter(|t| t.id == tab_id && t.id == pick.tab)
+        else {
+            return;
+        };
+        let TabKind::LocalTerminal { session, .. } = &tab.kind else {
+            return;
+        };
+        let Some(listing) = self.terminal_listing(tab, &session.snapshot()) else {
+            return;
+        };
+        if pick.pid != listing.pid {
+            return;
+        }
+
+        let mut items = pick.items.to_vec();
+        for original in &mut items {
+            let mut matching = listing.items.iter().filter(|fresh| {
+                fresh.name == original.name
+                    && fresh.display == original.display
+                    && fresh.shares_parent(original)
+                    && fresh.bytes == original.bytes
+                    && fresh.kind.zip(original.kind).is_none_or(|(a, b)| a == b)
+                    && fresh.source_directory(listing.directory.as_deref()) == pick.parent(original)
+            });
+            // Repeated paths in the same history are ambiguous. Never move
+            // the highlight onto an arbitrary occurrence.
+            if let Some(hit) = matching.next()
+                && matching.next().is_none()
+            {
+                original.spans.clone_from(&hit.spans);
+                original.offset = hit.offset;
+            }
+        }
+        items.sort_by_key(ListingItem::location);
+        if let Some((pick, _)) = &mut self.file_ui.picked {
+            pick.items = items.into();
+        }
+    }
+
+    pub(in crate::app) fn terminal_gesture_hint(&self, cx: &gpui::App) -> Option<String> {
+        if self.file_ui.opening.is_some() {
+            return Some(
+                if self
+                    .active_tab()
+                    .is_some_and(|t| t.protocol() == ProtocolKind::Ssh)
+                {
+                    "正在打开远程文件…  ·  Esc 取消"
+                } else {
+                    "正在打开…  ·  Esc 取消"
+                }
+                .into(),
+            );
+        }
+        let count = self.file_ui.selection_count.get();
+        let picked = self.file_ui.picked.as_ref();
+        let (multi, open) = if cx.platform_info().is_mac() {
+            ("⌘", "⌥ Option")
+        } else {
+            ("Ctrl", "Alt")
+        };
+        match self.file_ui.intent {
+            TerminalIntent::Open => Some(format!("{open} 点按  ·  用系统打开单个文件或目录")),
+            TerminalIntent::Select if picked.is_some() => Some(format!(
+                "已选 {count} 项  ·  {multi} 点按增减  ·  Shift 拖动发送"
+            )),
+            TerminalIntent::Select => Some(format!(
+                "{multi} 点按多选  ·  Shift 拖动发送  ·  {open} 点按打开"
+            )),
+            TerminalIntent::Drag if count > 0 => {
+                Some(format!("Shift 拖动选区发送 {count} 项  ·  Esc 取消"))
+            }
+            TerminalIntent::Drag => Some(format!("Shift 拖动发送  ·  {multi} 点按多选")),
+            TerminalIntent::Copy if picked.is_none() && count > 0 => Some(format!(
+                "已复制文字  ·  Shift 拖动发送 {count} 项  ·  {open} 点按打开"
+            )),
+            TerminalIntent::Copy if picked.is_some_and(|(_, dragging)| !dragging) => {
+                Some(format!("已选 {count} 项  ·  Shift 拖动发送  ·  Esc 取消"))
+            }
+            _ => None,
+        }
+    }
+
+    pub(in crate::app) fn cancel_terminal_gesture(&mut self) -> bool {
+        let opening = self.file_ui.cancel_open();
+        let dragging = self.file_ui.selection_drag.take().is_some();
+        if opening {
+            self.status_message.clear();
+        }
+        opening || dragging
+    }
+
+    pub(in crate::app) fn begin_terminal_selection(
+        &mut self,
+        e: &MouseDownEvent,
+        click: Option<ListingItem>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_terminal_gesture();
+        self.file_ui.picked = None;
+        self.set_focused_target(FocusedTarget::TerminalViewport);
+        window.focus(&self.focus_handle, cx);
+        let selecting_files =
+            TerminalIntent::for_modifiers(e.modifiers, cx) == TerminalIntent::Select;
+        self.file_ui.selection_drag = Some(if selecting_files {
+            SelectionDrag::Files
+        } else {
+            SelectionDrag::Text(click.map(Box::new))
+        });
+        self.terminal_view_state
+            .borrow_mut()
+            .start_selection(e.position, false);
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    pub(in crate::app) fn finish_terminal_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.file_ui.selection_drag.take() else {
+            return;
+        };
+        let mut view = self.terminal_view_state.borrow_mut();
+        if !view.is_selecting() {
+            return;
+        }
+        let selected = view.end_selection();
+        match drag {
+            SelectionDrag::Text(file) => {
+                if !selected && let Some(file) = file {
+                    view.select_listing_items(std::slice::from_ref(&file));
+                }
+                if let Some(text) = view.selected_text().filter(|s| !s.is_empty()) {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                }
+            }
+            SelectionDrag::Files => {
+                let spans = view.selection_spans();
+                drop(view);
+                if selected
+                    && let Some(tab) = self.active_tab()
+                    && let TabKind::LocalTerminal { session, .. } = &tab.kind
+                    && let Some(listing) = self.terminal_listing(tab, &session.snapshot())
+                {
+                    let files = listing.in_selection(&spans);
+                    if !files.is_empty() {
+                        self.file_ui.picked = Some((listing.pick(files), false));
+                    }
+                }
+                self.terminal_view_state.borrow_mut().clear_selection();
+            }
+        }
+        cx.notify();
+    }
+}

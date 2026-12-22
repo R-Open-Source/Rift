@@ -7,18 +7,45 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
-[[bin]]
-name = "rtermx-plugin-sample"
-path = "src/bin/rtermx-plugin-sample.rs"
-
 [dependencies]
 portable-pty.workspace = true
 rtermx-core.workspace = true
-rtermx-plugins.workspace = true
 rtermx-protocols.workspace = true
 rtermx-terminal.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }
+flate2 = "1"
+same-file = "1"
+semver = "1"
+sha2.workspace = true
+ssh-key = { version = "0.7.1", default-features = false, features = ["std", "ed25519", "encryption", "getrandom"] }
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2"] }
+zeroize = "1.9"
+
+tempfile = "3"
+uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process", "event", "fs"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6.3", features = ["apple-native"] }
+security-framework = "3"
+block2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWorkspace", "NSRunningApplication", "block2"] }
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSFileManager", "NSURL", "NSError", "NSString", "NSArray", "NSDictionary"] }
+
+[target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
+trash = { version = "5.4.2", default-features = false, features = ["freedesktop", "coinit_apartmentthreaded", "jiff"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3.6.3", features = ["windows-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6.3", features = ["sync-secret-service", "crypto-rust", "vendored"] }
 
 [lints]
 workspace = true

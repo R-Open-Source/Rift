@@ -1,10 +1,25 @@
+mod async_ops;
+#[cfg(unix)]
+mod control;
+mod files;
+mod fonts;
+use crate::file_browser::{FileBrowser, FilePane, LEFT, Navigation, RIGHT};
+use files::FileUi;
+mod host;
+mod icons;
+mod management;
+mod update;
+mod workspace;
+
+use icons::{Icon, dot, hint, icon_button};
+use workspace::{Workspace, motion::ButtonMotion};
+
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-static EPHEMERAL_APP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
+use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, Context, FocusHandle, Focusable, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, ParentElement, Render, SharedString, StatefulInteractiveElement,
@@ -12,21 +27,24 @@ use gpui::{
 };
 use rtermx_core::{
     ConnectionConfig, ConnectionProfile, LocalTerminalConfig, ProfileStore, ProtocolError,
-    ProtocolKind, RemoteFs, SettingsStore, ShellSession, TerminalSize, TerminalTarget,
-    build_local_launch_spec, parse_quick_uri,
+    ProtocolKind, RemoteFs, SettingsStore, ShellSession, TerminalTarget, WindowMaterial,
+    parse_quick_uri,
 };
 use rtermx_desktop::{
-    DesktopPluginDownloader, DetectedTerminal, SystemTerminalLauncher, TerminalLauncher,
-    build_desktop_registry, detect_installed_terminals, launch_profile_in_terminal,
+    DetectedTerminal, SystemTerminalLauncher, TerminalLauncher, build_desktop_registry,
+    detect_installed_terminals, launch_profile_in_terminal,
 };
-use rtermx_plugins::{PluginDownloader, PluginInstallStatus, PluginManager, current_target_triple};
-use rtermx_protocols::{BackendStatus, LocalFs, ProtocolRegistry, describe_protocol_with_plugins};
+use rtermx_protocols::{LocalFs, ProtocolRegistry};
 use rtermx_terminal::WakeCallback;
 use unicode_width::UnicodeWidthChar;
 
 use crate::form::{ConnectionDraft, CustomTerminalDraft};
 use crate::session_tab::{TabKind, WorkspaceTab, format_bytes};
 use crate::theme::ThemePalette;
+
+#[path = "text_input.rs"]
+mod text_input;
+use text_input::{InputText, TextEditor};
 
 /// Filter selection for the connection sidebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -50,12 +68,19 @@ impl ProtocolFilter {
 pub enum FocusedTarget {
     #[default]
     None,
-    QuickUri,
-    SidebarSearch,
+    ConnectionSearch,
+    GroupQuery,
+    SessionSearch,
+    FontSearch,
+    TabName,
     TerminalViewport,
     TerminalCommand,
     ProfileName,
     ProfileGroup,
+    ProfileTags,
+    ProfilePassword,
+    KeyConfirmation,
+    HostPickerSearch,
     ProfileHost,
     ProfilePort,
     ProfileUsername,
@@ -76,18 +101,37 @@ pub enum FocusedTarget {
     CustomTermBaseArgs,
     CustomTermCwdArgs,
     CustomTermExecArgs,
-    PluginCatalogUrl,
-    PluginLocalDir,
+    FileFilter(usize),
+    FileName,
+    SendFrom,
+    SendTo,
+    FileAddress,
+    FilePath(usize),
+    AuthId,
+    AuthSecret,
+    AuthToken,
+    ForwardName,
+    BindHost,
+    BindPort,
+    TargetHost,
+    TargetPort,
 }
 
 /// Main `rtermx` desktop application view built with **GPUI**.
 pub struct RtermxApp {
+    ui: Workspace,
+    #[cfg(unix)]
+    control: control::LocalControl,
+    file_ui: FileUi,
+    management: management::Management,
+    updates: update::Updates,
+    fonts: fonts::Fonts,
     store: ProfileStore,
     settings: SettingsStore,
-    plugin_manager: Arc<Mutex<PluginManager>>,
+    vault: rtermx_desktop::CredentialVault,
+    ssh_options: rtermx_desktop::SshOptions,
     registry: ProtocolRegistry,
     launcher: Arc<dyn TerminalLauncher>,
-    downloader: Arc<dyn PluginDownloader>,
     detected_terminals: Vec<DetectedTerminal>,
     filter: ProtocolFilter,
     search_query: String,
@@ -96,14 +140,17 @@ pub struct RtermxApp {
     active_tab: Option<usize>,
     next_tab_id: u64,
     draft: ConnectionDraft,
+    host_form: host::HostForm,
+    editing_profile_id: Option<String>,
     show_new_profile_modal: bool,
     custom_term_draft: CustomTerminalDraft,
-    plugin_catalog_url_input: String,
-    plugin_local_dir_input: String,
     focus_handle: FocusHandle,
     focused_target: FocusedTarget,
+    text_editor: TextEditor,
     pty_dirty: Arc<AtomicBool>,
+    _repaint_task: gpui::Task<()>,
     resolved_terminal_font: String,
+    terminal_view_state: std::rc::Rc<std::cell::RefCell<crate::terminal_view::TerminalViewState>>,
     status_message: String,
 }
 
@@ -113,16 +160,14 @@ impl RtermxApp {
     pub fn with_dependencies(
         store: ProfileStore,
         settings: SettingsStore,
-        plugin_manager: Arc<Mutex<PluginManager>>,
         launcher: Arc<dyn TerminalLauncher>,
-        downloader: Arc<dyn PluginDownloader>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let registry = build_desktop_registry(Arc::clone(&plugin_manager));
-        let detected_terminals = detect_installed_terminals(&settings.settings().all_terminals());
+        let registry = build_desktop_registry();
+        let detected_terminals = Vec::new();
         let pty_dirty = Arc::new(AtomicBool::new(false));
         let focus_handle = cx.focus_handle();
-        let available_fonts = cx.text_system().all_font_names();
+        let available_fonts = fonts::register_bundled(cx.text_system());
         let resolved_terminal_font = resolve_terminal_font_family(
             &settings.settings().embedded_font_family,
             &available_fonts,
@@ -130,13 +175,15 @@ impl RtermxApp {
 
         // Background repaint pump for live PTY output (~60fps check, notifies ONLY when dirty).
         let dirty_flag = Arc::clone(&pty_dirty);
-        cx.spawn(async move |this, cx| {
+        let repaint_task = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(16))
                     .await;
                 if dirty_flag.swap(false, Ordering::AcqRel) {
-                    let updated = this.update(cx, |_, cx| {
+                    let updated = this.update(cx, |_app, cx| {
+                        #[cfg(unix)]
+                        _app.process_control(cx);
                         cx.notify();
                     });
                     if updated.is_err() {
@@ -144,16 +191,21 @@ impl RtermxApp {
                     }
                 }
             }
-        })
-        .detach();
+        });
 
-        Self {
+        let mut app = Self {
+            ui: Workspace::default(),
+            #[cfg(unix)]
+            control: Default::default(),
+            vault: rtermx_desktop::CredentialVault::in_memory(),
+            ssh_options: Default::default(),
+            file_ui: FileUi::default(),
+            management: Default::default(),
+            updates: update::Updates::new(),
             store,
             settings,
-            plugin_manager,
             registry,
             launcher,
-            downloader,
             detected_terminals,
             filter: ProtocolFilter::All,
             search_query: String::new(),
@@ -162,41 +214,33 @@ impl RtermxApp {
             active_tab: None,
             next_tab_id: 1,
             draft: ConnectionDraft::default(),
+            host_form: Default::default(),
+            editing_profile_id: None,
             show_new_profile_modal: false,
             custom_term_draft: CustomTerminalDraft::ghostty_example(),
-            plugin_catalog_url_input: String::new(),
-            plugin_local_dir_input: String::new(),
             focus_handle,
-            focused_target: FocusedTarget::None,
+            focused_target: FocusedTarget::ConnectionSearch,
+            text_editor: TextEditor::default(),
             pty_dirty,
+            _repaint_task: repaint_task,
             resolved_terminal_font,
-            status_message:
-                "Ready — GPUI desktop workspace | Custom Terminals (Ghostty) | On-Demand Plugins (SFTP/SMB/S3)"
-                    .to_string(),
-        }
+            terminal_view_state: std::rc::Rc::new(std::cell::RefCell::new(
+                crate::terminal_view::TerminalViewState::with_fonts(&available_fonts),
+            )),
+            status_message: "就绪".to_string(),
+            fonts: fonts::Fonts::new(available_fonts),
+        };
+        app.restore_fonts(cx);
+        app
     }
 
-    /// Creates an in-memory application instance using real system terminal launcher & downloader.
+    /// Creates an in-memory workspace.
     pub fn new(store: ProfileStore, cx: &mut Context<Self>) -> Self {
         let settings = SettingsStore::new_in_memory();
-        let seq = EPHEMERAL_APP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_base =
-            std::env::temp_dir().join(format!("rtermx-mem-plugins-{}-{seq}", std::process::id()));
-        let plugin_manager = Arc::new(Mutex::new(PluginManager::new(
-            tmp_base.join("installed"),
-            tmp_base.join("plugins.toml"),
-        )));
-        Self::with_dependencies(
-            store,
-            settings,
-            plugin_manager,
-            Arc::new(SystemTerminalLauncher),
-            Arc::new(DesktopPluginDownloader),
-            cx,
-        )
+        Self::with_dependencies(store, settings, Arc::new(SystemTerminalLauncher), cx)
     }
 
-    /// Loads persisted profiles, settings, and plugins from platform-standard config/data dirs.
+    /// Loads persisted profiles and settings from platform-standard config/data dirs.
     pub fn load_default(cx: &mut Context<Self>) -> Self {
         let mut startup_note: Option<String> = None;
         let store = match ProfileStore::default_config_path() {
@@ -204,7 +248,7 @@ impl RtermxApp {
                 Ok(store) => store,
                 Err(err) => {
                     startup_note = Some(format!(
-                        "Loaded starter profiles (could not read {}: {err})",
+                        "无法读取连接文件 {}：{err}；已载入默认连接",
                         path.display()
                     ));
                     ProfileStore::with_starter_profiles()
@@ -219,31 +263,32 @@ impl RtermxApp {
             None => SettingsStore::new_in_memory(),
         };
 
-        let plugin_manager = Arc::new(Mutex::new(PluginManager::load_default()));
-        let mut app = Self::with_dependencies(
-            store,
-            settings,
-            plugin_manager,
-            Arc::new(SystemTerminalLauncher),
-            Arc::new(DesktopPluginDownloader),
-            cx,
-        );
+        let mut app =
+            Self::with_dependencies(store, settings, Arc::new(SystemTerminalLauncher), cx);
+        app.vault = rtermx_desktop::CredentialVault::system();
+        app.management.public_key_dir =
+            std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                .map(|home| PathBuf::from(home).join(".ssh"));
+        #[cfg(unix)]
+        app.restore_control();
+        app.ui.unified_titlebar = cfg!(target_os = "macos");
+        app.schedule_update_checks(cx);
+        app.sync_motion_preference(cx);
         if let Some(note) = startup_note {
             app.status_message = note;
         }
         app
     }
 
+    pub fn set_ssh_options(&mut self, options: rtermx_desktop::SshOptions) {
+        self.ssh_options = options;
+    }
     pub fn store(&self) -> &ProfileStore {
         &self.store
     }
 
     pub fn settings(&self) -> &SettingsStore {
         &self.settings
-    }
-
-    pub fn plugin_manager(&self) -> &Arc<Mutex<PluginManager>> {
-        &self.plugin_manager
     }
 
     pub fn detected_terminals(&self) -> &[DetectedTerminal] {
@@ -296,10 +341,12 @@ impl RtermxApp {
 
     pub fn set_filter(&mut self, filter: ProtocolFilter) {
         self.filter = filter;
+        self.reset_library_cursor();
     }
 
     pub fn set_search_query(&mut self, query: impl Into<String>) {
         self.search_query = query.into();
+        self.reset_library_cursor();
     }
 
     pub fn set_quick_uri(&mut self, uri: impl Into<String>) {
@@ -316,9 +363,7 @@ impl RtermxApp {
         match self.settings.set_default_terminal(target.clone()) {
             Ok(()) => {
                 self.status_message = match &target {
-                    TerminalTarget::Embedded => {
-                        "Default terminal set to Built-in GPUI Terminal".to_string()
-                    }
+                    TerminalTarget::Embedded => "默认终端已设为内置终端".to_string(),
                     TerminalTarget::External { terminal_id } => {
                         let label = self
                             .settings
@@ -326,7 +371,7 @@ impl RtermxApp {
                             .find_terminal(terminal_id)
                             .map(|t| t.name)
                             .unwrap_or_else(|| terminal_id.clone());
-                        format!("Default terminal set to external '{label}'")
+                        format!("默认终端已设为「{label}」")
                     }
                 };
                 self.persist_settings();
@@ -346,8 +391,8 @@ impl RtermxApp {
                     Ok(()) => {
                         self.custom_term_draft = CustomTerminalDraft::ghostty_example();
                         self.refresh_detected_terminals();
+                        self.status_message = format!("已保存自定义终端「{name}」（{id}）");
                         self.persist_settings();
-                        self.status_message = format!("Saved custom terminal '{name}' (id: {id})");
                         true
                     }
                     Err(err) => {
@@ -367,8 +412,8 @@ impl RtermxApp {
         match self.settings.remove_custom_terminal(id) {
             Ok(removed) => {
                 self.refresh_detected_terminals();
+                self.status_message = format!("已移除自定义终端「{}」", removed.name);
                 self.persist_settings();
-                self.status_message = format!("Removed custom terminal '{}'", removed.name);
             }
             Err(err) => {
                 self.status_message = err.to_string();
@@ -382,31 +427,135 @@ impl RtermxApp {
     }
 
     pub fn open_new_profile_modal(&mut self, protocol: Option<ProtocolKind>) {
+        self.editing_profile_id = None;
         self.draft = ConnectionDraft::for_protocol(
             protocol
                 .or_else(|| self.filter.as_option())
+                .filter(|p| *p != ProtocolKind::Sftp)
                 .unwrap_or(ProtocolKind::Ssh),
         );
-        self.show_new_profile_modal = true;
-        self.focused_target = FocusedTarget::ProfileName;
+        if protocol.is_none() && self.active_tab.is_none() {
+            self.draft.group = self
+                .ui
+                .groups
+                .selected_name()
+                .unwrap_or_default()
+                .to_owned();
+        }
+        self.begin_profile_form();
+    }
+
+    /// Opens the saved connection in the same form used to create connections.
+    pub fn open_edit_profile(&mut self, id: &str) {
+        let Some(profile) = self.store.get(id) else {
+            self.status_message = format!("连接“{id}”已不存在");
+            return;
+        };
+        self.draft = ConnectionDraft::from_profile(profile);
+        self.editing_profile_id = Some(profile.id.clone());
+        self.begin_profile_form();
+    }
+
+    pub fn is_editing_profile(&self) -> bool {
+        self.editing_profile_id.is_some()
     }
 
     pub fn close_new_profile_modal(&mut self) {
+        self.text_editor.clear_secret();
+        if self.restore_parent_form() {
+            return;
+        }
         self.show_new_profile_modal = false;
-        self.focused_target = FocusedTarget::None;
+        self.editing_profile_id = None;
+        self.host_form = Default::default();
+        self.restore_workspace_focus();
+    }
+
+    fn pending_profile(&self) -> Result<ConnectionProfile, rtermx_core::CoreError> {
+        self.store.validate_group_selection(&self.draft.group)?;
+        match self.editing_profile_id.as_deref() {
+            Some(id) => match self.store.get(id) {
+                Some(original) => self.draft.build_updated_profile(original, &self.store),
+                None => Err(rtermx_core::CoreError::ProfileNotFound(id.to_string())),
+            },
+            None => self.draft.build_profile(&self.store),
+        }
     }
 
     pub fn save_new_profile(&mut self) -> bool {
-        match self.draft.build_profile(&self.store) {
+        match self.pending_profile() {
             Ok(profile) => {
                 let name = profile.name.clone();
-                match self.store.add(profile) {
+                let retired = self
+                    .editing_profile_id
+                    .as_deref()
+                    .and_then(|id| self.store.get(id))
+                    .filter(|old| {
+                        rtermx_desktop::LoginKey::for_profile(old)
+                            != rtermx_desktop::LoginKey::for_profile(&profile)
+                    })
+                    .cloned();
+                let updated = profile.clone();
+                // Keep the form and current in-memory store intact when persistence fails.
+                let mut next_store = self.store.clone();
+                let result = if self.is_editing_profile() {
+                    next_store.upsert(profile)
+                } else {
+                    next_store.add(profile)
+                }
+                .and_then(|()| {
+                    if updated.kind() == ProtocolKind::Ssh {
+                        next_store.ssh_gateways(&updated)?;
+                    }
+                    next_store.save()
+                });
+                match result {
                     Ok(()) => {
+                        if let Some(original) = self
+                            .editing_profile_id
+                            .as_deref()
+                            .and_then(|id| self.store.get(id))
+                        {
+                            // A failed attempt keeps a snapshot in its tab. Retry
+                            // must use the saved edits, never the stale endpoint.
+                            for tab in &mut self.tabs {
+                                if let TabKind::RemoteProfile {
+                                    profile,
+                                    probe_report,
+                                    last_error,
+                                    browser,
+                                } = &mut tab.kind
+                                    && profile.id == original.id
+                                    && profile.config == original.config
+                                    && updated.kind().supports_filesystem()
+                                {
+                                    tab.operation_id += 1;
+                                    tab.title = updated.name.clone();
+                                    tab.source_profile = Some(updated.clone());
+                                    *profile = updated.clone();
+                                    *probe_report = None;
+                                    *last_error = None;
+                                    if let Some(browser) = browser {
+                                        browser.panes[RIGHT].loading = None;
+                                        tab.loading = browser.panes[LEFT].loading.clone();
+                                    }
+                                    self.file_ui.reset_auth(tab.id);
+                                }
+                            }
+                        }
+                        self.store = next_store;
+                        if let Some(old) = retired {
+                            self.management.cleanup.push(old);
+                        }
+                        self.profile_saved(&updated);
                         self.draft.error = None;
-                        self.show_new_profile_modal = false;
-                        self.focused_target = FocusedTarget::None;
-                        self.status_message = format!("Saved profile '{name}'");
-                        self.persist_store();
+                        self.close_new_profile_modal();
+                        if self.show_new_profile_modal {
+                            self.draft.error = None;
+                            self.draft.jump_host.clear();
+                            self.draft.jump_profile_id = Some(updated.id);
+                        }
+                        self.status_message = format!("已保存连接“{name}”");
                         true
                     }
                     Err(err) => {
@@ -423,14 +572,24 @@ impl RtermxApp {
     }
 
     pub fn delete_profile(&mut self, id: &str) {
-        match self.store.remove(id) {
+        let mut next = self.store.clone();
+        match next.remove(id).and_then(|removed| {
+            next.save()?;
+            Ok(removed)
+        }) {
             Ok(removed) => {
-                self.status_message = format!("Deleted profile '{}'", removed.name);
-                self.persist_store();
+                self.store = next;
+                let prefs = self.settings.settings_mut();
+                let n = prefs.recent_profiles.len();
+                prefs.recent_profiles.retain(|saved| saved != id);
+                if prefs.pinned_profiles.remove(id) || n != prefs.recent_profiles.len() {
+                    self.persist_settings();
+                }
+                self.reset_library_cursor();
+                self.status_message = format!("已删除连接「{}」", removed.name);
+                self.management.cleanup.push(removed);
             }
-            Err(err) => {
-                self.status_message = err.to_string();
-            }
+            Err(e) => self.status_message = format!("删除失败，{e}"),
         }
     }
 
@@ -447,80 +606,86 @@ impl RtermxApp {
         })
     }
 
-    /// Opens a profile respecting custom terminal settings (for Local/SSH) and dynamic plugin
-    /// availability (for SFTP/SMB/S3).
+    /// Opens shell connections inside the workspace. Legacy external-terminal defaults and
+    /// per-profile overrides remain readable for compatibility but never change this behavior.
+    /// Storage connections use the configured filesystem provider.
     pub fn open_profile(&mut self, profile: ConnectionProfile) {
+        if let Err(err) = profile.validate() {
+            self.status_message = format!("连接配置无效：{err}");
+            return;
+        }
         match &profile.config {
-            ConnectionConfig::LocalTerminal(cfg) => {
-                let effective = self
-                    .settings
-                    .settings()
-                    .resolve_effective_terminal(cfg.terminal_target.as_ref());
-                match effective {
-                    TerminalTarget::Embedded => {
-                        self.open_embedded_local_terminal(profile.name, cfg.clone());
-                    }
-                    TerminalTarget::External { terminal_id } => {
-                        self.launch_in_external_terminal(&profile, &terminal_id);
-                    }
-                }
-            }
-            ConnectionConfig::Ssh(cfg) => {
-                let effective = self
-                    .settings
-                    .settings()
-                    .resolve_effective_terminal(cfg.terminal_target.as_ref());
-                match effective {
-                    TerminalTarget::External { terminal_id } => {
-                        self.launch_in_external_terminal(&profile, &terminal_id);
-                    }
-                    TerminalTarget::Embedded => {
-                        let id = self.alloc_tab_id();
-                        let endpoint = profile.endpoint_summary();
-                        let tab = WorkspaceTab::open_remote_profile(id, profile, None);
-                        self.tabs.push(tab);
-                        self.active_tab = Some(self.tabs.len() - 1);
-                        self.reconcile_focus_for_active_tab();
-                        self.status_message = format!("Opened {endpoint}");
-                    }
-                }
+            ConnectionConfig::LocalTerminal(_) | ConnectionConfig::Ssh(_) => {
+                self.open_embedded_profile(profile);
             }
             ConnectionConfig::Sftp(_) | ConnectionConfig::Smb(_) | ConnectionConfig::S3(_) => {
-                let id = self.alloc_tab_id();
-                match self.registry.open_remote_fs(&profile) {
-                    Ok(remote_fs) => {
-                        let badge = format!("{} PLUGIN", profile.kind().short_label());
-                        let title = profile.name.clone();
-                        let endpoint = profile.endpoint_summary();
-                        let tab = WorkspaceTab::open_file_browser(id, title, badge, remote_fs);
-                        self.tabs.push(tab);
-                        self.active_tab = Some(self.tabs.len() - 1);
-                        self.reconcile_focus_for_active_tab();
-                        self.status_message = format!("Connected to {endpoint} via plugin");
+                if self.reuse_storage_tab(&profile) {
+                    if self.active_tab().is_some_and(|t| {
+                        t.files().is_some_and(|b| b.active == RIGHT) && self.can_retry_storage(t.id)
+                    }) {
+                        self.retry_active_remote_profile();
                     }
-                    Err(ProtocolError::PluginRequired { plugin_id, .. }) => {
-                        let endpoint = profile.endpoint_summary();
-                        let tab =
-                            WorkspaceTab::open_remote_profile(id, profile, Some(plugin_id.clone()));
-                        self.tabs.push(tab);
-                        self.active_tab = Some(self.tabs.len() - 1);
-                        self.reconcile_focus_for_active_tab();
-                        self.status_message = format!(
-                            "Opened {endpoint} — install plugin '{plugin_id}' on demand to browse"
-                        );
-                    }
-                    Err(err) => {
-                        let mut tab = WorkspaceTab::open_remote_profile(id, profile, None);
-                        if let TabKind::RemoteProfile { last_error, .. } = &mut tab.kind {
-                            *last_error = Some(err.to_string());
-                        }
-                        self.tabs.push(tab);
-                        self.active_tab = Some(self.tabs.len() - 1);
-                        self.reconcile_focus_for_active_tab();
-                        self.status_message = format!("Plugin connection failed: {err}");
-                    }
+                    return;
+                }
+                self.storage_destination(profile);
+                self.retry_active_remote_profile();
+            }
+        }
+    }
+
+    /// Executes a local shell or the system OpenSSH client directly in a PTY.
+    /// The SSH command is passed as argv, never evaluated by a shell.
+    pub fn open_embedded_profile(&mut self, profile: ConnectionProfile) {
+        if let Err(err) = profile.validate() {
+            self.status_message = format!("连接配置无效：{err}");
+            return;
+        }
+        let config = match &profile.config {
+            ConnectionConfig::LocalTerminal(config) => config.clone(),
+            ConnectionConfig::Ssh(config) => {
+                let mut argv = rtermx_core::build_ssh_argv(config).into_iter();
+                LocalTerminalConfig {
+                    shell: argv.next(),
+                    args: argv.collect(),
+                    ..LocalTerminalConfig::default()
                 }
             }
+            _ => return,
+        };
+        let id = self.alloc_tab_id();
+        let ssh = if profile.kind() == ProtocolKind::Ssh {
+            match rtermx_desktop::SshLink::from_store(
+                profile.clone(),
+                &self.store,
+                self.vault.clone(),
+                self.ssh_options.clone(),
+                self.make_wake(),
+            ) {
+                Ok(s) => Some(Arc::new(s)),
+                Err(e) => {
+                    self.status_message = e;
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        match WorkspaceTab::open_shell(
+            id,
+            profile.name.clone(),
+            config,
+            Some(self.make_wake()),
+            ssh,
+        ) {
+            Ok(mut tab) => {
+                self.remember_profile(&profile);
+                self.status_message = format!("已打开 {}", profile.endpoint_summary());
+                tab.source_profile = Some(profile);
+                self.tabs.push(tab);
+                self.active_tab = Some(self.tabs.len() - 1);
+                self.reconcile_focus_for_active_tab();
+            }
+            Err(err) => self.status_message = format!("打开终端失败：{err}"),
         }
     }
 
@@ -532,10 +697,10 @@ impl RtermxApp {
                 self.tabs.push(tab);
                 self.active_tab = Some(self.tabs.len() - 1);
                 self.focused_target = FocusedTarget::TerminalViewport;
-                self.status_message = format!("Opened embedded local terminal '{title}'");
+                self.status_message = format!("已打开本地终端「{title}」");
             }
             Err(err) => {
-                self.status_message = format!("Failed to open terminal: {err}");
+                self.status_message = format!("打开终端失败：{err}");
             }
         }
     }
@@ -544,20 +709,20 @@ impl RtermxApp {
     /// (such as Ghostty).
     pub fn launch_in_external_terminal(&mut self, profile: &ConnectionProfile, terminal_id: &str) {
         let Some(terminal) = self.settings.settings().find_terminal(terminal_id) else {
-            self.status_message = format!("External terminal '{terminal_id}' is not configured");
+            self.status_message = format!("尚未配置外部终端「{terminal_id}」");
             return;
         };
         match launch_profile_in_terminal(profile, &terminal, self.launcher.as_ref()) {
             Ok(spec) => {
                 self.status_message = format!(
-                    "Launched '{}' in {}: {}",
+                    "已将「{}」交给 {}：{}",
                     profile.name,
                     terminal.name,
                     spec.display_command()
                 );
             }
             Err(err) => {
-                self.status_message = format!("Failed to launch {}: {err}", terminal.name);
+                self.status_message = format!("启动 {} 失败：{err}", terminal.name);
             }
         }
     }
@@ -566,7 +731,7 @@ impl RtermxApp {
         let raw = self.quick_uri.trim().to_string();
         if raw.is_empty() {
             self.status_message =
-                "Enter a quick URI (e.g. ssh://user@host?terminal=ghostty, sftp://..., smb://host/share, s3://bucket, local://)"
+                "输入连接地址，例如 ssh://user@host、smb://host/share、s3://bucket 或 local://"
                     .to_string();
             return;
         }
@@ -582,12 +747,27 @@ impl RtermxApp {
     }
 
     pub fn open_local_files_tab(&mut self, fs: LocalFs) {
-        let id = self.alloc_tab_id();
         let root = fs.root_path();
-        self.tabs.push(WorkspaceTab::open_local_files(id, fs));
-        self.active_tab = Some(self.tabs.len() - 1);
+        if let Some(index) = self.transfer_index() {
+            self.select_tab(index);
+            let browser = self.tabs[index].files_mut().unwrap();
+            if browser.panes[LEFT].choose_server
+                || browser.panes[LEFT].current_path != root
+                || browser.panes[LEFT].profile.is_some()
+            {
+                let mut pane = FilePane::local(fs);
+                pane.generation = browser.panes[LEFT].generation + 1;
+                pane.load();
+                browser.panes[LEFT] = pane;
+            }
+            browser.active = LEFT;
+        } else {
+            let id = self.alloc_tab_id();
+            self.tabs.push(WorkspaceTab::open_local_files(id, fs));
+            self.active_tab = Some(self.tabs.len() - 1);
+        }
         self.reconcile_focus_for_active_tab();
-        self.status_message = format!("Browsing local directory {root}");
+        self.status_message = format!("正在浏览本地目录 {root}");
     }
 
     pub fn open_terminals_manager_tab(&mut self) {
@@ -598,106 +778,13 @@ impl RtermxApp {
         {
             self.active_tab = Some(idx);
             self.reconcile_focus_for_active_tab();
-            self.refresh_detected_terminals();
             return;
         }
-        self.refresh_detected_terminals();
         let id = self.alloc_tab_id();
         self.tabs.push(WorkspaceTab::open_terminals_manager(id));
         self.active_tab = Some(self.tabs.len() - 1);
         self.reconcile_focus_for_active_tab();
-        self.status_message =
-            "Managing custom external terminals (Ghostty, WezTerm, Alacritty, Custom)".to_string();
-    }
-
-    pub fn open_plugins_manager_tab(&mut self) {
-        if let Some(idx) = self
-            .tabs
-            .iter()
-            .position(|t| matches!(t.kind, TabKind::PluginsManager))
-        {
-            self.active_tab = Some(idx);
-            self.reconcile_focus_for_active_tab();
-            self.rescan_plugins();
-            return;
-        }
-        self.rescan_plugins();
-        let id = self.alloc_tab_id();
-        self.tabs.push(WorkspaceTab::open_plugins_manager(id));
-        self.active_tab = Some(self.tabs.len() - 1);
-        self.reconcile_focus_for_active_tab();
-        self.status_message = "Managing on-demand protocol plugins (SFTP, SMB, S3)".to_string();
-    }
-
-    pub fn rescan_plugins(&mut self) {
-        if let Ok(mut mgr) = self.plugin_manager.lock() {
-            if let Err(err) = mgr.scan() {
-                self.status_message = format!("Plugin scan error: {err}");
-            } else {
-                self.status_message = format!(
-                    "Scanned plugins ({} installed)",
-                    mgr.installed_plugins().len()
-                );
-            }
-        }
-    }
-
-    pub fn refresh_plugin_catalog_from_url(&mut self, url: impl Into<String>) -> bool {
-        let url = url.into();
-        let trimmed = url.trim();
-        if trimmed.is_empty() {
-            self.status_message =
-                "Enter a plugin catalog URL (https://.../catalog.toml or file:///.../catalog.json)"
-                    .to_string();
-            return false;
-        }
-        let result = match self.plugin_manager.lock() {
-            Ok(mut mgr) => mgr.refresh_catalog_from_url(trimmed, self.downloader.as_ref()),
-            Err(_) => {
-                self.status_message = "Plugin manager lock poisoned".to_string();
-                return false;
-            }
-        };
-        match result {
-            Ok(count) => {
-                self.plugin_catalog_url_input.clear();
-                self.status_message =
-                    format!("Loaded plugin catalog ({count} entries) from {trimmed}");
-                true
-            }
-            Err(err) => {
-                self.status_message = format!("Catalog load failed: {err}");
-                false
-            }
-        }
-    }
-
-    pub fn install_catalog_plugin(&mut self, plugin_id: &str) -> bool {
-        let target = current_target_triple();
-        let result = {
-            match self.plugin_manager.lock() {
-                Ok(mut mgr) => {
-                    mgr.install_from_catalog(plugin_id, &target, self.downloader.as_ref())
-                }
-                Err(_) => {
-                    self.status_message = "Plugin manager lock poisoned".to_string();
-                    return false;
-                }
-            }
-        };
-        match result {
-            Ok(installed) => {
-                self.status_message = format!(
-                    "Installed & enabled plugin '{}' v{} (SHA-256 verified)",
-                    installed.manifest.id, installed.manifest.version
-                );
-                true
-            }
-            Err(err) => {
-                self.status_message = format!("Plugin install failed: {err}");
-                false
-            }
-        }
+        self.status_message = "管理内置终端显示设置".to_string();
     }
 
     /// Retries connecting an active `RemoteProfile` tab (SFTP/SMB/S3) and upgrades it IN PLACE
@@ -706,8 +793,8 @@ impl RtermxApp {
         let Some(idx) = self.active_tab else {
             return false;
         };
-        let Some((tab_id, profile)) = self.tabs.get(idx).and_then(|tab| match &tab.kind {
-            TabKind::RemoteProfile { profile, .. } => Some((tab.id, profile.clone())),
+        let Some(profile) = self.tabs.get(idx).and_then(|tab| match &tab.kind {
+            TabKind::RemoteProfile { profile, .. } => Some(profile.clone()),
             _ => None,
         }) else {
             return false;
@@ -720,113 +807,73 @@ impl RtermxApp {
 
         match self.registry.open_remote_fs(&profile) {
             Ok(remote_fs) => {
-                let badge = format!("{} PLUGIN", profile.kind().short_label());
-                let title = profile.name.clone();
                 let endpoint = profile.endpoint_summary();
-                self.tabs[idx] = WorkspaceTab::open_file_browser(tab_id, title, badge, remote_fs);
+                self.remember_profile(&profile);
+                let mut pane = FilePane::new(Arc::from(remote_fs), Some(profile));
+                pane.load();
+                self.tabs[idx].attach_storage(pane);
                 self.reconcile_focus_for_active_tab();
-                self.status_message = format!("Connected to {endpoint} via plugin");
+                self.status_message = format!("已连接 {endpoint}");
                 true
             }
-            Err(ProtocolError::PluginRequired { plugin_id, .. }) => {
-                if let TabKind::RemoteProfile {
-                    plugin_required_id,
-                    last_error,
-                    ..
-                } = &mut self.tabs[idx].kind
-                {
-                    *plugin_required_id = Some(plugin_id.clone());
-                    *last_error = None;
-                }
-                self.status_message = format!(
-                    "Plugin '{plugin_id}' is still required — install and enable it in Plugins"
-                );
-                false
-            }
             Err(err) => {
-                if let TabKind::RemoteProfile {
-                    plugin_required_id,
-                    last_error,
-                    ..
-                } = &mut self.tabs[idx].kind
-                {
-                    *plugin_required_id = None;
+                if let TabKind::RemoteProfile { last_error, .. } = &mut self.tabs[idx].kind {
                     *last_error = Some(err.to_string());
                 }
-                self.status_message = format!("Plugin connection failed: {err}");
+                self.status_message = format!("连接失败，{err}");
                 false
-            }
-        }
-    }
-
-    pub fn install_local_plugin_dir(&mut self, dir: impl Into<PathBuf>) {
-        let dir = dir.into();
-        let result = match self.plugin_manager.lock() {
-            Ok(mut mgr) => mgr.install_from_local_dir(&dir),
-            Err(_) => {
-                self.status_message = "Plugin manager lock poisoned".to_string();
-                return;
-            }
-        };
-        match result {
-            Ok(installed) => {
-                self.plugin_local_dir_input.clear();
-                self.status_message = format!(
-                    "Installed local plugin '{}' v{} (SHA-256 verified)",
-                    installed.manifest.id, installed.manifest.version
-                );
-            }
-            Err(err) => {
-                self.status_message = format!("Local plugin install failed: {err}");
-            }
-        }
-    }
-
-    pub fn set_plugin_enabled(&mut self, plugin_id: &str, enabled: bool) {
-        if let Ok(mut mgr) = self.plugin_manager.lock() {
-            match mgr.set_enabled(plugin_id, enabled) {
-                Ok(()) => {
-                    let verb = if enabled { "Enabled" } else { "Disabled" };
-                    self.status_message = format!("{verb} plugin '{plugin_id}'");
-                }
-                Err(err) => {
-                    self.status_message = format!("Failed to update plugin '{plugin_id}': {err}");
-                }
-            }
-        }
-    }
-
-    pub fn uninstall_plugin(&mut self, plugin_id: &str) {
-        if let Ok(mut mgr) = self.plugin_manager.lock() {
-            match mgr.uninstall(plugin_id) {
-                Ok(()) => {
-                    self.status_message = format!("Uninstalled plugin '{plugin_id}'");
-                }
-                Err(err) => {
-                    self.status_message = format!("Failed to uninstall '{plugin_id}': {err}");
-                }
             }
         }
     }
 
     pub fn close_tab(&mut self, idx: usize) {
+        drop(self.remove_tab(idx));
+    }
+
+    fn remove_tab(&mut self, idx: usize) -> Option<WorkspaceTab> {
         if idx >= self.tabs.len() {
-            return;
+            return None;
         }
-        let removed = self.tabs.remove(idx);
-        self.active_tab = if self.tabs.is_empty() {
-            None
+        let mut removed = self.tabs.remove(idx);
+        self.file_ui.close_tab_transfers(&mut removed);
+        self.file_ui.forget(removed.id);
+        let picker = if let TabKind::NewSession { previous } = removed.kind {
+            self.clear_session_search();
+            Some(previous)
         } else {
-            Some(idx.min(self.tabs.len() - 1))
+            None
+        };
+        self.active_tab = match self.active_tab {
+            _ if self.tabs.is_empty() => None,
+            Some(active) if active == idx && picker.is_some() => self
+                .tabs
+                .iter()
+                .position(|t| Some(t.id) == picker.flatten()),
+            Some(active) if active == idx => Some(idx.min(self.tabs.len() - 1)),
+            Some(active) if active > idx => Some(active - 1),
+            active => active,
         };
         self.reconcile_focus_for_active_tab();
-        self.status_message = format!("Closed '{}'", removed.title);
+        if picker.is_some() {
+            if let Some(id) = self.ui.resume_command.take()
+                && self.active_tab().is_some_and(|tab| tab.id == id)
+            {
+                self.focused_target = FocusedTarget::TerminalCommand;
+            }
+        } else {
+            self.status_message = format!("已关闭「{}」", removed.display_title());
+        }
+        Some(removed)
     }
 
     pub fn select_tab(&mut self, idx: usize) {
         if idx < self.tabs.len() {
+            if self.active_tab != Some(idx) {
+                self.status_message.clear();
+            }
             self.active_tab = Some(idx);
-            self.reconcile_focus_for_active_tab();
+            self.restore_workspace_focus();
+            self.restore_auth_focus();
         }
     }
 
@@ -834,22 +881,26 @@ impl RtermxApp {
         if self.show_new_profile_modal {
             return;
         }
-        match self.active_tab().map(|t| &t.kind) {
-            Some(TabKind::LocalTerminal { .. }) => {
-                self.focused_target = FocusedTarget::TerminalViewport;
-            }
-            _ => {
-                if matches!(
-                    self.focused_target,
-                    FocusedTarget::TerminalViewport | FocusedTarget::TerminalCommand
-                ) {
-                    self.focused_target = FocusedTarget::None;
-                }
-            }
-        }
+        let next = match self.active_tab().map(|t| &t.kind) {
+            None => FocusedTarget::ConnectionSearch,
+            Some(TabKind::NewSession { .. }) => FocusedTarget::SessionSearch,
+            Some(TabKind::LocalTerminal { .. }) => FocusedTarget::TerminalViewport,
+            _ => FocusedTarget::None,
+        };
+        self.set_focused_target(next);
     }
 
     pub fn run_active_probe(&mut self) {
+        if let Some(profile) = self.active_tab().and_then(|tab| tab.source_profile.clone())
+            && profile.kind() == ProtocolKind::Ssh
+        {
+            self.status_message =
+                match rtermx_protocols::probe_connection(&profile, Duration::from_secs(2)) {
+                    Ok(report) => report.detail,
+                    Err(err) => err.to_string(),
+                };
+            return;
+        }
         if let Some(tab) = self.active_tab_mut() {
             tab.run_probe();
             if let TabKind::RemoteProfile {
@@ -876,40 +927,15 @@ impl RtermxApp {
                 *command_input = text;
             }
             if let Err(err) = tab.send_terminal_command() {
-                self.status_message = format!("Write failed: {err}");
+                self.status_message = format!("写入终端失败：{err}");
             }
-        }
-    }
-
-    fn persist_store(&mut self) {
-        if let Err(err) = self.store.save() {
-            self.status_message = format!("Saved in memory, disk write failed: {err}");
         }
     }
 
     fn persist_settings(&mut self) {
         if let Err(err) = self.settings.save() {
-            self.status_message = format!("Updated in memory, settings write failed: {err}");
+            self.status_message = format!("已在内存中更新，但保存设置失败：{err}");
         }
-    }
-
-    fn preferred_external_terminal_id(&self) -> Option<String> {
-        if let Some(id) = self.settings.settings().default_terminal.external_id() {
-            return Some(id.to_string());
-        }
-        if let Some(found) = self.detected_terminals.iter().find(|t| t.available) {
-            return Some(found.profile.id.clone());
-        }
-        self.detected_terminals
-            .first()
-            .map(|t| t.profile.id.clone())
-    }
-
-    fn external_terminal_id_for_profile(&self, profile: &ConnectionProfile) -> Option<String> {
-        if let Some(id) = profile.terminal_target().and_then(|t| t.external_id()) {
-            return Some(id.to_string());
-        }
-        self.preferred_external_terminal_id()
     }
 
     fn cycle_form_focus(&mut self, reverse: bool) -> bool {
@@ -918,21 +944,36 @@ impl RtermxApp {
                 ProtocolKind::LocalTerminal => &[
                     FocusedTarget::ProfileName,
                     FocusedTarget::ProfileGroup,
+                    FocusedTarget::ProfileTags,
                     FocusedTarget::ProfileLocalShell,
                     FocusedTarget::ProfileLocalCwd,
+                ],
+                ProtocolKind::Ssh if self.host_form.creating_key => &[
+                    FocusedTarget::ProfileName,
+                    FocusedTarget::ProfilePassword,
+                    FocusedTarget::KeyConfirmation,
+                ],
+                ProtocolKind::Ssh if self.host_form.identity.is_some() => &[
+                    FocusedTarget::ProfileName,
+                    FocusedTarget::ProfileUsername,
+                    FocusedTarget::ProfilePassword,
+                    FocusedTarget::ProfileKeyPath,
                 ],
                 ProtocolKind::Ssh => &[
                     FocusedTarget::ProfileName,
                     FocusedTarget::ProfileGroup,
+                    FocusedTarget::ProfileTags,
                     FocusedTarget::ProfileHost,
                     FocusedTarget::ProfilePort,
                     FocusedTarget::ProfileUsername,
+                    FocusedTarget::ProfilePassword,
                     FocusedTarget::ProfileKeyPath,
                     FocusedTarget::ProfileJumpHost,
                 ],
                 ProtocolKind::Sftp => &[
                     FocusedTarget::ProfileName,
                     FocusedTarget::ProfileGroup,
+                    FocusedTarget::ProfileTags,
                     FocusedTarget::ProfileHost,
                     FocusedTarget::ProfilePort,
                     FocusedTarget::ProfileUsername,
@@ -942,6 +983,7 @@ impl RtermxApp {
                 ProtocolKind::Smb => &[
                     FocusedTarget::ProfileName,
                     FocusedTarget::ProfileGroup,
+                    FocusedTarget::ProfileTags,
                     FocusedTarget::ProfileHost,
                     FocusedTarget::ProfilePort,
                     FocusedTarget::ProfileUsername,
@@ -952,58 +994,104 @@ impl RtermxApp {
                 ProtocolKind::S3 => &[
                     FocusedTarget::ProfileName,
                     FocusedTarget::ProfileGroup,
+                    FocusedTarget::ProfileTags,
                     FocusedTarget::ProfileS3Bucket,
                     FocusedTarget::ProfileS3Region,
                     FocusedTarget::ProfileS3Endpoint,
                     FocusedTarget::ProfileS3Prefix,
                 ],
             }
-        } else if matches!(
-            self.focused_target,
-            FocusedTarget::CustomTermName
-                | FocusedTarget::CustomTermId
-                | FocusedTarget::CustomTermProgram
-                | FocusedTarget::CustomTermBaseArgs
-                | FocusedTarget::CustomTermCwdArgs
-                | FocusedTarget::CustomTermExecArgs
-        ) {
-            &[
-                FocusedTarget::CustomTermName,
-                FocusedTarget::CustomTermId,
-                FocusedTarget::CustomTermProgram,
-                FocusedTarget::CustomTermBaseArgs,
-                FocusedTarget::CustomTermCwdArgs,
-                FocusedTarget::CustomTermExecArgs,
-            ]
         } else {
             return false;
         };
 
         let len = modal_fields.len();
-        let next_idx = match modal_fields.iter().position(|t| *t == self.focused_target) {
-            Some(pos) => {
-                if reverse {
-                    (pos + len - 1) % len
-                } else {
-                    (pos + 1) % len
-                }
+        let next = |pos: usize| {
+            if reverse {
+                (pos + len - 1) % len
+            } else {
+                (pos + 1) % len
             }
-            None => 0,
         };
-        self.focused_target = modal_fields[next_idx];
+        let mut i = modal_fields
+            .iter()
+            .position(|t| *t == self.focused_target)
+            .map(next)
+            .unwrap_or(if reverse { len - 1 } else { 0 });
+        // The selected gateway chip replaces the manual address field.
+        if modal_fields[i] == FocusedTarget::ProfileJumpHost && self.draft.jump_profile_id.is_some()
+        {
+            i = next(i);
+        }
+        self.focused_target = modal_fields[i];
+        self.text_editor
+            .reveal_form_field(self.focused_target, &self.host_form.scroll);
         true
     }
 
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
 
+        if (self.show_new_profile_modal
+            || matches!(
+                self.focused_target,
+                FocusedTarget::ConnectionSearch
+                    | FocusedTarget::FilePath(_)
+                    | FocusedTarget::SessionSearch
+                    | FocusedTarget::FontSearch
+                    | FocusedTarget::HostPickerSearch
+                    | FocusedTarget::GroupQuery
+                    | FocusedTarget::TabName
+            ))
+            && self.composing_text()
+            && matches!(key, "up" | "down" | "enter" | "escape")
+        {
+            return;
+        }
+        if self.show_new_profile_modal
+            && (self.host_form.saving || self.host_picker_key(key, window, cx))
+        {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if key == "escape" && (self.cancel_file_resize() || self.cancel_marquee(true)) {
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        if key == "escape"
+            && !self.ui.menu_open()
+            && (cx.stop_active_drag(window)
+                || self.file_ui.picked.is_some()
+                || self.cancel_terminal_gesture()
+                || (self.focused_target == FocusedTarget::TerminalViewport
+                    && self.terminal_view_state.borrow().has_text_selection()))
+        {
+            self.file_ui.picked = None;
+            self.terminal_view_state.borrow_mut().clear_selection();
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        if !self.show_new_profile_modal && self.handle_files_key(event, window, cx) {
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        if self.handle_workspace_key(event, window, cx) || self.handle_management_key(event, cx) {
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         if key == "escape" {
+            cx.stop_propagation();
             if self.show_new_profile_modal {
                 self.close_new_profile_modal();
                 cx.notify();
@@ -1013,7 +1101,8 @@ impl RtermxApp {
                 && let Some(tab) = self.active_tab()
                 && matches!(tab.kind, TabKind::LocalTerminal { .. })
             {
-                let _ = tab.write_terminal_bytes(&[0x1b]);
+                self.write_terminal_input(&[0x1b]);
+                cx.notify();
                 return;
             }
             self.focused_target = FocusedTarget::None;
@@ -1024,28 +1113,68 @@ impl RtermxApp {
         // Direct interactive keyboard forwarding into the live embedded PTY viewport.
         if self.focused_target == FocusedTarget::TerminalViewport
             && !self.show_new_profile_modal
-            && matches!(
-                self.active_tab().map(|t| &t.kind),
-                Some(TabKind::LocalTerminal { .. })
-            )
+            && let Some(TabKind::LocalTerminal { session, .. }) =
+                self.active_tab().map(|tab| &tab.kind)
         {
+            let is_copy =
+                (mods.platform || (mods.control && mods.shift)) && key.eq_ignore_ascii_case("c");
+            if is_copy {
+                let text = self
+                    .file_ui
+                    .picked
+                    .as_ref()
+                    .map(|(pick, _)| pick.clipboard_text())
+                    .or_else(|| self.terminal_view_state.borrow().selected_text());
+                if let Some(text) = text {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                }
+                cx.stop_propagation();
+                return;
+            }
             let is_paste =
                 (mods.platform || (mods.control && mods.shift)) && key.eq_ignore_ascii_case("v");
             if is_paste {
                 if let Some(item) = cx.read_from_clipboard()
                     && let Some(text) = item.text()
-                    && let Some(tab) = self.active_tab()
                 {
-                    let _ = tab.write_terminal_bytes(text.as_bytes());
+                    let text = if session.snapshot().bracketed_paste {
+                        format!("\x1b[200~{text}\x1b[201~")
+                    } else {
+                        text
+                    };
+                    if !self.write_terminal_input(text.as_bytes()) {
+                        self.status_message.push_str("（剪贴板内容仍保留）");
+                    }
                     cx.notify();
                 }
+                cx.stop_propagation();
                 return;
             }
-            if let Some(bytes) = key_event_to_pty_bytes(event)
-                && let Some(tab) = self.active_tab()
-            {
-                let _ = tab.write_terminal_bytes(&bytes);
-                cx.notify();
+            // AppKit supplies key_char even for Return ("\n") and Tab ("\t").
+            // These keys must reach the PTY encoder; only printable text is
+            // committed by the native input handler. Leave active IME
+            // composition to the input method before submitting a command.
+            if matches!(key, "enter" | "tab") && !self.terminal_preedit().is_empty() {
+                return;
+            }
+            let native_text = !mods.control
+                && !mods.platform
+                && (key == "space"
+                    || key.chars().count() == 1
+                    || event
+                        .keystroke
+                        .key_char
+                        .as_deref()
+                        .is_some_and(|text| text.chars().all(|c| !c.is_control())));
+            if !native_text {
+                let application_cursor =
+                    matches!(key, "up" | "down" | "left" | "right" | "home" | "end")
+                        && session.snapshot().application_cursor;
+                if let Some(bytes) = key_event_to_pty_bytes(event, application_cursor) {
+                    self.write_terminal_input(&bytes);
+                    cx.notify();
+                    cx.stop_propagation();
+                }
             }
             return;
         }
@@ -1056,6 +1185,7 @@ impl RtermxApp {
             && !mods.alt
             && self.cycle_form_focus(mods.shift)
         {
+            cx.stop_propagation();
             cx.notify();
             return;
         }
@@ -1066,23 +1196,14 @@ impl RtermxApp {
 
         // Enter submits active input field where appropriate.
         if key == "enter" {
+            cx.stop_propagation();
             match self.focused_target {
-                FocusedTarget::QuickUri => self.open_quick_uri(),
                 FocusedTarget::TerminalCommand => self.send_active_terminal_command(None),
-                FocusedTarget::PluginCatalogUrl => {
-                    let url = self.plugin_catalog_url_input.trim().to_string();
-                    if !url.is_empty() {
-                        self.refresh_plugin_catalog_from_url(url);
-                    }
-                }
-                FocusedTarget::PluginLocalDir => {
-                    let path = self.plugin_local_dir_input.trim().to_string();
-                    if !path.is_empty() {
-                        self.install_local_plugin_dir(path);
-                    }
-                }
                 FocusedTarget::ProfileName
                 | FocusedTarget::ProfileGroup
+                | FocusedTarget::ProfileTags
+                | FocusedTarget::ProfilePassword
+                | FocusedTarget::KeyConfirmation
                 | FocusedTarget::ProfileHost
                 | FocusedTarget::ProfilePort
                 | FocusedTarget::ProfileUsername
@@ -1097,7 +1218,7 @@ impl RtermxApp {
                 | FocusedTarget::ProfileS3Prefix
                 | FocusedTarget::ProfileLocalShell
                 | FocusedTarget::ProfileLocalCwd => {
-                    self.save_new_profile();
+                    self.submit_profile(cx);
                 }
                 FocusedTarget::CustomTermId
                 | FocusedTarget::CustomTermName
@@ -1113,76 +1234,22 @@ impl RtermxApp {
             return;
         }
 
-        let clipboard_text = if (mods.platform || mods.control) && key.eq_ignore_ascii_case("v") {
-            cx.read_from_clipboard().and_then(|item| item.text())
-        } else {
-            None
-        };
-
-        let Some(buf) = self.focused_string_mut() else {
-            return;
-        };
-
-        if let Some(pasted) = clipboard_text {
-            let single_line = pasted.replace(['\r', '\n'], "");
-            buf.push_str(&single_line);
-            cx.notify();
-            return;
+        if self.edit_text_key(event, window, cx) {
+            cx.stop_propagation();
         }
-
-        if key == "backspace" {
-            if mods.platform || mods.control {
-                buf.clear();
-            } else {
-                buf.pop();
-            }
-            cx.notify();
-            return;
-        }
-
-        if mods.control && key.eq_ignore_ascii_case("u") {
-            buf.clear();
-            cx.notify();
-            return;
-        }
-
-        // Accept printable `key_char` even when `mods.alt` is held so macOS Option-composed
-        // characters (e.g. `@`, `[`, `]`, `~` on European layouts) work in all input fields.
-        if !mods.control && !mods.platform {
-            if let Some(ch) = &event.keystroke.key_char {
-                let mut pushed = false;
-                for c in ch.chars() {
-                    if !c.is_control() {
-                        buf.push(c);
-                        pushed = true;
-                    }
-                }
-                if pushed {
-                    cx.notify();
-                }
-            } else if !mods.alt && key == "space" {
-                buf.push(' ');
-                cx.notify();
-            } else if !mods.alt
-                && key.len() == 1
-                && let Some(ch) = key.chars().next()
-                && !ch.is_control()
-            {
-                let out = if mods.shift {
-                    ch.to_ascii_uppercase()
-                } else {
-                    ch
-                };
-                buf.push(out);
-                cx.notify();
-            }
-        }
+        // Printable text is inserted by EntityInputHandler so native IME composition
+        // and ordinary key input share one insertion path.
     }
 
     fn focused_string_mut(&mut self) -> Option<&mut String> {
         match self.focused_target {
-            FocusedTarget::QuickUri => Some(&mut self.quick_uri),
-            FocusedTarget::SidebarSearch => Some(&mut self.search_query),
+            FocusedTarget::SessionSearch | FocusedTarget::TabName => self.workspace_input(),
+            FocusedTarget::ConnectionSearch if self.showing_credentials() => {
+                Some(&mut self.management.credential_query)
+            }
+            FocusedTarget::ConnectionSearch => Some(&mut self.search_query),
+            FocusedTarget::GroupQuery => Some(&mut self.ui.groups.input),
+            FocusedTarget::FontSearch => Some(&mut self.fonts.query),
             FocusedTarget::TerminalCommand => {
                 if let Some(TabKind::LocalTerminal { command_input, .. }) =
                     self.active_tab_mut().map(|t| &mut t.kind)
@@ -1194,6 +1261,10 @@ impl RtermxApp {
             }
             FocusedTarget::ProfileName => Some(&mut self.draft.name),
             FocusedTarget::ProfileGroup => Some(&mut self.draft.group),
+            FocusedTarget::ProfileTags => Some(&mut self.draft.tags),
+            FocusedTarget::ProfilePassword => Some(&mut self.host_form.secret),
+            FocusedTarget::KeyConfirmation => Some(&mut self.host_form.confirm),
+            FocusedTarget::HostPickerSearch => Some(&mut self.host_form.search),
             FocusedTarget::ProfileHost => Some(&mut self.draft.host),
             FocusedTarget::ProfilePort => Some(&mut self.draft.port),
             FocusedTarget::ProfileUsername => Some(&mut self.draft.username),
@@ -1214,9 +1285,13 @@ impl RtermxApp {
             FocusedTarget::CustomTermBaseArgs => Some(&mut self.custom_term_draft.base_args),
             FocusedTarget::CustomTermCwdArgs => Some(&mut self.custom_term_draft.working_dir_args),
             FocusedTarget::CustomTermExecArgs => Some(&mut self.custom_term_draft.exec_args),
-            FocusedTarget::PluginCatalogUrl => Some(&mut self.plugin_catalog_url_input),
-            FocusedTarget::PluginLocalDir => Some(&mut self.plugin_local_dir_input),
+            FocusedTarget::ForwardName
+            | FocusedTarget::BindHost
+            | FocusedTarget::BindPort
+            | FocusedTarget::TargetHost
+            | FocusedTarget::TargetPort => self.management.field_mut(self.focused_target),
             FocusedTarget::None | FocusedTarget::TerminalViewport => None,
+            _ => self.file_text_mut(),
         }
     }
 
@@ -1259,2087 +1334,711 @@ impl RtermxApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_focused = self.focused_target == target;
-        let display = if value.is_empty() {
-            if is_focused {
-                "|".to_string()
-            } else {
-                placeholder.to_string()
-            }
-        } else if is_focused {
-            format!("{value}|")
-        } else {
-            value.to_string()
-        };
-        let text_color = if value.is_empty() && !is_focused {
-            palette.text_muted
-        } else {
-            palette.text_primary
-        };
 
+        let label = if self.host_form.creating_key {
+            match target {
+                FocusedTarget::ProfileName => Some("密钥名称"),
+                FocusedTarget::ProfilePassword => Some("保护口令"),
+                _ => text_input::field_label(target),
+            }
+        } else if self.host_form.identity.is_some() && target == FocusedTarget::ProfileName {
+            Some("身份名称")
+        } else {
+            text_input::field_label(target)
+        };
         let base = div().id(id).debug_selector(move || id.to_string());
-        let sized = if in_row {
-            base.flex_1().min_w(px(80.0))
+        let sized = if in_row && label.is_none() {
+            base.flex_1().min_w(px(0.0))
         } else {
             base.w_full().flex_shrink_0()
         };
 
-        sized
-            .px(px(10.0))
-            .py(px(6.0))
-            .rounded(px(6.0))
-            .bg(palette.bg_input)
-            .border_1()
-            .border_color(if is_focused {
-                palette.border_focus
-            } else {
-                palette.border
-            })
+        let inline = matches!(
+            target,
+            FocusedTarget::ConnectionSearch
+                | FocusedTarget::TerminalCommand
+                | FocusedTarget::FileFilter(_)
+                | FocusedTarget::FilePath(_)
+                | FocusedTarget::SessionSearch
+                | FocusedTarget::FontSearch
+                | FocusedTarget::TabName
+        );
+        let field = if inline {
+            sized
+        } else {
+            sized
+                .px(px(10.))
+                .py(px(6.))
+                .rounded(px(7.))
+                .bg(palette.bg_input)
+                .border_1()
+                .border_color(if is_focused {
+                    palette.border_focus
+                } else {
+                    palette.border
+                })
+        };
+        let input = field
             .overflow_x_hidden()
             .whitespace_nowrap()
-            .text_sm()
-            .text_color(text_color)
+            .text_size(px(13.))
+            .line_height(px(20.))
+            .text_color(palette.text_primary)
             .cursor_text()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
-                    this.focused_target = target;
-                    window.focus(&this.focus_handle, cx);
-                    cx.notify();
-                }),
-            )
-            .child(display)
-            .into_any_element()
-    }
-
-    fn render_top_bar(&self, palette: ThemePalette, cx: &mut Context<Self>) -> AnyElement {
-        let active_term_label = match &self.settings.settings().default_terminal {
-            TerminalTarget::Embedded => "Term: Embedded".to_string(),
-            TerminalTarget::External { terminal_id } => {
-                let name = self
-                    .settings
-                    .settings()
-                    .find_terminal(terminal_id)
-                    .map(|t| t.name)
-                    .unwrap_or_else(|| terminal_id.clone());
-                format!("Term: {name}")
-            }
-        };
-        let theme_label = if self.is_dark_mode() { "Light" } else { "Dark" };
-
-        div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(px(8.0))
-            .px(px(12.0))
-            .py(px(8.0))
-            .bg(palette.bg_surface)
-            .border_b_1()
-            .border_color(palette.border)
-            .child(
-                div()
-                    .text_base()
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(palette.text_primary)
-                    .child("rtermx"),
-            )
-            .child(badge("GPUI", palette.accent_soft, palette.accent))
-            .child(self.render_row_input_box(
-                "quick-uri-input",
-                FocusedTarget::QuickUri,
-                &self.quick_uri,
-                "Quick URI: ssh://user@host?terminal=ghostty | sftp:// | smb:// | s3:// | local://",
-                palette,
-                cx,
-            ))
-            .child(action_button(
-                "btn-connect",
-                "Connect",
-                true,
-                palette,
-                cx.listener(|this, _, window, cx| {
-                    this.open_quick_uri();
-                    window.focus(&this.focus_handle, cx);
-                    cx.notify();
-                }),
-            ))
-            .child(action_button(
-                "btn-local-shell",
-                "Local Shell",
-                false,
-                palette,
-                cx.listener(|this, _, window, cx| {
-                    let title = format!("Local Shell #{}", this.next_tab_id);
-                    let profile = ConnectionProfile::new(
-                        "quick-local",
-                        title,
-                        ConnectionConfig::LocalTerminal(LocalTerminalConfig::default()),
-                    );
-                    this.open_profile(profile);
-                    window.focus(&this.focus_handle, cx);
-                    cx.notify();
-                }),
-            ))
-            .child(action_button(
-                "btn-local-files",
-                "Local Files",
-                false,
-                palette,
-                cx.listener(|this, _, _, cx| {
-                    this.open_local_files_tab(LocalFs::user_home());
-                    cx.notify();
-                }),
-            ))
-            .child(action_button(
-                "btn-terminals",
-                active_term_label,
-                false,
-                palette,
-                cx.listener(|this, _, _, cx| {
-                    this.open_terminals_manager_tab();
-                    cx.notify();
-                }),
-            ))
-            .child(action_button(
-                "btn-plugins",
-                "Plugins",
-                false,
-                palette,
-                cx.listener(|this, _, _, cx| {
-                    this.open_plugins_manager_tab();
-                    cx.notify();
-                }),
-            ))
-            .child(action_button(
-                "btn-new-profile",
-                "+ Profile",
-                false,
-                palette,
-                cx.listener(|this, _, window, cx| {
-                    this.open_new_profile_modal(None);
-                    window.focus(&this.focus_handle, cx);
-                    cx.notify();
-                }),
-            ))
-            .child(action_button(
-                "btn-theme",
-                theme_label,
-                false,
-                palette,
-                cx.listener(|this, _, _, cx| {
-                    this.toggle_theme();
-                    cx.notify();
-                }),
-            ))
-            .into_any_element()
-    }
-
-    fn render_sidebar(&self, palette: ThemePalette, cx: &mut Context<Self>) -> AnyElement {
-        let filters = [
-            (ProtocolFilter::All, "All"),
-            (ProtocolFilter::Only(ProtocolKind::LocalTerminal), "Local"),
-            (ProtocolFilter::Only(ProtocolKind::Ssh), "SSH"),
-            (ProtocolFilter::Only(ProtocolKind::Sftp), "SFTP"),
-            (ProtocolFilter::Only(ProtocolKind::Smb), "SMB"),
-            (ProtocolFilter::Only(ProtocolKind::S3), "S3"),
-        ];
-
-        let visible: Vec<ConnectionProfile> = self
-            .store
-            .filter(self.filter.as_option(), &self.search_query)
-            .into_iter()
-            .cloned()
-            .collect();
-
-        let ext_term_id = self.preferred_external_terminal_id();
-        let ext_term_name = ext_term_id
-            .as_deref()
-            .and_then(|id| self.settings.settings().find_terminal(id))
-            .map(|t| t.name)
-            .unwrap_or_else(|| "External".to_string());
-
-        let mut filter_row = div().flex().flex_row().flex_wrap().gap(px(4.0));
-        for (filter_val, label) in filters {
-            let active = self.filter == filter_val;
-            filter_row = filter_row.child(action_button(
-                SharedString::from(format!("filter-{label}")),
-                label,
-                active,
-                palette,
-                cx.listener(move |this, _, _, cx| {
-                    this.filter = filter_val;
-                    cx.notify();
-                }),
-            ));
-        }
-
-        let mut list = div()
-            .id("sidebar-profile-list")
-            .debug_selector(|| "sidebar-profile-list".to_string())
-            .flex_1()
-            .min_h(px(0.0))
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .overflow_y_scroll();
-
-        if visible.is_empty() {
-            list = list.child(
-                div()
-                    .text_sm()
-                    .text_color(palette.text_muted)
-                    .child("No matching profiles."),
-            );
-        } else {
-            for profile in visible {
-                let (badge_bg, badge_fg) = palette.protocol_badge(profile.kind());
-                let open_profile = profile.clone();
-                let ext_profile = profile.clone();
-                let profile_ext_id = self.external_terminal_id_for_profile(&profile);
-                let profile_ext_name = profile_ext_id
-                    .as_deref()
-                    .and_then(|id| self.settings.settings().find_terminal(id))
-                    .map(|t| t.name)
-                    .unwrap_or_else(|| ext_term_name.clone());
-                let delete_id = profile.id.clone();
-                let supports_external = matches!(
-                    profile.kind(),
-                    ProtocolKind::LocalTerminal | ProtocolKind::Ssh
-                );
-
-                let mut actions =
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(action_button(
-                            SharedString::from(format!("open-{}", profile.id)),
-                            "Open",
-                            false,
-                            palette,
-                            cx.listener(move |this, _, window, cx| {
-                                this.open_profile(open_profile.clone());
-                                window.focus(&this.focus_handle, cx);
-                                cx.notify();
-                            }),
-                        ));
-
-                if supports_external && let Some(term_id) = profile_ext_id {
-                    actions = actions.child(action_button(
-                        SharedString::from(format!("ext-{}", profile.id)),
-                        profile_ext_name,
-                        false,
-                        palette,
-                        cx.listener(move |this, _, _, cx| {
-                            this.launch_in_external_terminal(&ext_profile, &term_id);
-                            cx.notify();
-                        }),
-                    ));
-                }
-
-                actions = actions.child(div().flex_1()).child(
-                    div()
-                        .id(SharedString::from(format!("del-{}", profile.id)))
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .rounded(px(5.0))
-                        .bg(palette.danger_soft)
-                        .text_xs()
-                        .text_color(palette.danger)
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.delete_profile(&delete_id);
-                            cx.notify();
-                        }))
-                        .child("Delete"),
-                );
-
-                list = list.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .p(px(8.0))
-                        .rounded(px(6.0))
-                        .bg(palette.bg_surface_alt)
-                        .border_1()
-                        .border_color(palette.border)
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(badge(profile.kind().short_label(), badge_bg, badge_fg))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .overflow_x_hidden()
-                                        .text_sm()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(palette.text_primary)
-                                        .child(profile.name.clone()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .min_w(px(0.0))
-                                .overflow_x_hidden()
-                                .text_xs()
-                                .text_color(palette.text_muted)
-                                .child(profile.endpoint_summary()),
-                        )
-                        .child(actions),
-                );
-            }
-        }
-
-        div()
-            .w(px(290.0))
-            .h_full()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .p(px(10.0))
-            .bg(palette.bg_surface)
-            .border_r_1()
-            .border_color(palette.border)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(palette.text_primary)
-                            .child("Connections"),
-                    )
-                    .child(badge(
-                        format!("{}", self.store.len()),
-                        palette.neutral_soft,
-                        palette.text_secondary,
-                    )),
-            )
-            .child(self.render_col_input_box(
-                "sidebar-search-input",
-                FocusedTarget::SidebarSearch,
-                &self.search_query,
-                "Filter profiles...",
-                palette,
-                cx,
-            ))
-            .child(filter_row)
-            .child(div().h(px(1.0)).bg(palette.border))
-            .child(list)
-            .into_any_element()
-    }
-
-    fn render_tab_strip(&self, palette: ThemePalette, cx: &mut Context<Self>) -> AnyElement {
-        let mut strip = div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.0))
-            .px(px(10.0))
-            .py(px(6.0))
-            .bg(palette.bg_surface_alt)
-            .border_b_1()
-            .border_color(palette.border);
-
-        if self.tabs.is_empty() {
-            strip = strip.child(
-                div()
-                    .text_xs()
-                    .text_color(palette.text_muted)
-                    .child("No active sessions — open a profile, launch Ghostty / Local Shell, or manage Plugins"),
-            );
-        } else {
-            for (idx, tab) in self.tabs.iter().enumerate() {
-                let is_active = self.active_tab == Some(idx);
-                strip = strip.child(
-                    div()
-                        .flex_shrink_0()
-                        .max_w(px(230.0))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(4.0))
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .rounded(px(5.0))
-                        .bg(if is_active {
-                            palette.accent
-                        } else {
-                            palette.bg_elevated
-                        })
-                        .text_xs()
-                        .text_color(if is_active {
-                            palette.text_on_accent
-                        } else {
-                            palette.text_primary
-                        })
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("tab-select-{}", tab.id)))
-                                .min_w(px(0.0))
-                                .max_w(px(195.0))
-                                .overflow_x_hidden()
-                                .whitespace_nowrap()
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.select_tab(idx);
-                                    window.focus(&this.focus_handle, cx);
-                                    cx.notify();
-                                }))
-                                .child(tab.title.clone()),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("tab-close-{}", tab.id)))
-                                .flex_shrink_0()
-                                .px(px(4.0))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.close_tab(idx);
-                                    cx.notify();
-                                }))
-                                .child("x"),
-                        ),
-                );
-            }
-        }
-
-        strip.into_any_element()
-    }
-
-    fn render_welcome(&self, palette: ThemePalette, cx: &mut Context<Self>) -> AnyElement {
-        let ext_id = self.preferred_external_terminal_id();
-        let ext_name = ext_id
-            .as_deref()
-            .and_then(|id| self.settings.settings().find_terminal(id))
-            .map(|t| t.name);
-
-        let mut quick_actions =
-            div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .gap(px(8.0))
-                .child(action_button(
-                    "welcome-launch-embedded",
-                    "Launch Embedded Terminal",
-                    true,
-                    palette,
-                    cx.listener(|this, _, window, cx| {
-                        let title = format!("Local Shell #{}", this.next_tab_id);
-                        this.open_embedded_local_terminal(title, LocalTerminalConfig::default());
-                        window.focus(&this.focus_handle, cx);
-                        cx.notify();
-                    }),
-                ));
-
-        if let (Some(term_id), Some(term_name)) = (ext_id, ext_name) {
-            quick_actions = quick_actions.child(action_button(
-                "welcome-launch-external",
-                format!("Launch in {term_name}"),
-                false,
-                palette,
-                cx.listener(move |this, _, _, cx| {
-                    let profile = ConnectionProfile::new(
-                        "welcome-ext",
-                        "Local Shell",
-                        ConnectionConfig::LocalTerminal(LocalTerminalConfig::default()),
-                    );
-                    this.launch_in_external_terminal(&profile, &term_id);
-                    cx.notify();
-                }),
-            ));
-        }
-
-        quick_actions = quick_actions
-            .child(action_button(
-                "welcome-local-files",
-                "Open Local File Browser",
-                false,
-                palette,
-                cx.listener(|this, _, _, cx| {
-                    this.open_local_files_tab(LocalFs::user_home());
-                    cx.notify();
-                }),
-            ))
-            .child(action_button(
-                "welcome-terminals",
-                "Custom Terminals (Ghostty...)",
-                false,
-                palette,
-                cx.listener(|this, _, _, cx| {
-                    this.open_terminals_manager_tab();
-                    cx.notify();
-                }),
-            ))
-            .child(action_button(
-                "welcome-plugins",
-                "On-Demand Plugins (SFTP/SMB/S3)",
-                false,
-                palette,
-                cx.listener(|this, _, _, cx| {
-                    this.open_plugins_manager_tab();
-                    cx.notify();
-                }),
-            ));
-
-        // Detected local terminals preview
-        let mut detected_row = div().flex().flex_row().flex_wrap().gap(px(6.0));
-        for item in &self.detected_terminals {
-            let (bg, fg) = if item.available {
-                (palette.success_soft, palette.success)
-            } else {
-                (palette.neutral_soft, palette.text_muted)
-            };
-            let label = if item.available {
-                format!("{} (Detected)", item.profile.name)
-            } else {
-                item.profile.name.clone()
-            };
-            detected_row = detected_row.child(badge(label, bg, fg));
-        }
-
-        // Protocol capability & plugin matrix
-        let mut matrix = div().flex().flex_col().gap(px(8.0));
-        let mgr_guard = self.plugin_manager.lock().ok();
-        for &kind in ProtocolKind::ALL {
-            let desc = match mgr_guard.as_deref() {
-                Some(mgr) => describe_protocol_with_plugins(kind, mgr),
-                None => rtermx_protocols::describe_protocol(kind),
-            };
-            let (p_bg, p_fg) = palette.protocol_badge(kind);
-            let (status_text, detail_text, s_bg, s_fg) = match desc.status {
-                BackendStatus::BuiltInReady => (
-                    "Core Ready".to_string(),
-                    "Built-in GPUI PTY terminal + Ghostty/custom external terminal handoff + LocalFs."
-                        .to_string(),
-                    palette.success_soft,
-                    palette.success,
-                ),
-                BackendStatus::CorePlanned {
-                    planned_crate,
-                    summary,
-                } => (
-                    "External Ready".to_string(),
-                    format!("{summary} (planned embedded crate: {planned_crate})"),
-                    palette.accent_soft,
-                    palette.accent,
-                ),
-                BackendStatus::PluginManaged {
-                    plugin_id,
-                    planned_crate,
-                    summary,
-                    installed_and_ready,
-                } => {
-                    if installed_and_ready {
-                        (
-                            "Plugin Active".to_string(),
-                            format!("{summary} (loaded from plugin '{plugin_id}')"),
-                            palette.success_soft,
-                            palette.success,
-                        )
-                    } else {
-                        (
-                            "Plugin On-Demand".to_string(),
-                            format!(
-                                "{summary} — install '{plugin_id}' ({planned_crate}) on demand in Plugins"
-                            ),
-                            palette.warning_soft,
-                            palette.warning,
-                        )
+                cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                    if matches!(target, FocusedTarget::SendFrom | FocusedTarget::SendTo) {
+                        this.close_directory_picker();
                     }
-                }
+                    if this.show_new_profile_modal && target != FocusedTarget::HostPickerSearch {
+                        this.show_input_menu(target, window, cx);
+                    }
+                    this.focused_target = target;
+                    this.sync_text_editor();
+                    this.text_editor.selecting = true;
+                    let offset = this.text_editor.index_at(event.position);
+                    if event.click_count >= 2 {
+                        this.text_editor.select_all();
+                    } else {
+                        this.text_editor.move_to(offset, event.modifiers.shift);
+                    }
+                    window.focus(&this.focus_handle, cx);
+                    window.request_virtual_keyboard();
+                    window.notify_text_selection_changed(&this.focus_handle);
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_move(
+                cx.listener(move |this, event: &gpui::MouseMoveEvent, window, cx| {
+                    if this.focused_target == target && this.text_editor.selecting {
+                        let offset = this.text_editor.index_at(event.position);
+                        this.text_editor.move_to(offset, true);
+                        window.notify_text_selection_changed(&this.focus_handle);
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.text_editor.selecting = false;
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.text_editor.selecting = false;
+                }),
+            )
+            .child(InputText::new(
+                cx.entity(),
+                target,
+                value,
+                placeholder,
+                palette,
+            ));
+        let input = if let Some(kind) = self.input_picker(target) {
+            self.picker_input(input, kind, id, palette, cx)
+        } else {
+            input.into_any_element()
+        };
+        if let Some(label) = label {
+            let wrapper = div().flex().flex_col().gap(px(4.0));
+            let wrapper = if in_row {
+                wrapper.flex_1().min_w(px(80.0))
+            } else {
+                wrapper.w_full().flex_shrink_0()
             };
-
-            matrix = matrix.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.0))
-                    .p(px(10.0))
-                    .rounded(px(6.0))
-                    .bg(palette.bg_surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .child(badge(kind.short_label(), p_bg, p_fg))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(palette.text_primary)
-                                    .child(kind.display_name()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(palette.text_muted)
-                                    .child(detail_text),
-                            ),
-                    )
-                    .child(badge(status_text, s_bg, s_fg)),
-            );
+            wrapper
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.text_secondary)
+                        .child(label),
+                )
+                .child(input)
+                .into_any_element()
+        } else {
+            input.into_any_element()
         }
-
-        div()
-            .id("welcome-scroll")
-            .flex_1()
-            .min_h(px(0.0))
-            .overflow_y_scroll()
-            .p(px(24.0))
-            .flex()
-            .flex_col()
-            .gap(px(16.0))
-            .child(
-                div()
-                    .text_xl()
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(palette.text_primary)
-                    .child("Welcome to rtermx"),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(palette.text_secondary)
-                    .child(
-                        "GPU-accelerated GPUI desktop client with custom terminal handoff (Ghostty, WezTerm, Alacritty, Kitty, Custom) and a lightweight plugin architecture for SFTP, SMB, and S3.",
-                    ),
-            )
-            .child(quick_actions)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(palette.text_primary)
-                            .child("Local Custom Terminals"),
-                    )
-                    .child(detected_row),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(palette.text_primary)
-                    .child("Protocol Core & On-Demand Plugin Matrix"),
-            )
-            .child(matrix)
-            .into_any_element()
     }
 
     fn render_terminal_tab(
         &self,
         tab: &WorkspaceTab,
+        width: f32,
         palette: ThemePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let TabKind::LocalTerminal {
-            config,
-            session,
-            command_input,
-        } = &tab.kind
-        else {
+        let TabKind::LocalTerminal { session, .. } = &tab.kind else {
             return div().into_any_element();
         };
-
-        let snap = session.snapshot();
-        let visible_end = snap
-            .lines
-            .iter()
-            .rposition(|line| !line.trim().is_empty())
-            .map(|idx| idx + 1)
-            .unwrap_or(1)
-            .max((snap.cursor_row as usize) + 1)
-            .min(snap.lines.len());
-
-        let is_term_focused = self.focused_target == FocusedTarget::TerminalViewport;
-        let ext_id = self.preferred_external_terminal_id();
-        let handoff_cfg = config.clone();
-        let handoff_title = tab.title.clone();
-
-        let header_info = div()
-            .flex_1()
-            .min_w(px(0.0))
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(px(8.0))
-            .child(badge("LOCAL PTY", palette.success_soft, palette.success))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(palette.text_muted)
-                    .child(format!(
-                        "Shell: {} ({}x{})",
-                        session.shell(),
-                        snap.cols,
-                        snap.rows
-                    )),
-            )
-            .child(if snap.alive {
-                badge("Running", palette.success_soft, palette.success)
-            } else {
-                let msg = snap.exit_status.as_deref().unwrap_or("Exited");
-                badge(
-                    format!("Exited ({msg})"),
-                    palette.danger_soft,
-                    palette.danger,
-                )
-            });
-
-        let mut header_actions = div()
-            .flex_shrink_0()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.0));
-
-        if let Some(term_id) = ext_id {
-            let label = self
-                .settings
-                .settings()
-                .find_terminal(&term_id)
-                .map(|t| format!("Open in {}", t.name))
-                .unwrap_or_else(|| "Open External".to_string());
-            header_actions = header_actions.child(action_button(
-                "term-handoff-ext",
-                label,
-                false,
-                palette,
-                cx.listener(move |this, _, _, cx| {
-                    let profile = ConnectionProfile::new(
-                        "handoff-local",
-                        handoff_title.clone(),
-                        ConnectionConfig::LocalTerminal(handoff_cfg.clone()),
-                    );
-                    this.launch_in_external_terminal(&profile, &term_id);
-                    cx.notify();
-                }),
-            ));
-        }
-
-        header_actions = header_actions
-            .child(action_button(
-                "term-ctrl-c",
-                "Ctrl+C",
-                false,
-                palette,
-                cx.listener(|this, _, _, cx| {
-                    if let Some(tab) = this.active_tab()
-                        && let Err(err) = tab.send_interrupt()
-                    {
-                        this.status_message = format!("Ctrl+C failed: {err}");
+        let snapshot = std::rc::Rc::new(session.snapshot());
+        let focused =
+            self.focused_target == FocusedTarget::TerminalViewport && !self.show_new_profile_modal;
+        let tab_id = tab.id;
+        let entity = cx.entity().downgrade();
+        let frame = self.terminal_view_state.borrow_mut().frame(
+            tab_id,
+            &snapshot,
+            cx.background_executor().now(),
+            self.settings.settings().terminal_animations
+                && !cx.reduce_motion()
+                && self.terminal_preedit().is_empty(),
+            focused,
+        );
+        self.terminal_view_state
+            .borrow_mut()
+            .update_snapshot(tab_id, snapshot.clone());
+        let links = self.terminal_links(tab, &snapshot, frame.offset_rows, palette, cx);
+        let footer =
+            self.render_terminal_footer(tab, &snapshot, session.shell(), width, palette, cx);
+        let surface = crate::terminal_view::Surface::new(
+            &snapshot,
+            palette,
+            self.pane_tint(palette.bg_terminal),
+        );
+        let canvas = crate::terminal_view::terminal_canvas(
+            snapshot,
+            frame,
+            self.resolved_terminal_font.clone(),
+            self.settings.settings().embedded_font_size,
+            focused,
+            self.terminal_preedit().to_string(),
+            surface,
+            self.terminal_view_state.clone(),
+            move |size, cx| {
+                let _ = entity.update(cx, |this, cx| {
+                    if let Some(tab) = this.tabs.iter().find(|tab| tab.id == tab_id) {
+                        tab.resize_terminal(size);
+                        this.reanchor_terminal_selection(tab_id);
+                        cx.notify();
                     }
-                    cx.notify();
-                }),
-            ))
-            .child(action_button(
-                "term-clear",
-                "Clear",
-                false,
-                palette,
-                cx.listener(|this, _, _, cx| {
-                    if let Some(tab) = this.active_tab() {
-                        tab.clear_terminal();
-                        this.status_message = "Cleared terminal screen".to_string();
-                    }
-                    cx.notify();
-                }),
-            ))
-            .child(action_button(
-                "term-restart",
-                "Restart",
-                false,
-                palette,
-                cx.listener(|this, _, _, cx| {
-                    let wake = this.make_wake();
-                    if let Some(tab) = this.active_tab_mut() {
-                        match tab.restart_terminal(Some(wake)) {
-                            Ok(()) => this.status_message = "Restarted local terminal".to_string(),
-                            Err(err) => this.status_message = format!("Restart failed: {err}"),
-                        }
-                    }
-                    cx.notify();
-                }),
-            ));
-
-        let header = div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .child(header_info)
-            .child(header_actions);
-
-        let mut viewport = div()
+                });
+            },
+        );
+        let movement = self.ui.motion.frame;
+        let viewport = div()
             .id("terminal-viewport")
             .debug_selector(|| "terminal-viewport".to_string())
+            .relative()
             .flex_1()
             .min_h(px(0.0))
-            .overflow_x_hidden()
-            .overflow_y_scroll()
-            .p(px(12.0))
-            .rounded(px(6.0))
-            .bg(palette.bg_terminal)
-            .border_1()
-            .border_color(if is_term_focused {
-                palette.border_focus
-            } else {
-                palette.border
-            })
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .font_family(self.resolved_terminal_font.clone())
-            .text_size(px(self.settings.settings().embedded_font_size))
-            .text_color(palette.text_terminal)
+            .min_w(px(0.0))
+            .overflow_hidden()
+            .px(px(16.))
+            .py(px(12.))
+            .bg(surface.background)
+            .cursor_text()
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::terminal_context_menu))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    this.focused_target = FocusedTarget::TerminalViewport;
-                    window.focus(&this.focus_handle, cx);
-                    cx.notify();
+                cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                    this.begin_terminal_selection(event, None, window, cx);
                 }),
-            );
-
-        for (row_idx, line) in snap.lines[..visible_end].iter().enumerate() {
-            if is_term_focused && snap.alive && row_idx == snap.cursor_row as usize {
-                let (before, cursor_ch, after) =
-                    split_line_at_display_col(line, snap.cursor_col as usize);
-                let mut row_div = div().flex().flex_row().whitespace_nowrap();
-                if !before.is_empty() {
-                    row_div = row_div.child(before);
+            )
+            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
+                if event.pressed_button == Some(MouseButton::Left)
+                    && this
+                        .terminal_view_state
+                        .borrow_mut()
+                        .extend_selection(event.position)
+                {
+                    cx.notify();
                 }
-                row_div = row_div.child(
-                    div()
-                        .bg(palette.accent)
-                        .text_color(palette.text_on_accent)
-                        .child(cursor_ch),
-                );
-                if !after.is_empty() {
-                    row_div = row_div.child(after);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.finish_terminal_selection(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.finish_terminal_selection(cx)),
+            )
+            .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
+                let lines = this
+                    .terminal_view_state
+                    .borrow_mut()
+                    .scroll_lines(event.delta);
+                if lines != 0
+                    && let Some(tab) = this.active_tab()
+                    && let TabKind::LocalTerminal { session, .. } = &tab.kind
+                {
+                    session.scroll(lines);
+                    cx.notify();
+                    cx.stop_propagation();
                 }
-                viewport = viewport.child(row_div);
-            } else {
-                let text = if line.is_empty() {
-                    " ".to_string()
-                } else {
-                    line.clone()
-                };
-                viewport = viewport.child(div().whitespace_nowrap().child(text));
-            }
-        }
-
-        div()
-            .flex_1()
-            .min_h(px(0.0))
-            .flex()
-            .flex_col()
-            .p(px(10.0))
-            .gap(px(8.0))
-            .child(header)
-            .child(viewport)
+            }))
             .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(palette.accent)
-                            .child("$"),
-                    )
-                    .child(self.render_row_input_box(
-                        "term-command-input",
-                        FocusedTarget::TerminalCommand,
-                        command_input,
-                        "Click terminal above to type directly, or enter a command here and press Enter...",
-                        palette,
-                        cx,
-                    ))
-                    .child(action_button(
-                        "term-send",
-                        "Send",
-                        true,
-                        palette,
-                        cx.listener(|this, _, _, cx| {
-                            this.send_active_terminal_command(None);
-                            cx.notify();
-                        }),
-                    )),
+                    .relative()
+                    .size_full()
+                    .overflow_hidden()
+                    .left(px((movement.page * 6. + movement.sidebar * 14.).round()))
+                    // Preserve ANSI true colours on every frame, including blank cells.
+                    .child(canvas)
+                    .children(links),
             )
+            .child(self.render_terminal_input_bridge(cx));
+        let area = div()
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .relative()
+            .child(viewport);
+        area.child(footer)
+            .children(self.terminal_targets(palette, cx))
             .into_any_element()
     }
 
-    fn render_file_browser_tab(
-        &self,
-        tab: &WorkspaceTab,
-        palette: ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let TabKind::FileBrowser {
-            badge_label,
-            current_path,
-            entries,
-            selected_preview,
-            last_error,
-            ..
-        } = &tab.kind
-        else {
-            return div().into_any_element();
-        };
-
-        let up_path = tab.parent_path();
-        let refresh_path = current_path.clone();
-
-        let mut list = div()
-            .id("file-browser-list")
-            .flex_1()
-            .min_h(px(0.0))
-            .overflow_y_scroll()
-            .p(px(8.0))
-            .rounded(px(6.0))
-            .bg(palette.bg_surface)
-            .border_1()
-            .border_color(palette.border)
-            .flex()
-            .flex_col()
-            .gap(px(4.0));
-
-        if entries.is_empty() {
-            list = list.child(
-                div()
-                    .text_sm()
-                    .text_color(palette.text_muted)
-                    .child("(empty directory)"),
-            );
-        } else {
-            for (i, entry) in entries.iter().enumerate() {
-                let entry_clone = entry.clone();
-                let is_dir = entry.kind.is_container();
-                let label = if is_dir {
-                    format!("{}/", entry.name)
-                } else {
-                    entry.name.clone()
-                };
-                let (b_bg, b_fg) = if is_dir {
-                    (palette.accent_soft, palette.accent)
-                } else {
-                    (palette.neutral_soft, palette.text_muted)
-                };
-
-                list = list.child(
-                    div()
-                        .id(SharedString::from(format!("fs-entry-{i}")))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .px(px(6.0))
-                        .py(px(4.0))
-                        .rounded(px(4.0))
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(tab) = this.active_tab_mut() {
-                                if entry_clone.kind.is_container() {
-                                    let p = entry_clone.path.clone();
-                                    match tab.navigate_dir(p.clone()) {
-                                        Ok(()) => this.status_message = format!("Listed {p}"),
-                                        Err(err) => {
-                                            this.status_message = format!("List failed: {err}")
-                                        }
-                                    }
-                                } else {
-                                    match tab.preview_file(&entry_clone) {
-                                        Ok(()) => {
-                                            this.status_message =
-                                                format!("Previewing {}", entry_clone.name)
-                                        }
-                                        Err(err) => {
-                                            this.status_message = format!("Preview failed: {err}")
-                                        }
-                                    }
-                                }
-                            }
-                            cx.notify();
-                        }))
-                        .child(badge(entry.kind.label(), b_bg, b_fg))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .overflow_x_hidden()
-                                .text_sm()
-                                .text_color(palette.text_primary)
-                                .child(label),
-                        )
-                        .child(if is_dir {
-                            div().into_any_element()
-                        } else {
-                            div()
-                                .text_xs()
-                                .text_color(palette.text_muted)
-                                .child(format_bytes(entry.size))
-                                .into_any_element()
-                        }),
-                );
-            }
+    fn restart_active_terminal(&mut self, cx: &mut Context<Self>) {
+        let wake = self.make_wake();
+        if let Some(id) = self.active_tab().map(|tab| tab.id) {
+            self.file_ui.forget(id);
         }
-
-        let mut container = div()
-            .flex_1()
-            .min_h(px(0.0))
-            .flex()
-            .flex_col()
-            .p(px(12.0))
-            .gap(px(8.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(badge(
-                        badge_label.clone(),
-                        palette.accent_soft,
-                        palette.accent,
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .overflow_x_hidden()
-                            .text_xs()
-                            .text_color(palette.text_secondary)
-                            .child(current_path.clone()),
-                    )
-                    .child(action_button(
-                        "fs-up",
-                        "Up",
-                        false,
-                        palette,
-                        cx.listener(move |this, _, _, cx| {
-                            if let Some(parent) = &up_path
-                                && let Some(tab) = this.active_tab_mut()
-                            {
-                                match tab.navigate_dir(parent.clone()) {
-                                    Ok(()) => this.status_message = format!("Listed {parent}"),
-                                    Err(err) => this.status_message = format!("List failed: {err}"),
-                                }
-                            }
-                            cx.notify();
-                        }),
-                    ))
-                    .child(action_button(
-                        "fs-refresh",
-                        "Refresh",
-                        false,
-                        palette,
-                        cx.listener(move |this, _, _, cx| {
-                            if let Some(tab) = this.active_tab_mut() {
-                                match tab.navigate_dir(refresh_path.clone()) {
-                                    Ok(()) => {
-                                        this.status_message = format!("Refreshed {refresh_path}")
-                                    }
-                                    Err(err) => {
-                                        this.status_message = format!("Refresh failed: {err}")
-                                    }
-                                }
-                            }
-                            cx.notify();
-                        }),
-                    )),
-            );
-
-        if let Some(err) = last_error {
-            container =
-                container.child(alert_box(err.clone(), palette.danger_soft, palette.danger));
-        }
-
-        container = container.child(list);
-
-        if let Some(preview) = selected_preview {
-            container = container.child(
-                div()
-                    .h(px(190.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .p(px(10.0))
-                    .rounded(px(6.0))
-                    .bg(palette.bg_surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .overflow_x_hidden()
-                                    .whitespace_nowrap()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(palette.text_primary)
-                                    .child(preview.path.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .whitespace_nowrap()
-                                    .text_xs()
-                                    .text_color(palette.text_muted)
-                                    .child(format_bytes(preview.size)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("file-preview-body")
-                            .flex_1()
-                            .overflow_y_scroll()
-                            .text_xs()
-                            .text_color(palette.text_secondary)
-                            .child(preview.body.clone()),
-                    ),
-            );
-        }
-
-        container.into_any_element()
-    }
-
-    fn render_remote_profile_tab(
-        &self,
-        tab: &WorkspaceTab,
-        palette: ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let TabKind::RemoteProfile {
-            profile,
-            probe_report,
-            plugin_required_id,
-            last_error,
-        } = &tab.kind
-        else {
-            return div().into_any_element();
-        };
-
-        let (p_bg, p_fg) = palette.protocol_badge(profile.kind());
-        let ext_id = self.external_terminal_id_for_profile(profile);
-        let profile_for_ext = profile.clone();
-
-        let mut header_actions = div()
-            .flex_shrink_0()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(px(8.0));
-
-        if profile.kind() == ProtocolKind::Ssh
-            && let Some(term_id) = ext_id
-        {
-            let label = self
-                .settings
-                .settings()
-                .find_terminal(&term_id)
-                .map(|t| format!("Launch SSH in {}", t.name))
-                .unwrap_or_else(|| "Launch SSH External".to_string());
-            header_actions = header_actions.child(action_button(
-                "remote-launch-ssh-ext",
-                label,
-                true,
-                palette,
-                cx.listener(move |this, _, _, cx| {
-                    this.launch_in_external_terminal(&profile_for_ext, &term_id);
-                    cx.notify();
-                }),
-            ));
-        }
-
-        header_actions = header_actions.child(action_button(
-            "remote-probe",
-            "Probe Endpoint",
-            false,
-            palette,
-            cx.listener(|this, _, _, cx| {
-                this.run_active_probe();
-                cx.notify();
-            }),
-        ));
-
-        let header = div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(px(8.0))
-            .child(badge(profile.kind().short_label(), p_bg, p_fg))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(140.0))
-                    .text_lg()
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(palette.text_primary)
-                    .child(profile.name.clone()),
-            )
-            .child(header_actions);
-
-        let mut body = div()
-            .id("remote-profile-scroll")
-            .flex_1()
-            .min_h(px(0.0))
-            .overflow_y_scroll()
-            .p(px(20.0))
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .child(header)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .p(px(12.0))
-                    .rounded(px(6.0))
-                    .bg(palette.bg_surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(palette.text_primary)
-                            .child(format!("Endpoint: {}", profile.endpoint_summary())),
-                    )
-                    .children(profile.config.tcp_target().map(|(h, p)| {
-                        div()
-                            .text_xs()
-                            .text_color(palette.text_muted)
-                            .child(format!("TCP Target: {h}:{p}"))
-                    })),
-            );
-
-        if let Some(report) = probe_report {
-            let (bg, fg) = if report.reachable {
-                (palette.success_soft, palette.success)
-            } else {
-                (palette.danger_soft, palette.danger)
+        if let Some(tab) = self.active_tab_mut() {
+            self.status_message = match tab.restart_terminal(Some(wake)) {
+                Ok(()) => "终端会话已重启".into(),
+                Err(err) => format!("重启失败：{err}"),
             };
-            body = body.child(alert_box(report.detail.clone(), bg, fg));
+            self.focused_target = FocusedTarget::TerminalViewport;
+            cx.notify();
         }
-
-        if let Some(err) = last_error {
-            body = body.child(alert_box(err.clone(), palette.danger_soft, palette.danger));
-        }
-
-        if let Some(plugin_id) = plugin_required_id {
-            let pid = plugin_id.clone();
-            body = body.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .p(px(12.0))
-                    .rounded(px(6.0))
-                    .bg(palette.warning_soft)
-                    .border_1()
-                    .border_color(palette.warning)
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(palette.warning)
-                            .child(format!(
-                                "On-Demand Plugin Required: {plugin_id}"
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(palette.text_primary)
-                            .child(
-                                "To keep rtermx lightweight, SFTP/SMB/S3 transports live in installable plugins. Install and enable the plugin to connect and browse files directly inside this workspace.",
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(8.0))
-                            .child(action_button(
-                                "remote-install-plugin",
-                                format!("Install {pid}"),
-                                true,
-                                palette,
-                                cx.listener(move |this, _, _, cx| {
-                                    if this.install_catalog_plugin(&pid) {
-                                        this.retry_active_remote_profile();
-                                    }
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(action_button(
-                                "remote-open-plugins",
-                                "Open Plugin Manager",
-                                false,
-                                palette,
-                                cx.listener(|this, _, _, cx| {
-                                    this.open_plugins_manager_tab();
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(action_button(
-                                "remote-retry-connect",
-                                "Retry Connect",
-                                false,
-                                palette,
-                                cx.listener(|this, _, _, cx| {
-                                    this.retry_active_remote_profile();
-                                    cx.notify();
-                                }),
-                            )),
-                    ),
-            );
-        }
-
-        body.into_any_element()
     }
 
     fn render_terminals_manager_tab(
         &self,
-        palette: ThemePalette,
+        width: f32,
+        p: ThemePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let is_embedded_default = self.settings.settings().default_terminal.is_embedded();
-        let active_ext_id = self
-            .settings
-            .settings()
-            .default_terminal
-            .external_id()
-            .map(ToString::to_string);
-
-        let mut list = div().flex().flex_col().gap(px(8.0));
-
-        // Built-in GPUI embedded option
-        list = list.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(10.0))
-                .p(px(10.0))
-                .rounded(px(6.0))
-                .bg(palette.bg_surface)
-                .border_1()
-                .border_color(if is_embedded_default {
-                    palette.border_focus
-                } else {
-                    palette.border
-                })
-                .child(badge("BUILT-IN", palette.accent_soft, palette.accent))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(palette.text_primary)
-                                .child("Embedded GPUI Terminal (VT100)"),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.text_muted)
-                                .child("Runs inside rtermx tabs via portable-pty + pure-Rust vt100 engine (future libghostty-vt ready)."),
-                        ),
-                )
-                .child(action_button(
-                    "term-set-default-embedded",
-                    if is_embedded_default {
-                        "Default ✓"
-                    } else {
-                        "Set Default"
-                    },
-                    is_embedded_default,
-                    palette,
-                    cx.listener(|this, _, _, cx| {
-                        this.set_default_terminal(TerminalTarget::Embedded);
-                        cx.notify();
-                    }),
-                )),
-        );
-
-        let sample_local = LocalTerminalConfig {
-            working_dir: Some(PathBuf::from("/workspace")),
-            ..LocalTerminalConfig::default()
-        };
-
-        for item in &self.detected_terminals {
-            let term = &item.profile;
-            let is_default = active_ext_id.as_deref() == Some(term.id.as_str());
-            let term_id_default = term.id.clone();
-            let term_id_delete = term.id.clone();
-            let preview_cmd = build_local_launch_spec(term, &sample_local, Some("rtermx"))
-                .map(|s| s.display_command())
-                .unwrap_or_else(|e| e.to_string());
-
-            let (det_label, det_bg, det_fg) = if item.available {
-                (
-                    format!(
-                        "Installed ({})",
-                        item.resolved_path
-                            .as_ref()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_default()
-                    ),
-                    palette.success_soft,
-                    palette.success,
-                )
-            } else {
-                (
-                    "Not Detected".to_string(),
-                    palette.neutral_soft,
-                    palette.text_muted,
-                )
-            };
-
-            let mut row_actions = div()
-                .flex_shrink_0()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .child(action_button(
-                    SharedString::from(format!("term-default-{}", term.id)),
-                    if is_default {
-                        "Default ✓"
-                    } else {
-                        "Set Default"
-                    },
-                    is_default,
-                    palette,
-                    cx.listener(move |this, _, _, cx| {
-                        this.set_default_terminal(TerminalTarget::external(
-                            term_id_default.clone(),
-                        ));
-                        cx.notify();
-                    }),
-                ));
-
-            if !term.builtin {
-                row_actions = row_actions.child(
-                    div()
-                        .id(SharedString::from(format!("term-del-{}", term.id)))
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .rounded(px(5.0))
-                        .bg(palette.danger_soft)
-                        .text_xs()
-                        .text_color(palette.danger)
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.remove_custom_terminal(&term_id_delete);
-                            cx.notify();
-                        }))
-                        .child("Delete"),
-                );
-            }
-
-            list = list.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .p(px(10.0))
-                    .rounded(px(6.0))
-                    .bg(palette.bg_surface)
-                    .border_1()
-                    .border_color(if is_default {
-                        palette.border_focus
-                    } else {
-                        palette.border
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .flex()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(badge(
-                                        if term.builtin { "PRESET" } else { "CUSTOM" },
-                                        palette.neutral_soft,
-                                        palette.text_secondary,
-                                    ))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(palette.text_primary)
-                                            .child(format!("{} ({})", term.name, term.id)),
-                                    )
-                                    .child(badge(det_label, det_bg, det_fg)),
-                            )
-                            .child(row_actions),
-                    )
-                    .child(
-                        div()
-                            .min_w(px(0.0))
-                            .overflow_x_hidden()
-                            .text_xs()
-                            .text_color(palette.text_muted)
-                            .child(format!("Launch command: {preview_cmd}")),
-                    ),
-            );
-        }
-
-        // Custom terminal creation form
-        let mut custom_form = div()
+        const CONTENT_WIDTH: f32 = 680.;
+        let font_size = self.settings.settings().embedded_font_size;
+        let mut materials = div()
             .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .p(px(12.0))
-            .rounded(px(6.0))
-            .bg(palette.bg_surface)
-            .border_1()
-            .border_color(palette.border)
+            .flex_wrap()
+            .gap(px(3.))
+            .rounded(px(8.))
+            .bg(p.bg_surface_alt)
+            .p(px(3.))
+            .relative()
             .child(
-                div()
-                    .text_sm()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(palette.text_primary)
-                    .child("Add or Override Custom Terminal (e.g. Ghostty Nightly / custom wrapper)"),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap(px(8.0))
-                    .child(self.render_row_input_box(
-                        "custom-term-name",
-                        FocusedTarget::CustomTermName,
-                        &self.custom_term_draft.name,
-                        "Display Name (e.g. Ghostty Custom)",
-                        palette,
-                        cx,
-                    ))
-                    .child(self.render_row_input_box(
-                        "custom-term-id",
-                        FocusedTarget::CustomTermId,
-                        &self.custom_term_draft.id,
-                        "ID (optional, e.g. ghostty-dev)",
-                        palette,
-                        cx,
-                    )),
-            )
-            .child(self.render_col_input_box(
-                "custom-term-program",
-                FocusedTarget::CustomTermProgram,
-                &self.custom_term_draft.program,
-                "Executable Path (e.g. /Applications/Ghostty.app/Contents/MacOS/ghostty or ghostty)",
-                palette,
-                cx,
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap(px(8.0))
-                    .child(self.render_row_input_box(
-                        "custom-term-base-args",
-                        FocusedTarget::CustomTermBaseArgs,
-                        &self.custom_term_draft.base_args,
-                        "Base Args (optional)",
-                        palette,
-                        cx,
-                    ))
-                    .child(self.render_row_input_box(
-                        "custom-term-cwd-args",
-                        FocusedTarget::CustomTermCwdArgs,
-                        &self.custom_term_draft.working_dir_args,
-                        "Working Dir Flag (--working-directory={cwd})",
-                        palette,
-                        cx,
-                    ))
-                    .child(self.render_row_input_box(
-                        "custom-term-exec-args",
-                        FocusedTarget::CustomTermExecArgs,
-                        &self.custom_term_draft.exec_args,
-                        "Exec Flag (-e or --)",
-                        palette,
-                        cx,
-                    )),
+                self.ui
+                    .motion
+                    .material
+                    .underlay(p.accent_soft, 6., self.motion_enabled(cx)),
             );
-
-        if let Some(err) = &self.custom_term_draft.error {
-            custom_form =
-                custom_form.child(alert_box(err.clone(), palette.danger_soft, palette.danger));
+        for (id, label, material) in [
+            ("material-solid", "实色", WindowMaterial::Solid),
+            (
+                "material-chrome",
+                "局部毛玻璃",
+                WindowMaterial::FrostedChrome,
+            ),
+            ("material-full", "全窗毛玻璃", WindowMaterial::FrostedWindow),
+        ] {
+            let active = material == self.settings.settings().window_material;
+            materials = materials.child(
+                div()
+                    .id(id)
+                    .debug_selector(move || id.into())
+                    .h(px(29.))
+                    .px(px(11.))
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .button_motion()
+                    .whitespace_nowrap()
+                    .text_color(if active { p.accent } else { p.text_secondary })
+                    .relative()
+                    .when(active, |s| {
+                        s.child(self.ui.motion.material.marker(material as u64))
+                    })
+                    .when(!active, |s| s.hover(move |h| h.bg(p.bg_elevated)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings.settings_mut().window_material = material;
+                        this.status_message = format!("窗口材质已切换为{label}");
+                        this.persist_settings();
+                        cx.notify();
+                    }))
+                    .child(label),
+            );
         }
-
-        custom_form =
-            custom_form.child(div().flex().flex_row().justify_end().child(action_button(
-                "custom-term-save",
-                "Save Custom Terminal",
-                true,
-                palette,
+        let size_buttons = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .rounded(px(7.))
+                    .bg(p.bg_surface_alt)
+                    .p(px(2.))
+                    .child(icon_button(
+                        "terminal-font-smaller",
+                        Icon::Minus,
+                        "减小字号",
+                        p,
+                        cx.listener(|this, _, _, cx| {
+                            this.adjust_terminal_font_size(-1.);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .w(px(42.))
+                            .text_center()
+                            .child(format!("{font_size:.0}")),
+                    )
+                    .child(icon_button(
+                        "terminal-font-larger",
+                        Icon::Plus,
+                        "增大字号",
+                        p,
+                        cx.listener(|this, _, _, cx| {
+                            this.adjust_terminal_font_size(1.);
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(action_button(
+                "terminal-font-reset",
+                "恢复默认",
+                false,
+                p,
                 cx.listener(|this, _, _, cx| {
-                    this.save_custom_terminal_draft();
+                    this.settings.settings_mut().embedded_font_size =
+                        rtermx_core::AppSettings::default().embedded_font_size;
+                    this.status_message = "已恢复默认字号".into();
+                    this.persist_settings();
                     cx.notify();
                 }),
-            )));
-
+            ));
+        let preview = div()
+            .id("font-preview")
+            .debug_selector(|| "font-preview".into())
+            .w_full()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .overflow_x_scroll()
+            .p(px(20.))
+            .rounded(px(9.))
+            .bg(p.bg_terminal)
+            .border_1()
+            .border_color(p.border)
+            .font_family(self.preview_family().to_owned())
+            .text_size(px(font_size))
+            .line_height(px((font_size * 1.4).ceil()))
+            .text_color(p.text_terminal)
+            .whitespace_nowrap()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .child(div().text_color(p.success).child("rtermx "))
+                    .child(div().text_color(p.accent).child("~ $ "))
+                    .child("echo '你好，世界'"),
+            )
+            .child("你好，世界")
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().text_color(p.accent).child("$"))
+                    .child(
+                        div()
+                            .w(px(font_size * 0.6))
+                            .h(px(font_size * 1.1))
+                            .bg(p.accent),
+                    ),
+            );
+        let section = |name: &'static str| {
+            div()
+                .mt(px(10.))
+                .mb(px(3.))
+                .text_size(px(14.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(name)
+        };
+        let mut shortcuts = div().flex().flex_col().flex_shrink_0();
+        for (action, key) in [
+            ("连接中心", "P"),
+            ("搜索连接或会话", "K"),
+            ("新建会话", "T"),
+            ("新建连接", "N"),
+            ("文件传输", "O"),
+            ("切换命令栏", "L"),
+            ("收起或展开侧栏", "B"),
+            ("切换标签", "1–9"),
+            ("关闭当前标签", "W"),
+        ] {
+            shortcuts = shortcuts.child(
+                div()
+                    .h(px(34.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_color(p.text_secondary)
+                    .child(action)
+                    .child(workspace::keycap(workspace::shortcut(key), p)),
+            );
+        }
+        let setting = |label: &'static str| {
+            div()
+                .flex()
+                .items_center()
+                .flex_shrink_0()
+                .justify_between()
+                .flex_wrap()
+                .gap(px(12.))
+                .py(px(3.))
+                .child(div().text_color(p.text_secondary).child(label))
+        };
+        let content = div()
+            .w_full()
+            .max_w(px(CONTENT_WIDTH))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(self.settings_header(p, cx))
+            .child(setting("窗口材质").child(materials))
+            .child(div().text_size(px(12.)).text_color(p.text_secondary).child(
+                match self.settings.settings().window_material {
+                    WindowMaterial::Solid => "所有区域均使用不透明背景。",
+                    WindowMaterial::FrostedChrome => {
+                        "侧栏、标签栏和状态栏使用毛玻璃，终端正文保持实色。"
+                    }
+                    WindowMaterial::FrostedWindow => {
+                        "终端背景也会透出窗后的颜色，文字和光标保持清晰。"
+                    }
+                },
+            ))
+            .map(|body| {
+                #[cfg(unix)]
+                let body = body.child(self.control_settings(p, cx));
+                body
+            })
+            .child(
+                setting("会话导航").child(
+                    div()
+                        .id("toggle-sidebar")
+                        .debug_selector(|| "toggle-sidebar".into())
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .px(px(9.))
+                        .h(px(29.))
+                        .text_size(px(12.))
+                        .text_color(p.text_secondary)
+                        .button_motion()
+                        .rounded(px(6.))
+                        .hover(move |s| s.bg(p.bg_surface_alt))
+                        .child(Icon::Sidebar.draw(15., p.text_muted))
+                        .child(if self.sidebar_collapsed() {
+                            "改用侧栏"
+                        } else {
+                            "改用顶部标签"
+                        })
+                        .child(workspace::keycap(workspace::shortcut("B"), p))
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.toggle_sidebar();
+                            cx.notify();
+                        })),
+                ),
+            )
+            .child(setting("界面动画").child({
+                let enabled = self.settings.settings().terminal_animations;
+                div()
+                    .id("terminal-animations")
+                    .debug_selector(|| "terminal-animations".into())
+                    .flex()
+                    .items_center()
+                    .gap(px(9.))
+                    .button_motion()
+                    .text_size(px(12.))
+                    .text_color(p.text_secondary)
+                    .child(if enabled && cx.reduce_motion() {
+                        "已跟随系统减弱动态效果"
+                    } else if enabled {
+                        "页面切换、光标和滚动"
+                    } else {
+                        "已关闭"
+                    })
+                    .child(workspace::motion::switch(
+                        self.ui.motion.frame.animations,
+                        p,
+                    ))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.settings.settings_mut().terminal_animations = !enabled;
+                        app.sync_motion_preference(cx);
+                        app.persist_settings();
+                        cx.notify();
+                    }))
+            }))
+            .child(self.render_font_picker(preview, p, cx))
+            .child(setting("字号").child(size_buttons))
+            .child(div().mt(px(8.)).h(px(1.)).bg(p.border))
+            .child(section("快捷键"))
+            .child(shortcuts);
         div()
             .id("terminals-manager-scroll")
             .flex_1()
-            .min_h(px(0.0))
+            .min_h(px(0.))
             .overflow_y_scroll()
-            .p(px(20.0))
             .flex()
             .flex_col()
-            .gap(px(14.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(palette.text_primary)
-                            .child("Custom Terminals"),
-                    )
-                    .child(action_button(
-                        "term-redetect",
-                        "Re-detect Installed",
-                        false,
-                        palette,
-                        cx.listener(|this, _, _, cx| {
-                            this.refresh_detected_terminals();
-                            this.status_message = "Refreshed local terminal detection".to_string();
-                            cx.notify();
-                        }),
-                    )),
+            .items_center()
+            .p(px(28.))
+            .when(
+                width < CONTENT_WIDTH + 2. * workspace::glass::TOOL_CLEARANCE,
+                |s| s.pr(px(workspace::glass::TOOL_CLEARANCE)),
             )
-            .child(list)
-            .child(custom_form)
+            .child(content)
             .into_any_element()
     }
 
-    fn render_plugins_manager_tab(
-        &self,
-        palette: ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let (plugins_dir, records) = match self.plugin_manager.lock() {
-            Ok(mgr) => (mgr.plugins_dir().display().to_string(), mgr.records()),
-            Err(_) => ("<unavailable>".to_string(), Vec::new()),
-        };
-
-        let mut list = div().flex().flex_col().gap(px(8.0));
-        for rec in records {
-            let (s_bg, s_fg) = match &rec.status {
-                PluginInstallStatus::InstalledEnabled => (palette.success_soft, palette.success),
-                PluginInstallStatus::InstalledDisabled => {
-                    (palette.neutral_soft, palette.text_muted)
-                }
-                PluginInstallStatus::NotInstalled => (palette.warning_soft, palette.warning),
-                PluginInstallStatus::ChecksumMismatch { .. }
-                | PluginInstallStatus::IncompatibleApi { .. }
-                | PluginInstallStatus::UnsafePath(_)
-                | PluginInstallStatus::MissingEntrypoint => (palette.danger_soft, palette.danger),
-            };
-
-            let mut proto_badges = div().flex().flex_row().gap(px(4.0));
-            for kind in &rec.protocols {
-                let (bg, fg) = palette.protocol_badge(*kind);
-                proto_badges = proto_badges.child(badge(kind.short_label(), bg, fg));
-            }
-
-            let mut actions = div()
-                .flex_shrink_0()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(6.0));
-            let pid_install = rec.id.clone();
-            let pid_toggle = rec.id.clone();
-            let pid_remove = rec.id.clone();
-
-            match &rec.status {
-                PluginInstallStatus::NotInstalled => {
-                    actions = actions.child(action_button(
-                        SharedString::from(format!("plugin-install-{}", rec.id)),
-                        "Install On-Demand",
-                        true,
-                        palette,
-                        cx.listener(move |this, _, _, cx| {
-                            this.install_catalog_plugin(&pid_install);
-                            cx.notify();
-                        }),
-                    ));
-                }
-                PluginInstallStatus::InstalledEnabled => {
-                    actions = actions
-                        .child(action_button(
-                            SharedString::from(format!("plugin-disable-{}", rec.id)),
-                            "Disable",
-                            false,
-                            palette,
-                            cx.listener(move |this, _, _, cx| {
-                                this.set_plugin_enabled(&pid_toggle, false);
-                                cx.notify();
-                            }),
-                        ))
-                        .child(action_button(
-                            SharedString::from(format!("plugin-uninstall-{}", rec.id)),
-                            "Uninstall",
-                            false,
-                            palette,
-                            cx.listener(move |this, _, _, cx| {
-                                this.uninstall_plugin(&pid_remove);
-                                cx.notify();
-                            }),
-                        ));
-                }
-                PluginInstallStatus::InstalledDisabled => {
-                    actions = actions
-                        .child(action_button(
-                            SharedString::from(format!("plugin-enable-{}", rec.id)),
-                            "Enable",
-                            true,
-                            palette,
-                            cx.listener(move |this, _, _, cx| {
-                                this.set_plugin_enabled(&pid_toggle, true);
-                                cx.notify();
-                            }),
-                        ))
-                        .child(action_button(
-                            SharedString::from(format!("plugin-uninstall-{}", rec.id)),
-                            "Uninstall",
-                            false,
-                            palette,
-                            cx.listener(move |this, _, _, cx| {
-                                this.uninstall_plugin(&pid_remove);
-                                cx.notify();
-                            }),
-                        ));
-                }
-                PluginInstallStatus::ChecksumMismatch { .. }
-                | PluginInstallStatus::IncompatibleApi { .. }
-                | PluginInstallStatus::UnsafePath(_)
-                | PluginInstallStatus::MissingEntrypoint => {
-                    if rec.from_catalog {
-                        actions = actions.child(action_button(
-                            SharedString::from(format!("plugin-reinstall-{}", rec.id)),
-                            "Reinstall",
-                            true,
-                            palette,
-                            cx.listener(move |this, _, _, cx| {
-                                this.install_catalog_plugin(&pid_install);
-                                cx.notify();
-                            }),
-                        ));
-                    }
-                    actions = actions.child(action_button(
-                        SharedString::from(format!("plugin-uninstall-{}", rec.id)),
-                        "Uninstall",
-                        false,
-                        palette,
-                        cx.listener(move |this, _, _, cx| {
-                            this.uninstall_plugin(&pid_remove);
-                            cx.notify();
-                        }),
-                    ));
-                }
-            }
-
-            let size_note = rec
-                .estimated_size_kb
-                .map(|kb| format!("~{:.1} MB", kb as f64 / 1024.0))
-                .unwrap_or_else(|| "local".to_string());
-
-            list = list.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .p(px(12.0))
-                    .rounded(px(6.0))
-                    .bg(palette.bg_surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .flex()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(proto_badges)
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(palette.text_primary)
-                                            .child(format!("{} v{}", rec.name, rec.version)),
-                                    )
-                                    .child(badge(
-                                        size_note,
-                                        palette.neutral_soft,
-                                        palette.text_muted,
-                                    ))
-                                    .child(badge(rec.status.label(), s_bg, s_fg)),
-                            )
-                            .child(actions),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(palette.text_muted)
-                            .child(format!("{} — ID: {}", rec.description, rec.id)),
-                    ),
-            );
-        }
-
-        div()
-            .id("plugins-manager-scroll")
-            .flex_1()
-            .min_h(px(0.0))
-            .overflow_y_scroll()
-            .p(px(20.0))
-            .flex()
-            .flex_col()
-            .gap(px(14.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(palette.text_primary)
-                            .child("Protocol Plugins (On-Demand)"),
-                    )
-                    .child(action_button(
-                        "plugins-rescan",
-                        "Rescan Directory",
-                        false,
-                        palette,
-                        cx.listener(|this, _, _, cx| {
-                            this.rescan_plugins();
-                            cx.notify();
-                        }),
-                    )),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(palette.text_muted)
-                    .child(format!(
-                        "Lightweight core mode: SFTP, SMB, and S3 run as isolated, SHA-256 verified NDJSON JSON-RPC plugins loaded from {plugins_dir}"
-                    )),
-            )
-            .child(list)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .p(px(12.0))
-                    .rounded(px(6.0))
-                    .bg(palette.bg_surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(palette.text_primary)
-                            .child("Load On-Demand Plugin Catalog URL (TOML / JSON)"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(8.0))
-                            .child(self.render_row_input_box(
-                                "plugin-catalog-url-input",
-                                FocusedTarget::PluginCatalogUrl,
-                                &self.plugin_catalog_url_input,
-                                "https://.../catalog.toml or file:///path/to/catalog.json",
-                                palette,
-                                cx,
-                            ))
-                            .child(action_button(
-                                "plugin-load-catalog",
-                                "Load Catalog",
-                                true,
-                                palette,
-                                cx.listener(|this, _, _, cx| {
-                                    let url = this.plugin_catalog_url_input.trim().to_string();
-                                    this.refresh_plugin_catalog_from_url(url);
-                                    cx.notify();
-                                }),
-                            )),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .p(px(12.0))
-                    .rounded(px(6.0))
-                    .bg(palette.bg_surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(palette.text_primary)
-                            .child("Install Local Plugin Directory (plugin.toml + binary)"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(8.0))
-                            .child(self.render_row_input_box(
-                                "plugin-local-dir-input",
-                                FocusedTarget::PluginLocalDir,
-                                &self.plugin_local_dir_input,
-                                "/path/to/plugin-folder",
-                                palette,
-                                cx,
-                            ))
-                            .child(action_button(
-                                "plugin-install-local",
-                                "Install Local",
-                                true,
-                                palette,
-                                cx.listener(|this, _, _, cx| {
-                                    let dir = this.plugin_local_dir_input.trim().to_string();
-                                    if !dir.is_empty() {
-                                        this.install_local_plugin_dir(dir);
-                                    }
-                                    cx.notify();
-                                }),
-                            )),
-                    ),
-            )
-            .into_any_element()
+    fn adjust_terminal_font_size(&mut self, delta: f32) {
+        let settings = self.settings.settings_mut();
+        settings.embedded_font_size = (settings.embedded_font_size + delta).clamp(8.0, 36.0);
+        self.status_message = format!("终端字号已设为 {:.0}", settings.embedded_font_size);
+        self.persist_settings();
     }
 
     fn render_new_profile_modal(
         &self,
         palette: ThemePalette,
+        viewport: gpui::Size<gpui::Pixels>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut proto_row = div().flex().flex_row().gap(px(6.0));
-        for &kind in ProtocolKind::ALL {
-            let active = self.draft.protocol == kind;
-            proto_row = proto_row.child(action_button(
-                SharedString::from(format!("modal-proto-{}", kind.scheme())),
-                kind.short_label(),
-                active,
-                palette,
-                cx.listener(move |this, _, _, cx| {
-                    this.draft.set_protocol(kind);
-                    cx.notify();
-                }),
+        let compact = viewport.height < px(520.);
+        let identity = self.host_form.identity.is_some();
+        let creating_key = self.host_form.creating_key;
+        let gateway = self.host_form.nested() && !identity && !creating_key;
+        let mut proto_row = div()
+            .flex()
+            .flex_row()
+            .flex_shrink_0()
+            .p(px(3.))
+            .debug_selector(|| "profile-protocols".into())
+            .my(px(if compact { 8. } else { 14. }))
+            .gap(px(3.))
+            .bg(palette.bg_window)
+            .rounded(px(8.))
+            .relative()
+            .child(self.ui.motion.protocol.underlay(
+                palette.accent_soft,
+                6.,
+                self.motion_enabled(cx),
             ));
+        for &kind in ProtocolKind::ALL {
+            if kind == ProtocolKind::Sftp
+                && !self
+                    .editing_profile_id
+                    .as_ref()
+                    .and_then(|id| self.store.get(id))
+                    .is_some_and(|p| p.kind() == ProtocolKind::Sftp)
+            {
+                continue;
+            }
+            let active = self.draft.protocol == kind;
+            proto_row = proto_row.child(
+                div()
+                    .id(SharedString::from(format!("modal-proto-{}", kind.scheme())))
+                    .debug_selector(move || format!("modal-proto-{}", kind.scheme()))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h(px(32.))
+                    .rounded(px(6.))
+                    .flex()
+                    .justify_center()
+                    .items_center()
+                    .text_size(px(13.))
+                    .button_motion()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(if active {
+                        palette.accent
+                    } else {
+                        palette.text_secondary
+                    })
+                    .relative()
+                    .when(active, |s| {
+                        s.child(self.ui.motion.protocol.marker(kind as u64))
+                    })
+                    .when(!active, |s| s.hover(move |s| s.bg(palette.bg_surface_alt)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_host_protocol(kind);
+                        cx.notify();
+                    }))
+                    .child(kind.short_label()),
+            );
         }
 
-        let mut fields = div().flex().flex_col().gap(px(8.0)).child(
+        // Metadata belongs to the connection and stays put when the protocol changes.
+        let common = if !identity && !creating_key {
+            let row = || {
+                div()
+                    .flex()
+                    .items_end()
+                    .gap(px(if compact { 8. } else { 10. }))
+                    .flex_shrink_0()
+            };
+            let name = self.render_row_input_box(
+                "modal-profile-name",
+                FocusedTarget::ProfileName,
+                &self.draft.name,
+                "可选，自动命名",
+                palette,
+                cx,
+            );
+            let group = self.render_row_input_box(
+                "modal-profile-group",
+                FocusedTarget::ProfileGroup,
+                &self.draft.group,
+                "未分组",
+                palette,
+                cx,
+            );
+            let tags = self.render_row_input_box(
+                "modal-profile-tags",
+                FocusedTarget::ProfileTags,
+                &self.draft.tags,
+                "选择或输入标签",
+                palette,
+                cx,
+            );
+            let metadata = div()
+                .id("profile-metadata")
+                .debug_selector(|| "profile-metadata".into())
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .gap(px(10.))
+                .mt(px(if compact { 6. } else { 13. }));
+            Some(if compact {
+                metadata.child(row().child(name).child(group).child(tags))
+            } else {
+                metadata
+                    .child(row().child(name))
+                    .child(row().child(group).child(tags))
+            })
+        } else {
+            None
+        };
+
+        let mut fields =
             div()
                 .flex()
-                .flex_row()
-                .gap(px(8.0))
-                .child(self.render_row_input_box(
-                    "modal-profile-name",
-                    FocusedTarget::ProfileName,
-                    &self.draft.name,
-                    "Profile Name (optional, e.g. Prod Bastion)",
-                    palette,
-                    cx,
-                ))
-                .child(self.render_row_input_box(
-                    "modal-profile-group",
-                    FocusedTarget::ProfileGroup,
-                    &self.draft.group,
-                    "Group (optional)",
-                    palette,
-                    cx,
-                )),
-        );
-
+                .flex_col()
+                .flex_shrink_0()
+                .gap(px(if compact { 6. } else { 12. }));
         match self.draft.protocol {
             ProtocolKind::LocalTerminal => {
                 fields = fields
@@ -3347,7 +2046,7 @@ impl RtermxApp {
                         "modal-local-shell",
                         FocusedTarget::ProfileLocalShell,
                         &self.draft.local_shell,
-                        "Shell Override (blank = system default)",
+                        "留空使用系统默认程序",
                         palette,
                         cx,
                     ))
@@ -3355,52 +2054,37 @@ impl RtermxApp {
                         "modal-local-cwd",
                         FocusedTarget::ProfileLocalCwd,
                         &self.draft.local_working_dir,
-                        "Working Directory (optional)",
-                        palette,
-                        cx,
-                    ))
-                    .child(self.render_terminal_override_row(palette, cx));
-            }
-            ProtocolKind::Ssh => {
-                fields = fields
-                    .child(self.render_host_port_user(palette, cx))
-                    .child(self.render_col_input_box(
-                        "modal-key-path",
-                        FocusedTarget::ProfileKeyPath,
-                        &self.draft.key_path,
-                        "Private Key Path (blank = SSH Agent)",
-                        palette,
-                        cx,
-                    ))
-                    .child(self.render_col_input_box(
-                        "modal-jump-host",
-                        FocusedTarget::ProfileJumpHost,
-                        &self.draft.jump_host,
-                        "Jump Host / Bastion (optional, e.g. user@bastion)",
-                        palette,
-                        cx,
-                    ))
-                    .child(self.render_terminal_override_row(palette, cx));
-            }
-            ProtocolKind::Sftp => {
-                fields = fields
-                    .child(self.render_host_port_user(palette, cx))
-                    .child(self.render_col_input_box(
-                        "modal-remote-path",
-                        FocusedTarget::ProfileRemotePath,
-                        &self.draft.remote_path,
-                        "Remote Path (/)",
-                        palette,
-                        cx,
-                    ))
-                    .child(self.render_col_input_box(
-                        "modal-sftp-key",
-                        FocusedTarget::ProfileKeyPath,
-                        &self.draft.key_path,
-                        "Private Key Path (blank = SSH Agent)",
+                        "留空使用默认目录",
                         palette,
                         cx,
                     ));
+            }
+            ProtocolKind::Ssh => {
+                fields = self.ssh_fields(palette, compact, cx);
+            }
+            ProtocolKind::Sftp => {
+                fields = fields.child(self.render_host_port_user(palette, cx)).child(
+                    div()
+                        .flex()
+                        .gap(px(12.))
+                        .flex_row()
+                        .child(self.render_row_input_box(
+                            "modal-remote-path",
+                            FocusedTarget::ProfileRemotePath,
+                            &self.draft.remote_path,
+                            "/",
+                            palette,
+                            cx,
+                        ))
+                        .child(self.render_row_input_box(
+                            "modal-sftp-key",
+                            FocusedTarget::ProfileKeyPath,
+                            &self.draft.key_path,
+                            "可选，使用 SSH 默认配置",
+                            palette,
+                            cx,
+                        )),
+                );
             }
             ProtocolKind::Smb => {
                 fields = fields
@@ -3409,12 +2093,12 @@ impl RtermxApp {
                         div()
                             .flex()
                             .flex_row()
-                            .gap(px(8.0))
+                            .gap(px(12.0))
                             .child(self.render_row_input_box(
                                 "modal-smb-share",
                                 FocusedTarget::ProfileSmbShare,
                                 &self.draft.smb_share,
-                                "SMB Share Name",
+                                "如 shared",
                                 palette,
                                 cx,
                             ))
@@ -3422,7 +2106,7 @@ impl RtermxApp {
                                 "modal-smb-domain",
                                 FocusedTarget::ProfileSmbDomain,
                                 &self.draft.smb_domain,
-                                "Domain (optional)",
+                                "可选",
                                 palette,
                                 cx,
                             )),
@@ -3431,7 +2115,7 @@ impl RtermxApp {
                         "modal-smb-path",
                         FocusedTarget::ProfileRemotePath,
                         &self.draft.remote_path,
-                        "Remote Path (/)",
+                        "/",
                         palette,
                         cx,
                     ));
@@ -3442,12 +2126,12 @@ impl RtermxApp {
                         div()
                             .flex()
                             .flex_row()
-                            .gap(px(8.0))
+                            .gap(px(12.0))
                             .child(self.render_row_input_box(
                                 "modal-s3-bucket",
                                 FocusedTarget::ProfileS3Bucket,
                                 &self.draft.s3_bucket,
-                                "Bucket",
+                                "存储桶",
                                 palette,
                                 cx,
                             ))
@@ -3455,270 +2139,242 @@ impl RtermxApp {
                                 "modal-s3-region",
                                 FocusedTarget::ProfileS3Region,
                                 &self.draft.s3_region,
-                                "Region (us-east-1)",
+                                "如 us-east-1",
                                 palette,
                                 cx,
                             )),
                     )
-                    .child(self.render_col_input_box(
-                        "modal-s3-endpoint",
-                        FocusedTarget::ProfileS3Endpoint,
-                        &self.draft.s3_endpoint,
-                        "Custom Endpoint URL (optional: MinIO / R2 / OSS)",
-                        palette,
-                        cx,
-                    ))
-                    .child(self.render_col_input_box(
-                        "modal-s3-prefix",
-                        FocusedTarget::ProfileS3Prefix,
-                        &self.draft.s3_prefix,
-                        "Key Prefix (optional)",
-                        palette,
-                        cx,
-                    ))
-                    .child(div().flex().flex_row().items_center().gap(px(8.0)).child(
-                        action_button(
-                            "modal-s3-path-style",
-                            if self.draft.s3_path_style {
-                                "Force Path Style: ON ✓"
-                            } else {
-                                "Force Path Style: OFF"
-                            },
-                            self.draft.s3_path_style,
-                            palette,
-                            cx.listener(|this, _, _, cx| {
-                                this.draft.s3_path_style = !this.draft.s3_path_style;
-                                cx.notify();
-                            }),
-                        ),
-                    ));
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(12.))
+                            .flex_row()
+                            .child(self.render_row_input_box(
+                                "modal-s3-endpoint",
+                                FocusedTarget::ProfileS3Endpoint,
+                                &self.draft.s3_endpoint,
+                                "https://…",
+                                palette,
+                                cx,
+                            ))
+                            .child(self.render_row_input_box(
+                                "modal-s3-prefix",
+                                FocusedTarget::ProfileS3Prefix,
+                                &self.draft.s3_prefix,
+                                "可选",
+                                palette,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        if rtermx_core::S3Config::endpoint_requires_path_style(
+                            &self.draft.s3_endpoint,
+                        ) {
+                            div()
+                                .id("modal-s3-auto-style")
+                                .debug_selector(|| "modal-s3-auto-style".into())
+                                .flex()
+                                .items_center()
+                                .gap(px(7.))
+                                .h(px(33.))
+                                .text_size(px(12.))
+                                .text_color(palette.text_secondary)
+                                .child(Icon::Check.draw(15., palette.success))
+                                .child("IP 和本机地址自动使用路径样式访问")
+                                .into_any_element()
+                        } else {
+                            action_button(
+                                "modal-s3-path-style",
+                                if self.draft.s3_path_style {
+                                    "路径样式访问：开启 ✓"
+                                } else {
+                                    "路径样式访问：关闭"
+                                },
+                                self.draft.s3_path_style,
+                                palette,
+                                cx.listener(|this, _, _, cx| {
+                                    this.draft.s3_path_style = !this.draft.s3_path_style;
+                                    cx.notify();
+                                }),
+                            )
+                        },
+                    );
             }
         }
 
-        if let Some(err) = &self.draft.error {
-            fields = fields.child(alert_box(err.clone(), palette.danger_soft, palette.danger));
-        }
-
-        div()
-            .id("new-profile-modal-backdrop")
-            .debug_selector(|| "new-profile-modal-backdrop".to_string())
-            .absolute()
-            .inset_0()
-            .occlude()
+        let header = div()
             .flex()
             .items_center()
-            .justify_center()
-            .bg(gpui::rgba(0x00000099))
-            .on_mouse_down(
-                MouseButton::Left,
+            .justify_between()
+            .flex_shrink_0()
+            .child(
+                div()
+                    .text_size(px(17.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(if creating_key {
+                        "新建 SSH 密钥"
+                    } else if identity {
+                        if self
+                            .host_form
+                            .identity
+                            .as_ref()
+                            .is_some_and(|s| !s.name.is_empty())
+                        {
+                            "编辑 SSH 身份"
+                        } else {
+                            "新建 SSH 身份"
+                        }
+                    } else if gateway {
+                        "新建跳板机"
+                    } else if self.is_editing_profile() {
+                        "编辑连接"
+                    } else {
+                        "新建连接"
+                    }),
+            )
+            .child(icon_button(
+                "modal-dismiss",
+                Icon::Close,
+                "关闭    Esc",
+                palette,
                 cx.listener(|this, _, _, cx| {
                     this.close_new_profile_modal();
                     cx.notify();
                 }),
-            )
+            ));
+        let buttons = div()
+            .flex()
+            .flex_shrink_0()
+            .justify_end()
+            .gap(px(8.))
+            .pt(px(if compact { 12. } else { 18. }))
+            .child(action_button(
+                "modal-cancel",
+                "取消",
+                false,
+                palette,
+                cx.listener(|this, _, _, cx| {
+                    this.close_new_profile_modal();
+                    cx.notify();
+                }),
+            ))
+            .child(action_button(
+                "modal-save",
+                if self.host_form.saving {
+                    "正在保存…"
+                } else if creating_key {
+                    "生成密钥对"
+                } else if identity {
+                    "保存身份"
+                } else if gateway {
+                    "保存并使用"
+                } else if self.is_editing_profile() {
+                    "保存修改"
+                } else {
+                    "保存连接"
+                },
+                true,
+                palette,
+                cx.listener(|this, _, _, cx| {
+                    this.submit_profile(cx);
+                    cx.notify();
+                }),
+            ));
+        let card = div()
+            .id("new-profile-modal-card")
+            .debug_selector(|| "new-profile-modal-card".into())
+            .w(px(if compact { 506. } else { 462. }))
+            .max_w(gpui::relative(0.94))
+            .max_h(gpui::relative(if viewport.height >= px(700.) {
+                0.97
+            } else {
+                0.94
+            }))
+            .flex()
+            .flex_col()
+            .p(px(if compact { 14. } else { 20. }))
+            .rounded(px(14.))
+            .shadow_lg()
+            .bg(palette.bg_surface)
+            .border_1()
+            .border_color(palette.border)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(header)
+            .children(common)
+            .when(!identity && !creating_key && !gateway, |s| {
+                s.child(proto_row)
+            })
+            .when(identity || creating_key || gateway, |s| {
+                s.child(div().h(px(15.)).flex_shrink_0())
+            })
             .child(
                 div()
-                    .id("new-profile-modal-card")
-                    .debug_selector(|| "new-profile-modal-card".to_string())
-                    .w(px(540.0))
-                    .max_w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.0))
-                    .p(px(18.0))
-                    .rounded(px(10.0))
-                    .bg(palette.bg_surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
+                    .id("profile-fields")
+                    .debug_selector(|| "profile-fields".into())
+                    .on_scroll(cx.listener(|app, _, _, cx| {
+                        if app.host_form.picker.is_some() {
+                            app.close_host_picker();
+                            cx.notify();
+                        }
+                    }))
+                    .track_scroll(&self.host_form.scroll)
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
                     .child(
-                        div()
-                            .text_base()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(palette.text_primary)
-                            .child("New Connection Profile"),
-                    )
-                    .child(proto_row)
-                    .child(fields)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .justify_end()
-                            .gap(px(8.0))
-                            .child(action_button(
-                                "modal-cancel",
-                                "Cancel",
-                                false,
-                                palette,
-                                cx.listener(|this, _, _, cx| {
-                                    this.close_new_profile_modal();
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(action_button(
-                                "modal-save",
-                                "Save Profile",
-                                true,
-                                palette,
-                                cx.listener(|this, _, _, cx| {
-                                    this.save_new_profile();
-                                    cx.notify();
-                                }),
-                            )),
+                        fields
+                            .relative()
+                            .top(px((self.ui.motion.frame.fields * 6.).round()))
+                            .opacity(1. - self.ui.motion.frame.fields * 0.38),
                     ),
             )
-            .into_any_element()
+            .children(self.draft.error.as_ref().map(|message| {
+                div()
+                    .pt(px(8.))
+                    .text_size(px(12.))
+                    .text_color(palette.danger)
+                    .child(message.clone())
+            }))
+            .child(buttons);
+        self.host_sheet(card, viewport, palette, cx)
     }
 
     fn render_host_port_user(&self, palette: ThemePalette, cx: &mut Context<Self>) -> AnyElement {
         div()
             .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap(px(8.0))
-                    .child(self.render_row_input_box(
-                        "modal-host",
-                        FocusedTarget::ProfileHost,
-                        &self.draft.host,
-                        "Host (10.0.0.1 or server.example.com)",
-                        palette,
-                        cx,
-                    ))
-                    .child(div().w(px(96.0)).flex_shrink_0().flex().flex_row().child(
-                        self.render_row_input_box(
-                            "modal-port",
-                            FocusedTarget::ProfilePort,
-                            &self.draft.port,
-                            "Port",
-                            palette,
-                            cx,
-                        ),
-                    )),
-            )
-            .child(self.render_col_input_box(
-                "modal-username",
-                FocusedTarget::ProfileUsername,
-                &self.draft.username,
-                "Username",
+            .flex_row()
+            .gap(px(12.))
+            .child(self.render_row_input_box(
+                "modal-host",
+                FocusedTarget::ProfileHost,
+                &self.draft.host,
+                "IP 地址或域名",
                 palette,
                 cx,
             ))
-            .into_any_element()
-    }
-
-    fn render_terminal_override_row(
-        &self,
-        palette: ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let mut row = div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.0))
             .child(
                 div()
-                    .text_xs()
-                    .text_color(palette.text_muted)
-                    .child("Terminal:"),
-            )
-            .child(action_button(
-                "modal-term-default",
-                "Global Default",
-                self.draft.terminal_target.is_none(),
-                palette,
-                cx.listener(|this, _, _, cx| {
-                    this.draft.terminal_target = None;
-                    cx.notify();
-                }),
-            ))
-            .child(action_button(
-                "modal-term-embedded",
-                "Embedded",
-                self.draft.terminal_target == Some(TerminalTarget::Embedded),
-                palette,
-                cx.listener(|this, _, _, cx| {
-                    this.draft.terminal_target = Some(TerminalTarget::Embedded);
-                    cx.notify();
-                }),
-            ));
-
-        for term in self.settings.settings().all_terminals() {
-            let tid = term.id.clone();
-            let active = self
-                .draft
-                .terminal_target
-                .as_ref()
-                .and_then(|t| t.external_id())
-                == Some(term.id.as_str());
-            row = row.child(action_button(
-                SharedString::from(format!("modal-term-{}", term.id)),
-                term.name,
-                active,
-                palette,
-                cx.listener(move |this, _, _, cx| {
-                    this.draft.terminal_target = Some(TerminalTarget::external(tid.clone()));
-                    cx.notify();
-                }),
-            ));
-        }
-
-        row.into_any_element()
-    }
-
-    fn render_status_bar(&self, palette: ThemePalette) -> AnyElement {
-        let ready_plugins = self
-            .plugin_manager
-            .lock()
-            .map(|mgr| {
-                mgr.installed_plugins()
-                    .into_iter()
-                    .filter(|p| p.status.is_ready())
-                    .count()
-            })
-            .unwrap_or(0);
-
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(12.0))
-            .px(px(12.0))
-            .py(px(5.0))
-            .bg(palette.bg_surface)
-            .border_t_1()
-            .border_color(palette.border)
-            .text_xs()
-            .text_color(palette.text_muted)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .overflow_x_hidden()
-                    .whitespace_nowrap()
-                    .child(self.status_message.clone()),
-            )
-            .child(
-                div()
-                    .debug_selector(|| "status-bar-summary".to_string())
+                    .w(px(82.))
                     .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .child(format!(
-                        "Profiles: {}  |  Tabs: {}  |  Active Plugins: {}",
-                        self.store.len(),
-                        self.tabs.len(),
-                        ready_plugins
+                    .flex()
+                    .child(self.render_row_input_box(
+                        "modal-port",
+                        FocusedTarget::ProfilePort,
+                        &self.draft.port,
+                        "端口",
+                        palette,
+                        cx,
                     )),
             )
+            .child(div().w(gpui::relative(0.30)).flex_shrink_0().flex().child(
+                self.render_row_input_box(
+                    "modal-username",
+                    FocusedTarget::ProfileUsername,
+                    &self.draft.username,
+                    "用户名",
+                    palette,
+                    cx,
+                ),
+            ))
             .into_any_element()
     }
 }
@@ -3731,90 +2387,8 @@ impl Focusable for RtermxApp {
 
 impl Render for RtermxApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Dynamically synchronize active embedded PTY grid dimensions with window size.
-        if let Some(tab) = self.active_tab()
-            && matches!(tab.kind, TabKind::LocalTerminal { .. })
-        {
-            let vp = window.viewport_size();
-            let vp_w = f32::from(vp.width);
-            let vp_h = f32::from(vp.height);
-            if vp_w > 360.0 && vp_h > 240.0 {
-                let font_size = self.settings.settings().embedded_font_size.clamp(8.0, 36.0);
-                let avail_w = (vp_w - 290.0 - 48.0).max(80.0);
-                let avail_h = (vp_h - 190.0).max(60.0);
-                let cols = (avail_w / (font_size * 0.62)).floor() as u16;
-                let rows = (avail_h / (font_size * 1.45)).floor() as u16;
-                tab.resize_terminal(TerminalSize::clamped(cols, rows));
-            }
-        }
-
-        let palette = ThemePalette::for_mode(self.is_dark_mode());
-
-        let active_viewport = match self.active_tab.and_then(|idx| self.tabs.get(idx)) {
-            Some(tab) => match &tab.kind {
-                TabKind::LocalTerminal { .. } => self.render_terminal_tab(tab, palette, cx),
-                TabKind::FileBrowser { .. } => self.render_file_browser_tab(tab, palette, cx),
-                TabKind::RemoteProfile { .. } => self.render_remote_profile_tab(tab, palette, cx),
-                TabKind::TerminalsManager => self.render_terminals_manager_tab(palette, cx),
-                TabKind::PluginsManager => self.render_plugins_manager_tab(palette, cx),
-            },
-            None => self.render_welcome(palette, cx),
-        };
-
-        let mut root = div()
-            .relative()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(palette.bg_window)
-            .text_color(palette.text_primary)
-            .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(Self::handle_key_down))
-            .child(self.render_top_bar(palette, cx))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .flex()
-                    .flex_row()
-                    .child(self.render_sidebar(palette, cx))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .min_h(px(0.0))
-                            .h_full()
-                            .flex()
-                            .flex_col()
-                            .child(self.render_tab_strip(palette, cx))
-                            .child(active_viewport),
-                    ),
-            )
-            .child(self.render_status_bar(palette));
-
-        if self.show_new_profile_modal {
-            root = root.child(self.render_new_profile_modal(palette, cx));
-        }
-
-        root
+        self.render_workspace(window, cx)
     }
-}
-
-fn badge(label: impl Into<SharedString>, bg: gpui::Rgba, fg: gpui::Rgba) -> AnyElement {
-    div()
-        .flex_shrink_0()
-        .max_w_full()
-        .overflow_x_hidden()
-        .whitespace_nowrap()
-        .px(px(6.0))
-        .py(px(2.0))
-        .rounded(px(4.0))
-        .bg(bg)
-        .text_xs()
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(fg)
-        .child(label.into())
-        .into_any_element()
 }
 
 const PREFERRED_MONOSPACE_FAMILIES: &[&str] = &[
@@ -3973,19 +2547,22 @@ fn action_button(
         .debug_selector(move || selector)
         .flex_shrink_0()
         .whitespace_nowrap()
-        .px(px(10.0))
-        .py(px(5.0))
-        .rounded(px(6.0))
+        .h(px(33.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .px(px(13.))
+        .rounded(px(7.))
         .bg(if primary {
             palette.accent
         } else {
-            palette.bg_elevated
+            palette.bg_surface_alt
         })
         .border_1()
         .border_color(if primary {
             palette.accent
         } else {
-            palette.border
+            palette.bg_surface_alt
         })
         .text_xs()
         .font_weight(gpui::FontWeight::MEDIUM)
@@ -3994,7 +2571,14 @@ fn action_button(
         } else {
             palette.text_primary
         })
-        .cursor_pointer()
+        .button_motion()
+        .hover(move |style| {
+            style.bg(if primary {
+                palette.border_focus
+            } else {
+                palette.bg_elevated
+            })
+        })
         .on_click(on_click)
         .child(label.into())
         .into_any_element()
@@ -4002,82 +2586,6 @@ fn action_button(
 
 /// Translates GPUI [`KeyDownEvent`]s into VT100/ANSI PTY byte sequences for direct interactive
 /// keyboard input in the embedded terminal viewport.
-fn key_event_to_pty_bytes(event: &KeyDownEvent) -> Option<Vec<u8>> {
-    let key = event.keystroke.key.as_str();
-    let mods = event.keystroke.modifiers;
-
-    if mods.control && !mods.alt && !mods.platform {
-        if key.len() == 1 {
-            let byte = key.as_bytes()[0].to_ascii_lowercase();
-            if byte.is_ascii_lowercase() {
-                return Some(vec![byte - b'a' + 1]);
-            }
-            return match byte {
-                b'[' => Some(vec![0x1b]),
-                b'\\' => Some(vec![0x1c]),
-                b']' => Some(vec![0x1d]),
-                b'^' | b'6' => Some(vec![0x1e]),
-                b'_' | b'-' => Some(vec![0x1f]),
-                _ => None,
-            };
-        }
-        return None;
-    }
-
-    if mods.platform {
-        return None;
-    }
-
-    match key {
-        "enter" => Some(vec![b'\r']),
-        "space" => Some(vec![b' ']),
-        "backspace" => Some(if mods.alt {
-            vec![0x1b, 0x7f]
-        } else {
-            vec![0x7f]
-        }),
-        "tab" => Some(vec![b'\t']),
-        "escape" => Some(vec![0x1b]),
-        "up" => Some(b"\x1b[A".to_vec()),
-        "down" => Some(b"\x1b[B".to_vec()),
-        "right" => Some(b"\x1b[C".to_vec()),
-        "left" => Some(b"\x1b[D".to_vec()),
-        "home" => Some(b"\x1b[H".to_vec()),
-        "end" => Some(b"\x1b[F".to_vec()),
-        "pageup" => Some(b"\x1b[5~".to_vec()),
-        "pagedown" => Some(b"\x1b[6~".to_vec()),
-        "insert" => Some(b"\x1b[2~".to_vec()),
-        "delete" => Some(b"\x1b[3~".to_vec()),
-        _ => {
-            if mods.alt && key.len() == 1 {
-                let ch = key.chars().next()?;
-                if ch.is_ascii_graphic() {
-                    let out = if mods.shift {
-                        ch.to_ascii_uppercase()
-                    } else {
-                        ch
-                    };
-                    return Some(vec![0x1b, out as u8]);
-                }
-            }
-            if let Some(s) = event
-                .keystroke
-                .key_char
-                .as_deref()
-                .filter(|s| !s.is_empty())
-            {
-                Some(s.as_bytes().to_vec())
-            } else if key.len() == 1 {
-                let ch = key.chars().next()?;
-                let out = if mods.shift {
-                    ch.to_ascii_uppercase()
-                } else {
-                    ch
-                };
-                Some(out.to_string().into_bytes())
-            } else {
-                None
-            }
-        }
-    }
+fn key_event_to_pty_bytes(event: &KeyDownEvent, application_cursor: bool) -> Option<Vec<u8>> {
+    crate::terminal_view::key_bytes(event, application_cursor)
 }

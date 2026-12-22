@@ -7,18 +7,30 @@
 //! mobile frontends can share the exact same domain layer.
 
 mod error;
+mod forward;
+pub use forward::{ForwardKind, ForwardRule};
 mod protocol;
 mod session;
 mod store;
 mod terminal;
+mod terminal_io;
+pub use terminal_io::{
+    ControlAccess, StreamError, TerminalChange, TerminalEvent, TerminalFrame, TerminalOutput,
+    TerminalSubscription,
+};
 
 pub use error::{CoreError, ProtocolError};
 pub use protocol::{
     ConnectionConfig, ConnectionProfile, LocalTerminalConfig, ProtocolKind, S3Config, SftpConfig,
     SmbConfig, SshAuth, SshConfig, parse_quick_uri,
 };
-pub use session::{FileEntry, FileKind, RemoteFs, ShellSession, TerminalSize, TerminalSnapshot};
-pub use store::{AppSettings, ProfileStore, SettingsStore};
+pub use session::{
+    CopyEndpoint, DirectCopy, EditCommit, EditResult, FileEntry, FileKind, RemoteFs, SessionAuth,
+    ShellSession, TerminalCell, TerminalColor, TerminalSize, TerminalSnapshot,
+};
+pub use store::{
+    AppSettings, FileColumnWidths, ProfileStore, SettingsStore, SshIdentity, WindowMaterial,
+};
 pub use terminal::{
     ExternalTerminalProfile, LaunchSpec, TerminalBackendKind, TerminalPreset, TerminalTarget,
     build_local_launch_spec, build_ssh_argv, build_ssh_launch_spec, builtin_terminal_presets,

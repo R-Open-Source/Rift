@@ -1,8 +1,12 @@
 //! GPU-accelerated desktop UI crate for `rtermx`, built on **GPUI**.
 
 mod app;
+mod argv;
+pub mod file_browser;
 mod form;
 mod session_tab;
+mod terminal_listing;
+mod terminal_view;
 mod theme;
 
 pub use app::{

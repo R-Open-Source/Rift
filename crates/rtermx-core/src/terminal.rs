@@ -19,8 +19,8 @@ pub enum TerminalBackendKind {
 impl TerminalBackendKind {
     pub const fn display_name(self) -> &'static str {
         match self {
-            Self::Vt100 => "Built-in VT100 (Rust)",
-            Self::GhosttyVt => "libghostty-vt (Planned)",
+            Self::Vt100 => "内置 VT100 终端",
+            Self::GhosttyVt => "libghostty-vt（计划中）",
         }
     }
 }
@@ -60,12 +60,12 @@ impl TerminalTarget {
             let id = terminal_id.trim();
             if id.is_empty() || id != terminal_id {
                 return Err(CoreError::Validation(
-                    "external terminal_id cannot be empty or have surrounding whitespace".into(),
+                    "外部终端标识不能为空，且首尾不能包含空白".into(),
                 ));
             }
             if id == "." || id == ".." || id.contains("..") {
                 return Err(CoreError::Validation(format!(
-                    "external terminal_id '{id}' contains disallowed traversal sequence"
+                    "外部终端标识“{id}”包含不允许的路径跳转字符"
                 )));
             }
             if !id
@@ -73,7 +73,7 @@ impl TerminalTarget {
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
             {
                 return Err(CoreError::Validation(format!(
-                    "external terminal_id '{id}' may only contain ASCII letters, digits, '-', '_', '.'"
+                    "外部终端标识“{id}”只能包含英文字母、数字、“-”、“_”或“.”"
                 )));
             }
         }
@@ -112,7 +112,7 @@ impl TerminalPreset {
             Self::Konsole => "Konsole",
             Self::GnomeTerminal => "GNOME Terminal",
             Self::Foot => "Foot",
-            Self::Custom => "Custom",
+            Self::Custom => "自定义",
         }
     }
 }
@@ -157,26 +157,22 @@ impl ExternalTerminalProfile {
     pub fn validate(&self) -> Result<(), CoreError> {
         let id = self.id.trim();
         if id.is_empty() {
-            return Err(CoreError::Validation(
-                "custom terminal id cannot be empty".into(),
-            ));
+            return Err(CoreError::Validation("自定义终端标识不能为空".into()));
         }
         if !id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
         {
             return Err(CoreError::Validation(format!(
-                "custom terminal id '{id}' may only contain ASCII letters, digits, '-', '_', '.'"
+                "自定义终端标识“{id}”只能包含英文字母、数字、“-”、“_”或“.”"
             )));
         }
         if self.name.trim().is_empty() {
-            return Err(CoreError::Validation(
-                "custom terminal name cannot be empty".into(),
-            ));
+            return Err(CoreError::Validation("自定义终端名称不能为空".into()));
         }
         if self.program.trim().is_empty() {
             return Err(CoreError::Validation(
-                "custom terminal executable program cannot be empty".into(),
+                "自定义终端的可执行程序不能为空".into(),
             ));
         }
         Ok(())
@@ -492,9 +488,7 @@ pub fn build_local_launch_spec(
     if let Some(shell) = &config.shell
         && shell.trim().is_empty()
     {
-        return Err(CoreError::Validation(
-            "local terminal shell override cannot be blank".into(),
-        ));
+        return Err(CoreError::Validation("指定的本地 Shell 不能为空".into()));
     }
 
     let mut args = terminal.base_args.clone();
@@ -564,10 +558,15 @@ pub fn build_ssh_launch_spec(
     terminal.validate()?;
     crate::ConnectionConfig::Ssh(config.clone()).validate()?;
 
+    if config.jump_profile_id.is_some() {
+        return Err(CoreError::Validation(
+            "已保存的跳板路径需要在内置 SSH 会话中打开".into(),
+        ));
+    }
     let ssh_argv = build_ssh_argv(config);
     if !supports_direct_exec(terminal) {
         return Err(CoreError::Validation(format!(
-            "terminal '{}' does not support direct command execution (-e / --); configure exec_args or choose Ghostty/WezTerm/Alacritty/Kitty",
+            "终端“{}”尚未配置直接执行命令的参数（-e / --）；请配置执行参数，或选择 Ghostty、WezTerm、Alacritty、Kitty",
             terminal.name
         )));
     }
@@ -597,6 +596,11 @@ pub fn build_ssh_launch_spec(
 /// Constructs an injection-safe `ssh` argv vector from an [`SshConfig`].
 pub fn build_ssh_argv(config: &SshConfig) -> Vec<String> {
     let mut argv = vec!["ssh".to_string()];
+    if config.jump_profile_id.is_some() {
+        // Consumers without the profile store must not dial the target directly.
+        // SshLink replaces this guard only after resolving the entire route.
+        argv.push("-oProxyCommand=false".into());
+    }
     if config.port != 22 {
         argv.push("-p".to_string());
         argv.push(config.port.to_string());
@@ -704,6 +708,7 @@ mod tests {
                 has_passphrase: false,
             },
             jump_host: Some("bastion.internal".into()),
+            jump_profile_id: None,
             keepalive_secs: 30,
             terminal_target: Some(TerminalTarget::external("ghostty")),
         };

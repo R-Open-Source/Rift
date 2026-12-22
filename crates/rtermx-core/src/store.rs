@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,6 +18,8 @@ static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 struct PersistedConfig {
     #[serde(default = "default_schema_version")]
     version: u32,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    groups: BTreeSet<String>,
     #[serde(default)]
     profiles: Vec<ConnectionProfile>,
 }
@@ -28,6 +31,7 @@ const fn default_schema_version() -> u32 {
 /// Manages saved connection profiles with optional TOML disk persistence.
 #[derive(Debug, Clone, Default)]
 pub struct ProfileStore {
+    groups: BTreeSet<String>,
     profiles: Vec<ConnectionProfile>,
     path: Option<PathBuf>,
 }
@@ -36,6 +40,7 @@ impl ProfileStore {
     /// Creates an empty in-memory profile store (useful for tests).
     pub fn new_in_memory() -> Self {
         Self {
+            groups: BTreeSet::new(),
             profiles: Vec::new(),
             path: None,
         }
@@ -46,7 +51,7 @@ impl ProfileStore {
         let mut store = Self::new_in_memory();
         let _ = store.add(ConnectionProfile::new(
             "local-default",
-            "Local Shell",
+            "本机终端",
             ConnectionConfig::LocalTerminal(LocalTerminalConfig::default()),
         ));
         store
@@ -80,6 +85,11 @@ impl ProfileStore {
         let parsed: PersistedConfig = toml::from_str(&raw)?;
 
         let mut store = Self {
+            groups: parsed
+                .groups
+                .into_iter()
+                .filter(|s| !s.trim().is_empty())
+                .collect(),
             profiles: Vec::with_capacity(parsed.profiles.len()),
             path: Some(path),
         };
@@ -109,19 +119,145 @@ impl ProfileStore {
         self.profiles.iter().find(|p| p.id == id)
     }
 
+    /// Saved hops in connection order, from the client towards the target.
+    /// Never downgrade an unresolved route to a direct connection.
+    pub fn ssh_gateways(
+        &self,
+        target: &ConnectionProfile,
+    ) -> Result<Vec<ConnectionProfile>, CoreError> {
+        let mut path = Vec::new();
+        let mut ids = std::collections::HashSet::new();
+        let mut endpoints = std::collections::HashSet::new();
+        let mut current = target;
+        loop {
+            let ConnectionConfig::Ssh(cfg) = &current.config else {
+                return Err(CoreError::Validation("跳板机必须是 SSH 主机".into()));
+            };
+            current.validate()?;
+            if !ids.insert(&current.id) || !endpoints.insert(crate::protocol::ssh_endpoint(cfg)) {
+                return Err(CoreError::Validation(format!(
+                    "跳板机路径存在循环，请检查「{}」",
+                    current.name
+                )));
+            }
+            let Some(id) = &cfg.jump_profile_id else {
+                if let Some(manual) = &cfg.jump_host {
+                    // The literal chain can point back to a saved downstream hop.
+                    crate::protocol::validate_jumps(manual, &mut endpoints)?;
+                }
+                break;
+            };
+            current = self
+                .get(id)
+                .ok_or_else(|| CoreError::Validation("找不到指定的跳板机，请重新选择".into()))?;
+            path.push(current.clone());
+        }
+        path.reverse();
+        Ok(path)
+    }
+
+    fn require_unused_gateway(&self, id: &str) -> Result<(), CoreError> {
+        if let Some(child) = self.profiles.iter().find(|p| {
+            matches!(&p.config, ConnectionConfig::Ssh(c) if c.jump_profile_id.as_deref() == Some(id))
+        }) {
+            return Err(CoreError::Validation(format!(
+                "「{}」仍在使用这台跳板机，请先更改跳板路径",
+                child.name
+            )));
+        }
+        Ok(())
+    }
+
+    /// Groups belong to the library. Empty folders survive moving the last
+    /// connection, and protocol labels never become groups automatically.
+    pub fn groups(&self) -> &BTreeSet<String> {
+        &self.groups
+    }
+
+    fn group_name(&self, name: &str, original: Option<&str>) -> Result<String, CoreError> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().any(char::is_control) {
+            return Err(CoreError::Validation("请输入分组名称".into()));
+        }
+        if matches!(name, "全部分组" | "未分组") {
+            return Err(CoreError::Validation("请换一个分组名称".into()));
+        }
+        if Some(name) != original && self.groups.contains(name) {
+            return Err(CoreError::Validation("分组已存在".into()));
+        }
+        Ok(name.to_owned())
+    }
+
+    pub fn validate_group_selection(&self, name: &str) -> Result<(), CoreError> {
+        let name = name.trim();
+        if !name.is_empty() && !self.groups.contains(name) {
+            self.group_name(name, None)?;
+        }
+        Ok(())
+    }
+
+    pub fn create_group(&mut self, name: &str) -> Result<(), CoreError> {
+        let name = self.group_name(name, None)?;
+        self.groups.insert(name);
+        Ok(())
+    }
+
+    pub fn rename_group(&mut self, old: &str, new: &str) -> Result<(), CoreError> {
+        let new = self.group_name(new, Some(old))?;
+        self.replace_group(old, Some(new))
+    }
+
+    /// Removing a group never removes a connection or changes its login key.
+    pub fn remove_group(&mut self, name: &str) -> Result<(), CoreError> {
+        self.replace_group(name, None)
+    }
+
+    fn replace_group(&mut self, old: &str, new: Option<String>) -> Result<(), CoreError> {
+        if !self.groups.remove(old) {
+            return Err(CoreError::Validation("找不到此分组".into()));
+        }
+        self.groups.extend(new.clone());
+        for p in &mut self.profiles {
+            if p.group.as_deref() == Some(old) {
+                p.group.clone_from(&new);
+            }
+        }
+        Ok(())
+    }
+
+    fn register_group(&mut self, profile: &mut ConnectionProfile) {
+        let Some(name) = profile.group.as_deref() else {
+            return;
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            profile.group = None;
+        } else {
+            self.groups.insert(name.to_owned());
+            profile.group = Some(name.to_owned());
+        }
+    }
+
     /// Adds a validated profile; rejects duplicate IDs.
-    pub fn add(&mut self, profile: ConnectionProfile) -> Result<(), CoreError> {
+    pub fn add(&mut self, mut profile: ConnectionProfile) -> Result<(), CoreError> {
         profile.validate()?;
         if self.profiles.iter().any(|p| p.id == profile.id) {
             return Err(CoreError::DuplicateId(profile.id));
         }
+        self.register_group(&mut profile);
         self.profiles.push(profile);
         Ok(())
     }
 
     /// Inserts a new profile or updates an existing one with the same ID.
-    pub fn upsert(&mut self, profile: ConnectionProfile) -> Result<(), CoreError> {
+    pub fn upsert(&mut self, mut profile: ConnectionProfile) -> Result<(), CoreError> {
         profile.validate()?;
+        if profile.kind() == ProtocolKind::Ssh {
+            self.ssh_gateways(&profile)?;
+        } else {
+            self.require_unused_gateway(&profile.id)?;
+        }
+        self.register_group(&mut profile);
         if let Some(existing) = self.profiles.iter_mut().find(|p| p.id == profile.id) {
             *existing = profile;
         } else {
@@ -132,6 +268,7 @@ impl ProfileStore {
 
     /// Removes a profile by ID.
     pub fn remove(&mut self, id: &str) -> Result<ConnectionProfile, CoreError> {
+        self.require_unused_gateway(id)?;
         let idx = self
             .profiles
             .iter()
@@ -151,6 +288,13 @@ impl ProfileStore {
                     return true;
                 }
                 profile.name.to_ascii_lowercase().contains(&needle)
+                    || matches!(&profile.config, ConnectionConfig::LocalTerminal(config)
+                        if Path::new(&crate::resolve_default_shell(config))
+                            .file_name().is_some_and(|name|
+                                name.to_string_lossy().to_ascii_lowercase().contains(&needle)))
+                    || (profile.id == "local-default"
+                        && profile.kind() == ProtocolKind::LocalTerminal
+                        && "本机终端 本地终端 local shell".contains(&needle))
                     || profile
                         .endpoint_summary()
                         .to_ascii_lowercase()
@@ -210,11 +354,70 @@ impl ProfileStore {
 
     /// Atomically writes the store as TOML to `path`.
     pub fn save_to_path(&self, path: impl AsRef<Path>) -> Result<(), CoreError> {
+        let mut profiles = self.profiles.clone();
+        for profile in &mut profiles {
+            // A legacy file may contain an S3 access ID. It remains readable as a
+            // login hint, but never emit it to TOML. The vault holds the full login.
+            if let crate::ConnectionConfig::S3(config) = &mut profile.config {
+                config.access_key_id = None;
+            }
+        }
         let persisted = PersistedConfig {
             version: CONFIG_SCHEMA_VERSION,
-            profiles: self.profiles.clone(),
+            groups: self.groups.clone(),
+            profiles,
         };
         write_toml_atomic(path.as_ref(), &persisted, "connections.toml")
+    }
+}
+
+/// Which workspace surfaces can show the system-provided window backdrop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowMaterial {
+    Solid,
+    FrostedChrome,
+    FrostedWindow,
+}
+
+impl Default for WindowMaterial {
+    fn default() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::FrostedChrome
+        } else {
+            Self::Solid
+        }
+    }
+}
+
+/// Optional logical-pixel widths. Name fills the space left by visible columns.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileColumnWidths {
+    pub modified: Option<u16>,
+    pub size: Option<u16>,
+    pub kind: Option<u16>,
+}
+
+/// An explicitly reusable SSH login. Only public metadata is serialized.
+/// The password, if present, is held by the operating system credential vault.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshIdentity {
+    pub id: String,
+    pub name: String,
+    pub username: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_path: Option<PathBuf>,
+    #[serde(default)]
+    pub has_password: bool,
+}
+
+impl SshIdentity {
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if self.id.trim().is_empty() || self.name.trim().is_empty() {
+            return Err(CoreError::Validation("请输入身份名称".into()));
+        }
+        crate::protocol::validate_ssh_username(&self.username, "SSH")
     }
 }
 
@@ -232,6 +435,35 @@ pub struct AppSettings {
     /// Dark theme preference.
     #[serde(default = "default_dark_mode")]
     pub dark_mode: bool,
+    /// Use the full-width top tab strip until the user chooses a sidebar.
+    #[serde(default = "default_sidebar_collapsed")]
+    pub sidebar_collapsed: bool,
+    /// The two file panes and the terminal's compact file list are independent.
+    #[serde(default)]
+    pub file_columns: [FileColumnWidths; 2],
+    #[serde(default)]
+    pub terminal_file_columns: FileColumnWidths,
+    /// The library keeps presentation preferences separate from session state.
+    #[serde(default)]
+    pub connection_list_view: bool,
+    /// None retains the initial organization until the user chooses a layout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_group_view: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub pinned_profiles: std::collections::BTreeSet<String>,
+    /// Last used saved connections, newest first. Never store free-form addresses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_profiles: Vec<String>,
+    #[serde(default)]
+    pub window_material: WindowMaterial,
+    #[serde(default)]
+    pub terminal_control: crate::ControlAccess,
+    /// Background checks only fetch public release metadata. Installation is manual.
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
+    /// Finite cursor, selection and history-scroll transitions.
+    #[serde(default = "default_terminal_animations")]
+    pub terminal_animations: bool,
     /// Embedded terminal font family.
     #[serde(default = "default_font_family")]
     pub embedded_font_family: String,
@@ -241,6 +473,24 @@ pub struct AppSettings {
     /// User-defined custom terminals or customized overrides of built-in terminal presets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom_terminals: Vec<ExternalTerminalProfile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub port_forwards: Vec<crate::ForwardRule>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub ssh_keys: std::collections::BTreeSet<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ssh_identities: Vec<SshIdentity>,
+}
+
+const fn default_sidebar_collapsed() -> bool {
+    true
+}
+
+const fn default_auto_check_updates() -> bool {
+    true
+}
+
+const fn default_terminal_animations() -> bool {
+    true
 }
 
 const fn default_dark_mode() -> bool {
@@ -271,9 +521,23 @@ impl Default for AppSettings {
             default_terminal: TerminalTarget::Embedded,
             embedded_backend: TerminalBackendKind::Vt100,
             dark_mode: true,
+            sidebar_collapsed: default_sidebar_collapsed(),
+            file_columns: Default::default(),
+            terminal_file_columns: Default::default(),
+            connection_list_view: false,
+            connection_group_view: None,
+            pinned_profiles: Default::default(),
+            recent_profiles: Vec::new(),
+            window_material: WindowMaterial::default(),
+            terminal_control: crate::ControlAccess::Disabled,
+            auto_check_updates: default_auto_check_updates(),
+            terminal_animations: default_terminal_animations(),
             embedded_font_family: default_font_family(),
             embedded_font_size: default_font_size(),
             custom_terminals: Vec::new(),
+            port_forwards: Vec::new(),
+            ssh_keys: Default::default(),
+            ssh_identities: Vec::new(),
         }
     }
 }
@@ -281,14 +545,26 @@ impl Default for AppSettings {
 impl AppSettings {
     pub fn validate(&self) -> Result<(), CoreError> {
         self.default_terminal.validate()?;
+        let mut identity_ids = std::collections::HashSet::new();
+        for identity in &self.ssh_identities {
+            identity.validate()?;
+            if !identity_ids.insert(&identity.id) {
+                return Err(CoreError::Validation("SSH 身份编号重复".into()));
+            }
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        for rule in &self.port_forwards {
+            rule.validate()?;
+            if !ids.insert(rule.id) {
+                return Err(CoreError::Validation("端口转发规则编号重复".into()));
+            }
+        }
         if self.embedded_font_family.trim().is_empty() {
-            return Err(CoreError::Validation(
-                "embedded font family cannot be empty".into(),
-            ));
+            return Err(CoreError::Validation("内置终端字体不能为空".into()));
         }
         if !(8.0..=36.0).contains(&self.embedded_font_size) {
             return Err(CoreError::Validation(
-                "embedded font size must be between 8 and 36".into(),
+                "内置终端字号必须在 8 到 36 之间".into(),
             ));
         }
         let mut seen_ids = std::collections::BTreeSet::new();
@@ -296,7 +572,7 @@ impl AppSettings {
             terminal.validate()?;
             if !seen_ids.insert(terminal.id.as_str()) {
                 return Err(CoreError::Validation(format!(
-                    "duplicate custom terminal id '{}'",
+                    "自定义终端标识“{}”重复",
                     terminal.id
                 )));
             }
@@ -383,6 +659,11 @@ impl SettingsStore {
             settings,
             path: Some(path),
         })
+    }
+
+    /// Location of the settings file, absent for in-memory workspaces.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     pub fn settings(&self) -> &AppSettings {
@@ -582,6 +863,110 @@ mod tests {
     }
 
     #[test]
+    fn groups_survive_empty_membership_and_are_shared_across_protocols() {
+        let mut store = ProfileStore::with_starter_profiles();
+        store.create_group(" 待分配 ").unwrap();
+        assert!(store.create_group("待分配").is_err());
+        assert!(store.create_group("  ").is_err());
+        for uri in [
+            "ssh://dev@node.example",
+            "s3://releases",
+            "smb://nas.example/team",
+        ] {
+            let mut p = crate::parse_quick_uri(uri).unwrap();
+            p.group = Some("研发".into());
+            store.add(p).unwrap();
+        }
+        let path = unique_temp_file("shared-groups");
+        store.save_to_path(&path).unwrap();
+        let mut store = ProfileStore::load_from_path(&path).unwrap();
+        assert_eq!(store.groups().len(), 2);
+        assert!(store.groups().contains("待分配"));
+        assert!(store.rename_group("研发", "待分配").is_err());
+        store.rename_group("研发", "测试").unwrap();
+        assert_eq!(store.filter(None, "测试").len(), 3);
+        let before: Vec<_> = store
+            .profiles()
+            .iter()
+            .map(|p| (&p.id, &p.config, &p.tags))
+            .collect();
+        let mut next = store.clone();
+        next.remove_group("测试").unwrap();
+        assert!(next.profiles().iter().all(|p| p.group.is_none()));
+        assert_eq!(
+            before,
+            next.profiles()
+                .iter()
+                .map(|p| (&p.id, &p.config, &p.tags))
+                .collect::<Vec<_>>()
+        );
+        // A connections.toml written before the catalog was added only has per-profile names.
+        let mut old: toml::Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        old.remove("groups");
+        fs::write(&path, toml::to_string_pretty(&old).unwrap()).unwrap();
+        let legacy = ProfileStore::load_from_path(&path).unwrap();
+        assert_eq!(legacy.groups(), &BTreeSet::from(["研发".into()]));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn ssh_routes_follow_stable_ids_reject_cycles_and_never_fall_back() {
+        let profile = |id: &str, via: Option<&str>| {
+            ConnectionProfile::new(
+                id,
+                id,
+                ConnectionConfig::Ssh(SshConfig {
+                    host: format!("{id}.example"),
+                    username: "ops".into(),
+                    jump_profile_id: via.map(str::to_owned),
+                    ..Default::default()
+                }),
+            )
+        };
+        let mut store = ProfileStore::with_starter_profiles();
+        let destination = profile("target", Some("middle"));
+        assert!(store.ssh_gateways(&destination).is_err());
+        store.add(destination.clone()).unwrap();
+        store.add(profile("middle", Some("entry"))).unwrap();
+        store.add(profile("entry", None)).unwrap();
+        let mut renamed = profile("entry", None);
+        renamed.name = "跳板入口".into();
+        store.upsert(renamed).unwrap();
+        let path = unique_temp_file("ssh-gateways");
+        store.save_to_path(&path).unwrap();
+        let mut store = ProfileStore::load_from_path(&path).unwrap();
+        let hops = store.ssh_gateways(store.get("target").unwrap()).unwrap();
+        assert_eq!(
+            hops.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(),
+            ["跳板入口", "middle"]
+        );
+        assert!(store.upsert(profile("entry", Some("target"))).is_err());
+        assert!(store.upsert(profile("entry", Some("entry"))).is_err());
+        assert!(
+            store
+                .ssh_gateways(&profile("unknown", Some("local-default")))
+                .is_err()
+        );
+        let mut hybrid = profile("hybrid", None);
+        let ConnectionConfig::Ssh(c) = &mut hybrid.config else {
+            unreachable!()
+        };
+        c.jump_host = Some("ops@target.example".into());
+        store.add(hybrid).unwrap();
+        assert!(
+            store
+                .ssh_gateways(&profile("target", Some("hybrid")))
+                .is_err()
+        );
+        assert!(store.remove("middle").is_err());
+        assert!(store.remove("entry").is_err());
+        store.remove("target").unwrap();
+        store.remove("middle").unwrap();
+        store.remove("entry").unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn store_crud_and_filtering() {
         let mut store = ProfileStore::with_starter_profiles();
         assert_eq!(store.len(), 1);
@@ -604,6 +989,25 @@ mod tests {
 
         assert_eq!(store.filter(Some(ProtocolKind::Ssh), "").len(), 1);
         assert_eq!(store.filter(Some(ProtocolKind::S3), "").len(), 0);
+        for term in ["本机", "本机终端", "本地终端", "Local Shell"] {
+            assert_eq!(store.filter(None, term)[0].id, "local-default");
+            assert!(store.filter(Some(ProtocolKind::Ssh), term).is_empty());
+        }
+        let shell = crate::resolve_default_shell(&LocalTerminalConfig::default());
+        let shell_name = Path::new(&shell).file_name().unwrap().to_string_lossy();
+        assert!(
+            store
+                .filter(None, &shell_name)
+                .iter()
+                .any(|p| p.id == "local-default")
+        );
+        let mut local = store.get("local-default").unwrap().clone();
+        local.name = "本地终端".into();
+        store.upsert(local).unwrap();
+        assert_eq!(store.filter(None, "本机")[0].display_name(), "本机终端");
+        let mut renamed = store.get("local-default").unwrap().clone();
+        renamed.name = "自己的终端".into();
+        assert_eq!(renamed.display_name(), "自己的终端");
         assert_eq!(store.filter(None, "BASTION").len(), 1);
         assert_eq!(store.filter(None, "cloud").len(), 1);
         assert_eq!(store.filter(None, "api.prod").len(), 1);
@@ -657,6 +1061,65 @@ protocol = "local_terminal"
     }
 
     #[test]
+    fn forwards_and_control_access_roundtrip_without_runtime_state() {
+        let path = unique_temp_file("ssh-tools");
+        let mut settings = SettingsStore::load_or_default(&path).unwrap();
+        assert_eq!(
+            settings.settings().terminal_control,
+            crate::ControlAccess::Disabled
+        );
+        settings.settings_mut().terminal_control = crate::ControlAccess::ReadOnly;
+        let rule = crate::ForwardRule {
+            id: 1,
+            name: "开发代理".into(),
+            profile_id: "dev".into(),
+            ssh_endpoint: "ssh://lin@dev:22".into(),
+            kind: crate::ForwardKind::Dynamic,
+            bind_host: "127.0.0.1".into(),
+            bind_port: 1080,
+            target_host: String::new(),
+            target_port: 0,
+        };
+        settings.settings_mut().port_forwards.push(rule.clone());
+        settings.save().unwrap();
+        let read = SettingsStore::load_from_path(&path).unwrap();
+        assert_eq!(read.settings(), settings.settings());
+        settings.settings_mut().port_forwards.push(rule);
+        assert!(settings.save().is_err());
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("socket") && !raw.contains("running") && !raw.contains("password"));
+        assert_eq!(
+            SettingsStore::load_from_path(&path).unwrap().settings(),
+            read.settings()
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn legacy_s3_access_id_is_never_written_to_profile_toml() {
+        let path = unique_temp_file("s3-private");
+        let mut store = ProfileStore::new_in_memory();
+        let mut profile =
+            crate::parse_quick_uri("s3://bucket?endpoint=https://storage.invalid").unwrap();
+        let ConnectionConfig::S3(cfg) = &mut profile.config else {
+            unreachable!()
+        };
+        cfg.access_key_id = Some("test-only-id".into());
+        store.add(profile).unwrap();
+        store.save_to_path(&path).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("test-only-id") && !raw.contains("access_key_id"));
+        assert_eq!(
+            ProfileStore::load_from_path(&path)
+                .unwrap()
+                .profiles()
+                .len(),
+            1
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn settings_store_roundtrip_and_custom_terminal_override() {
         let path = unique_temp_file("settings");
         let mut store = SettingsStore::new_in_memory();
@@ -703,6 +1166,32 @@ protocol = "local_terminal"
             TerminalTarget::Embedded
         );
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn settings_without_a_window_material_keep_their_existing_preferences() {
+        let mut settings: AppSettings =
+            toml::from_str("version = 1\ndark_mode = false\nembedded_font_size = 15.0\n").unwrap();
+        assert_eq!(settings.window_material, WindowMaterial::default());
+        assert!(!settings.dark_mode);
+        assert!(settings.sidebar_collapsed);
+        assert!(settings.auto_check_updates);
+        settings.auto_check_updates = false;
+        assert!(settings.terminal_animations);
+        settings.terminal_animations = false;
+        settings.sidebar_collapsed = false;
+        assert_eq!(settings.file_columns, [FileColumnWidths::default(); 2]);
+        settings.file_columns[1].modified = Some(108);
+        settings.file_columns[0].kind = Some(92);
+        settings.terminal_file_columns.size = Some(120);
+        assert!(!settings.connection_list_view && settings.pinned_profiles.is_empty());
+        settings.connection_list_view = true;
+        settings.pinned_profiles.insert("ops".into());
+        assert!(settings.recent_profiles.is_empty());
+        settings.recent_profiles.push("ops".into());
+        settings.window_material = WindowMaterial::FrostedWindow;
+        let restored: AppSettings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(restored, settings);
     }
 
     #[test]

@@ -8,73 +8,64 @@ use crate::ProtocolKind;
 /// and persistence.
 #[derive(Debug, Error)]
 pub enum CoreError {
-    #[error("validation error: {0}")]
+    #[error("配置校验失败：{0}")]
     Validation(String),
 
-    #[error("duplicate connection profile id: {0}")]
+    #[error("连接标识重复：{0}")]
     DuplicateId(String),
 
-    #[error("connection profile not found: {0}")]
+    #[error("未找到连接：{0}")]
     ProfileNotFound(String),
 
-    #[error("terminal configuration not found: {0}")]
+    #[error("未找到终端配置：{0}")]
     TerminalNotFound(String),
 
-    #[error("invalid connection URI: {0}")]
+    #[error("连接地址无效：{0}")]
     InvalidUri(String),
 
-    #[error("I/O error for {path}: {source}")]
+    #[error("读写 {path} 失败：{source}")]
     Io {
         path: PathBuf,
         #[source]
         source: std::io::Error,
     },
 
-    #[error("failed to parse configuration TOML: {0}")]
+    #[error("配置文件解析失败：{0}")]
     TomlDeserialize(#[from] toml::de::Error),
 
-    #[error("failed to serialize configuration TOML: {0}")]
+    #[error("配置文件序列化失败：{0}")]
     TomlSerialize(#[from] toml::ser::Error),
 }
 
-/// Errors produced by terminal sessions, filesystem backends, protocol connectors, and plugins.
+/// Errors produced by terminal sessions, filesystem backends and protocol connectors.
 #[derive(Debug, Error)]
 pub enum ProtocolError {
-    #[error("invalid protocol configuration: {0}")]
+    #[error("请核对首次连接的 SSH 主机指纹 {0}")]
+    UntrustedHost(String),
+
+    #[error("{0}")]
+    AuthRequired(String),
+
+    #[error("协议配置无效：{0}")]
     InvalidConfig(String),
 
-    #[error(
-        "{protocol} requires plugin '{plugin_id}' to connect to '{endpoint}' ({summary}); install it on demand in Plugin Manager"
-    )]
-    PluginRequired {
-        protocol: ProtocolKind,
-        plugin_id: String,
-        endpoint: String,
-        summary: String,
-    },
-
-    #[error("plugin '{plugin_id}' error: {message}")]
-    PluginError { plugin_id: String, message: String },
-
-    #[error(
-        "{protocol} transport for '{endpoint}' is not implemented yet (planned backend: {planned_backend})"
-    )]
+    #[error("尚未实现 {protocol} 连接“{endpoint}”（计划使用 {planned_backend}）")]
     NotYetImplemented {
         protocol: ProtocolKind,
         endpoint: String,
         planned_backend: &'static str,
     },
 
-    #[error("I/O error: {0}")]
+    #[error("读写失败：{0}")]
     Io(String),
 
-    #[error("connection timed out: {0}")]
+    #[error("连接超时：{0}")]
     Timeout(String),
 
-    #[error("path or resource not found: {0}")]
+    #[error("未找到路径或资源：{0}")]
     NotFound(String),
 
-    #[error("permission denied: {0}")]
+    #[error("权限不足：{0}")]
     PermissionDenied(String),
 
     #[error("{0}")]

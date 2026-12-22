@@ -1,16 +1,15 @@
-//! Platform-agnostic protocol registry, endpoint probing, and local filesystem backend for
-//! `rtermx`.
-//!
-//! Storage protocols (SFTP, SMB, S3) are dispatched dynamically through [`ProtocolRegistry`]
-//! to on-demand plugins, keeping the core crate free of heavy protocol SDKs and desktop PTY deps.
-
+//! Terminal dispatch, probing and built-in local, SFTP, SMB and S3 clients.
+mod storage;
+#[cfg(unix)]
+pub use storage::PendingSftp;
+pub use storage::open_storage;
 mod connectors;
 mod local_fs;
 mod probe;
+pub mod transfer;
 
 pub use connectors::{
-    BackendStatus, ProtocolDescriptor, ProtocolRegistry, describe_protocol,
-    describe_protocol_with_plugins,
+    BackendStatus, ProtocolDescriptor, ProtocolRegistry, ShellProvider, describe_protocol,
 };
 pub use local_fs::LocalFs;
 pub use probe::{ProbeReport, probe_connection};
@@ -20,14 +19,12 @@ mod tests {
     use std::fs;
     use std::net::TcpListener;
     use std::path::PathBuf;
-    use std::sync::Arc;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use rtermx_core::{
         ConnectionConfig, ConnectionProfile, FileKind, ProtocolError, ProtocolKind, RemoteFs,
-        S3Config, SftpConfig, SmbConfig, SshConfig, TerminalSize,
+        S3Config, SmbConfig, SshConfig, TerminalSize,
     };
-    use rtermx_plugins::RemoteFsProvider;
 
     use super::*;
 
@@ -118,27 +115,12 @@ mod tests {
         );
     }
 
-    struct StubS3Provider(PathBuf);
-
-    impl RemoteFsProvider for StubS3Provider {
-        fn provider_name(&self) -> &'static str {
-            "stub-s3-plugin"
-        }
-        fn supports_protocol(&self, kind: ProtocolKind) -> bool {
-            kind == ProtocolKind::S3
-        }
-        fn open_remote_fs(
-            &self,
-            _profile: &ConnectionProfile,
-        ) -> Result<Box<dyn RemoteFs>, ProtocolError> {
-            Ok(Box::new(LocalFs::new(&self.0)))
-        }
-    }
-
     #[test]
-    fn protocol_registry_requires_plugins_for_sftp_smb_s3_and_dispatches_when_registered() {
-        let mut registry = ProtocolRegistry::new();
-
+    fn builtin_storage_requires_only_connection_credentials() {
+        let registry = ProtocolRegistry::new();
+        for kind in [ProtocolKind::Sftp, ProtocolKind::Smb, ProtocolKind::S3] {
+            assert_eq!(describe_protocol(kind).status, BackendStatus::BuiltInReady);
+        }
         let ssh = ConnectionProfile::new(
             "ssh-1",
             "SSH",
@@ -157,23 +139,18 @@ mod tests {
             })
         ));
 
-        let sftp = ConnectionProfile::new(
-            "sftp-1",
-            "SFTP",
-            ConnectionConfig::Sftp(SftpConfig {
-                host: "example.com".into(),
-                port: 22,
-                username: "alice".into(),
-                ..SftpConfig::default()
-            }),
-        );
+        let sftp = rtermx_core::parse_quick_uri("sftp://test@localhost/tmp").unwrap();
+        let disconnected = rtermx_core::SessionAuth {
+            ssh_control: Some("missing.sock".into()),
+            ..Default::default()
+        };
         assert!(matches!(
-            registry.open_remote_fs(&sftp),
-            Err(ProtocolError::PluginRequired {
-                protocol: ProtocolKind::Sftp,
-                ref plugin_id,
-                ..
-            }) if plugin_id == "rtermx-plugin-sftp"
+            open_storage(&sftp, &disconnected),
+            Err(ProtocolError::Io(_) | ProtocolError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            registry.open_remote_fs(&ssh),
+            Err(ProtocolError::InvalidConfig(_))
         ));
 
         let smb = ConnectionProfile::new(
@@ -182,17 +159,14 @@ mod tests {
             ConnectionConfig::Smb(SmbConfig {
                 host: "nas.local".into(),
                 port: 445,
+                username: Some("test".into()),
                 share: "share".into(),
                 ..SmbConfig::default()
             }),
         );
         assert!(matches!(
             registry.open_remote_fs(&smb),
-            Err(ProtocolError::PluginRequired {
-                protocol: ProtocolKind::Smb,
-                ref plugin_id,
-                ..
-            }) if plugin_id == "rtermx-plugin-smb"
+            Err(ProtocolError::AuthRequired(_))
         ));
 
         let s3 = ConnectionProfile::new(
@@ -206,23 +180,11 @@ mod tests {
         );
         assert!(matches!(
             registry.open_remote_fs(&s3),
-            Err(ProtocolError::PluginRequired {
-                protocol: ProtocolKind::S3,
-                ref plugin_id,
-                ..
-            }) if plugin_id == "rtermx-plugin-s3"
+            Err(ProtocolError::AuthRequired(_))
         ));
         assert!(matches!(
             registry.open_shell_session(&s3, TerminalSize::default(), None),
             Err(ProtocolError::InvalidConfig(_))
         ));
-
-        // Once a plugin provider is registered for S3, open_remote_fs succeeds seamlessly.
-        let root = unique_temp_dir("stub-s3");
-        registry.register_remote_fs_provider(Arc::new(StubS3Provider(root.clone())));
-        let fs = registry.open_remote_fs(&s3).unwrap();
-        fs.write_bytes("obj.txt", b"via-plugin").unwrap();
-        assert_eq!(fs.read_bytes("obj.txt", 32).unwrap(), b"via-plugin");
-        let _ = fs::remove_dir_all(&root);
     }
 }

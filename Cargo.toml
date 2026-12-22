@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
+exclude = ["vendor/vt100"]
 members = [
     "crates/rtermx-core",
     "crates/rtermx-terminal",
-    "crates/rtermx-plugins",
     "crates/rtermx-protocols",
     "crates/rtermx-desktop",
     "crates/rtermx-app",
@@ -19,6 +19,9 @@ authors = ["AyasukaRan"]
 
 [workspace.dependencies]
 base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "net"] }
+uuid = { version = "1", features = ["v4"] }
 directories = "6.0.0"
 gpui = "0.3.0"
 # `font-kit` (macOS CoreText) and `wayland`/`x11` (Linux CosmicTextSystem) are required so
@@ -35,9 +38,12 @@ vt100 = "0.18.1"
 
 rtermx-core = { path = "crates/rtermx-core" }
 rtermx-terminal = { path = "crates/rtermx-terminal" }
-rtermx-plugins = { path = "crates/rtermx-plugins" }
 rtermx-protocols = { path = "crates/rtermx-protocols" }
 rtermx-desktop = { path = "crates/rtermx-desktop" }
+
+# Preserve wrapped output across terminal resizes. See vendor/vt100/RTERMX.md.
+[patch.crates-io]
+vt100 = { path = "vendor/vt100" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

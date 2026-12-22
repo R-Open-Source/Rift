@@ -31,7 +31,7 @@ pub fn probe_connection(
                     reachable: false,
                     endpoint,
                     latency_ms: Some(0),
-                    detail: format!("Working directory not found: {}", dir.display()),
+                    detail: format!("未找到工作目录：{}", dir.display()),
                 });
             }
             let shell = resolve_default_shell(cfg);
@@ -39,21 +39,17 @@ pub fn probe_connection(
                 reachable: true,
                 endpoint,
                 latency_ms: Some(0),
-                detail: format!("Local terminal ready (shell: {shell})"),
+                detail: format!("本地终端已就绪（Shell：{shell}）"),
             })
         }
         _ => {
             let (host, port) = profile.config.tcp_target().ok_or_else(|| {
-                ProtocolError::InvalidConfig(format!(
-                    "unable to determine TCP target for '{endpoint}'"
-                ))
+                ProtocolError::InvalidConfig(format!("无法确定“{endpoint}”的 TCP 目标地址"))
             })?;
             let start = Instant::now();
             let addrs: Vec<_> = (host.as_str(), port)
                 .to_socket_addrs()
-                .map_err(|err| {
-                    ProtocolError::Io(format!("DNS resolution failed for {host}:{port}: {err}"))
-                })?
+                .map_err(|err| ProtocolError::Io(format!("{host}:{port} 的 DNS 解析失败：{err}")))?
                 .collect();
 
             if addrs.is_empty() {
@@ -61,7 +57,7 @@ pub fn probe_connection(
                     reachable: false,
                     endpoint,
                     latency_ms: None,
-                    detail: format!("No addresses resolved for {host}:{port}"),
+                    detail: format!("未能解析 {host}:{port} 的地址"),
                 });
             }
 
@@ -75,7 +71,7 @@ pub fn probe_connection(
                             reachable: true,
                             endpoint,
                             latency_ms: Some(elapsed),
-                            detail: format!("TCP reachable at {addr} ({elapsed} ms)"),
+                            detail: format!("TCP 连接成功：{addr}（{elapsed} 毫秒）"),
                         });
                     }
                     Err(err) => {
@@ -87,12 +83,12 @@ pub fn probe_connection(
             let elapsed = start.elapsed().as_millis() as u64;
             let reason = last_err
                 .map(|e| e.to_string())
-                .unwrap_or_else(|| "connection failed".to_string());
+                .unwrap_or_else(|| "连接失败".to_string());
             Ok(ProbeReport {
                 reachable: false,
                 endpoint,
                 latency_ms: Some(elapsed),
-                detail: format!("TCP probe failed for {host}:{port}: {reason}"),
+                detail: format!("{host}:{port} 的 TCP 检测失败：{reason}"),
             })
         }
     }

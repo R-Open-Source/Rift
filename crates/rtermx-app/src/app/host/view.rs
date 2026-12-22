@@ -1,0 +1,387 @@
+use super::*;
+use gpui::{Animation, AnimationExt, FontWeight, SharedString};
+
+fn item(id: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
+    let id = id.into();
+    div().id(id.clone()).debug_selector(move || id.to_string())
+}
+
+impl RtermxApp {
+    pub(in crate::app) fn host_sheet(
+        &self,
+        content: impl IntoElement + Styled + 'static,
+        viewport: gpui::Size<gpui::Pixels>,
+        p: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let content = if self.motion_enabled(cx) {
+            content
+                .with_animation(
+                    "host-sheet-open",
+                    Animation::new(Duration::from_millis(170))
+                        .with_easing(|v| 1. - (1. - v).powi(3)),
+                    |s, t| {
+                        s.relative()
+                            .left(px(24. * (1. - t)))
+                            .opacity(0.65 + 0.35 * t)
+                    },
+                )
+                .into_any_element()
+        } else {
+            content.into_any_element()
+        };
+        let picker = self.host_form.picker;
+        let host = !self.host_form.creating_key && self.host_form.identity.is_none();
+        item("new-profile-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .when(host, |s| {
+                s.items_start()
+                    .pt(px(if viewport.height < px(700.) { 12. } else { 48. }))
+            })
+            .justify_end()
+            .pr(px(12.))
+            .bg(gpui::rgba(if self.is_dark_mode() {
+                0x05060a75
+            } else {
+                0x20223440
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |app, _, _, cx| {
+                    if !app.host_form.saving {
+                        if picker.is_some() {
+                            app.close_host_picker();
+                        } else {
+                            app.close_new_profile_modal();
+                        }
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(content)
+            .when_some(picker, |s, kind| {
+                s.child(self.host_dropdown(kind, viewport, p, cx))
+            })
+            .when(self.host_form.saving, |s| {
+                s.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                )
+            })
+            .into_any_element()
+    }
+}
+
+pub(in crate::app) fn auth_kind(identity: &SshIdentity) -> &'static str {
+    match (identity.key_path.is_some(), identity.has_password) {
+        (true, true) => "私钥和密码",
+        (true, false) => "私钥",
+        (false, true) => "密码",
+        (false, false) => "SSH 代理",
+    }
+}
+
+impl RtermxApp {
+    fn gateway_field(&self, compact: bool, p: ThemePalette, cx: &mut Context<Self>) -> gpui::Div {
+        let mut row = div().flex().gap(px(6.)).items_end().flex_shrink_0();
+        if let Some(id) = &self.draft.jump_profile_id {
+            let selected = self.store.get(id);
+            let title = selected
+                .map_or("跳板机已失效，请重新选择", |c| c.name.as_str())
+                .to_owned();
+            row = row.child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(div().text_xs().text_color(p.text_secondary).child("跳板机"))
+                    .child(
+                        item("host-selected-gateway")
+                            .relative()
+                            .child(self.host_form.anchors.marker(Picker::Gateway))
+                            .flex()
+                            .items_center()
+                            .h(px(34.))
+                            .rounded(px(7.))
+                            .pl(px(10.))
+                            .pr(px(3.))
+                            .gap(px(7.))
+                            .bg(p.accent_soft)
+                            .button_motion()
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.toggle_picker(Picker::Gateway, window, cx)
+                            }))
+                            .child(Icon::Server.draw(15., p.accent))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_color(p.accent)
+                                    .child(title),
+                            )
+                            .child(
+                                icon_button(
+                                    "host-direct",
+                                    Icon::Close,
+                                    "移除跳板机并恢复直连",
+                                    p,
+                                    cx.listener(|app, _, _, cx| {
+                                        cx.stop_propagation();
+                                        app.close_host_picker();
+                                        app.draft.jump_profile_id = None;
+                                        app.draft.error = None;
+                                        app.focused_target = FocusedTarget::ProfileJumpHost;
+                                        cx.notify();
+                                    }),
+                                )
+                                .size(px(25.)),
+                            )
+                            .child(self.picker_arrow(
+                                Picker::Gateway,
+                                "host-gateways".into(),
+                                p,
+                                cx,
+                            )),
+                    ),
+            );
+        } else {
+            row = row.child(self.render_row_input_box(
+                "modal-jump-host",
+                FocusedTarget::ProfileJumpHost,
+                &self.draft.jump_host,
+                if compact {
+                    "可选，用户名@主机:端口"
+                } else {
+                    "留空直连，或填 user@host:22"
+                },
+                p,
+                cx,
+            ));
+        }
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap(px(6.))
+            .child(row);
+        if let Some(gateway) = self
+            .draft
+            .jump_profile_id
+            .as_deref()
+            .and_then(|id| self.store.get(id))
+        {
+            let mut route = vec!["本机".to_owned()];
+            if let Ok(hops) = self.store.ssh_gateways(gateway) {
+                route.extend(route_labels(&hops, gateway));
+            }
+            route.push(gateway.name.clone());
+            route.push(if self.draft.host.trim().is_empty() {
+                "目标主机".into()
+            } else {
+                self.draft.host.trim().into()
+            });
+            let path = route.join("  →  ");
+            panel = panel.child(
+                item("host-route")
+                    .text_color(p.text_secondary)
+                    .text_size(px(11.5))
+                    .tooltip(hint(path.clone(), p))
+                    .child(div().truncate().text_ellipsis_middle().child(path)),
+            );
+        }
+        panel
+    }
+
+    pub(in crate::app) fn ssh_fields(
+        &self,
+        p: ThemePalette,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        if self.host_form.creating_key {
+            return div()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .gap(px(12.))
+                .child(self.render_col_input_box(
+                    "modal-profile-name",
+                    FocusedTarget::ProfileName,
+                    &self.draft.name,
+                    "如，id_work",
+                    p,
+                    cx,
+                ))
+                .child(self.render_col_input_box(
+                    "modal-ssh-password",
+                    FocusedTarget::ProfilePassword,
+                    &self.host_form.secret,
+                    "用于加密 Ed25519 私钥",
+                    p,
+                    cx,
+                ))
+                .child(self.render_col_input_box(
+                    "key-confirmation",
+                    FocusedTarget::KeyConfirmation,
+                    &self.host_form.confirm,
+                    "再次输入保护口令",
+                    p,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(p.text_secondary)
+                        .child("密钥对保存在本机。请妥善保管口令，遗失后无法恢复私钥。"),
+                );
+        }
+        let identity = self.host_form.identity.is_some();
+        let gap = if compact { 5. } else { 12. };
+        let mut fields = div().flex().flex_col().gap(px(gap)).flex_shrink_0();
+        let row = || div().flex().items_end().gap(px(10.)).flex_shrink_0();
+        if identity {
+            fields = fields.child(self.render_col_input_box(
+                "modal-profile-name",
+                FocusedTarget::ProfileName,
+                &self.draft.name,
+                "例如 开发环境",
+                p,
+                cx,
+            ));
+        } else {
+            let address = if compact {
+                self.render_host_port_user(p, cx)
+            } else {
+                row()
+                    .child(self.render_row_input_box(
+                        "modal-host",
+                        FocusedTarget::ProfileHost,
+                        &self.draft.host,
+                        "IP 地址或主机名",
+                        p,
+                        cx,
+                    ))
+                    .child(div().w(px(92.)).flex().flex_shrink_0().child(
+                        self.render_row_input_box(
+                            "modal-port",
+                            FocusedTarget::ProfilePort,
+                            &self.draft.port,
+                            "22",
+                            p,
+                            cx,
+                        ),
+                    ))
+                    .into_any_element()
+            };
+            fields = fields.child(address);
+            if !compact {
+                fields = fields.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_shrink_0()
+                        .justify_between()
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child("登录凭据"))
+                        .child(self.identity_button(p, cx)),
+                );
+            }
+        }
+        let placeholder = if self
+            .host_form
+            .selected
+            .as_ref()
+            .is_some_and(|s| s.has_password)
+        {
+            "使用所选身份的密码"
+        } else if self.is_editing_profile()
+            || self
+                .host_form
+                .identity
+                .as_ref()
+                .is_some_and(|s| s.has_password)
+        {
+            "留空不修改"
+        } else {
+            "可选，存入系统凭据存储"
+        };
+        let password = self.render_row_input_box(
+            "modal-ssh-password",
+            FocusedTarget::ProfilePassword,
+            &self.host_form.secret,
+            placeholder,
+            p,
+            cx,
+        );
+        let key = self.render_row_input_box(
+            "modal-key-path",
+            FocusedTarget::ProfileKeyPath,
+            &self.draft.key_path,
+            if compact {
+                "选择或输入路径"
+            } else {
+                "可选，留空使用 OpenSSH 默认身份"
+            },
+            p,
+            cx,
+        );
+        let browse = icon_button(
+            "host-key-file",
+            Icon::Folder,
+            "选择本地私钥文件",
+            p,
+            cx.listener(|app, _, _, cx| app.choose_keys(true, cx)),
+        )
+        .size(px(31.));
+        if compact && !identity {
+            fields = fields
+                .child(row().child(password).child(key).child(browse))
+                .child(
+                    row()
+                        .child(self.gateway_field(true, p, cx).flex_1().min_w(px(0.)))
+                        .child(self.identity_button(p, cx)),
+                );
+        } else {
+            fields = fields
+                .child(
+                    row()
+                        .child(self.render_row_input_box(
+                            "modal-username",
+                            FocusedTarget::ProfileUsername,
+                            &self.draft.username,
+                            "用户名",
+                            p,
+                            cx,
+                        ))
+                        .child(password),
+                )
+                .child(row().child(key).child(browse));
+            if !identity {
+                fields = fields.child(self.gateway_field(false, p, cx));
+            }
+        }
+        if !identity && cfg!(unix) {
+            return fields;
+        }
+        fields.child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(11.))
+                .text_color(p.text_muted)
+                .child(if identity {
+                    "在新建主机时可选用此身份。密码仅保存在系统凭据存储中。"
+                } else {
+                    "通过系统 OpenSSH 连接，密码在终端中输入。"
+                }),
+        )
+    }
+}

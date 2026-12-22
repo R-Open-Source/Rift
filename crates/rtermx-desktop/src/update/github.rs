@@ -71,7 +71,9 @@ fn allowed(url: &Url) -> bool {
         && url.password().is_none()
         && match url.host_str() {
             Some("github.com") => url.path().starts_with("/Ran-Open-Source/rTermX/releases/"),
-            Some("api.github.com") => url.path().starts_with("/repos/Ran-Open-Source/rTermX/releases/"),
+            Some("api.github.com") => url
+                .path()
+                .starts_with("/repos/Ran-Open-Source/rTermX/releases/"),
             Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com") => true,
             _ => false,
         }

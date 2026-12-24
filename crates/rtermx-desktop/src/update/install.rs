@@ -99,6 +99,16 @@ impl Updater {
         )
     }
 
+    /// The build of this running executable, independent of a staged update.
+    /// The first call reads the bundle metadata, so use a background worker.
+    pub fn running_local_build(&self) -> Option<u64> {
+        #[cfg(target_os = "macos")]
+        if let Some(location) = &self.0 {
+            return location.local_build();
+        }
+        None
+    }
+
     pub fn check_local(&self) -> Result<Option<Update>> {
         #[cfg(target_os = "macos")]
         if let Some(location) = &self.0 {
@@ -337,10 +347,12 @@ mod tests {
         package("/bin/sleep", false);
         let location = Arc::new(Location::from_exe(exe.clone()).unwrap());
         let client = Updater(Some(location.clone()));
+        let original = client.running_local_build().expect("local build");
         assert!(client.check_local().unwrap().is_none());
         package("/usr/bin/true", true);
         let update = client.check_local().unwrap().unwrap();
         assert!(update.is_local());
+        assert!(update.local_build().unwrap() > original);
         let mut tampered = update.clone();
         tampered.sha256 = "00".repeat(32);
         assert!(client.install(&tampered, &Progress::default()).is_err());
@@ -359,6 +371,8 @@ mod tests {
             "stale instance"
         );
         let fresh = Updater(Some(Arc::new(Location::from_exe(exe.clone()).unwrap())));
+        assert_eq!(client.running_local_build(), Some(original));
+        assert_eq!(fresh.running_local_build(), update.local_build());
         assert!(fresh.check_local().unwrap().is_none());
         assert!(
             Command::new("/usr/bin/codesign")

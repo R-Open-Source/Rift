@@ -56,7 +56,7 @@ struct LocalBuild {
 impl Location {
     // Only the exact local build directory marked at packaging time may host
     // a local update. Distributed packages never opt in to this channel.
-    fn local_build(&self) -> Option<u64> {
+    pub(super) fn local_build(&self) -> Option<u64> {
         *self.build.get_or_init(|| {
             let info = read_info(&self.target).ok()?;
             if info.version == VERSION && info.local_root? == root_id(self.parent()) {

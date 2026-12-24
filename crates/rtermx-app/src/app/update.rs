@@ -19,7 +19,17 @@ pub(super) struct Updates {
     client: Updater,
     state: State,
     last_check: Option<Instant>,
+    running_build: Option<String>,
     last_local_build: Option<u64>,
+}
+
+fn build_time(stamp: u64) -> Option<String> {
+    let date = chrono::DateTime::from_timestamp_micros(i64::try_from(stamp).ok()?)?;
+    Some(
+        date.with_timezone(&chrono::Local)
+            .format("%m/%d %H:%M:%S")
+            .to_string(),
+    )
 }
 
 impl Updates {
@@ -28,6 +38,7 @@ impl Updates {
             client: Updater::current(),
             state: State::Idle,
             last_check: None,
+            running_build: None,
             last_local_build: None,
         }
     }
@@ -54,7 +65,20 @@ impl Drop for Updates {
 
 impl RtermxApp {
     pub(super) fn schedule_update_checks(&mut self, cx: &mut Context<Self>) {
+        let client = self.updates.client.clone();
         cx.spawn(async move |this, cx| {
+            // The running version is useful even when automatic checks are off.
+            // Read it once, without contacting the update service.
+            if let Some(build) = cx
+                .background_executor()
+                .spawn(async move { client.running_local_build().and_then(build_time) })
+                .await
+            {
+                let _ = this.update(cx, |app, cx| {
+                    app.updates.running_build = Some(build);
+                    cx.notify();
+                });
+            }
             let mut delay = Duration::from_secs(5);
             loop {
                 cx.background_executor().timer(delay).await;
@@ -120,6 +144,11 @@ impl RtermxApp {
                         State::Available(update)
                     }
                     _ if automatic => previous,
+                    Ok(Check::Current | Check::NoRelease)
+                        if app.updates.running_build.is_some() =>
+                    {
+                        State::Current("未发现更新的本地构建或正式版")
+                    }
                     Ok(Check::Current) => State::Current("已是最新版本"),
                     Ok(Check::NoRelease) => State::Current("暂无适用于本机的正式更新包"),
                     Err(err) => State::Failed(err),
@@ -284,13 +313,9 @@ impl RtermxApp {
                     cx.listener(|app, _, _, cx| app.install_update(cx)),
                 ));
                 color = p.accent;
-                if let Some(date) = update
-                    .local_build()
-                    .and_then(|stamp| chrono::DateTime::from_timestamp_micros(stamp as i64))
-                {
+                if let Some(date) = update.local_build().and_then(build_time) {
                     format!(
-                        "本地构建  {}  ·  {}",
-                        date.with_timezone(&chrono::Local).format("%m/%d %H:%M"),
+                        "可更新至本地构建 {date}  ·  {}",
                         format_bytes(update.size())
                     )
                 } else {
@@ -411,6 +436,7 @@ impl RtermxApp {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(10.))
                             .child(
@@ -425,7 +451,16 @@ impl RtermxApp {
                                     .text_size(px(12.))
                                     .text_color(p.text_muted)
                                     .child(format!("v{VERSION}")),
-                            ),
+                            )
+                            .when_some(self.updates.running_build.as_ref(), |s, date| {
+                                s.child(
+                                    div()
+                                        .debug_selector(|| "running-local-build".into())
+                                        .text_size(px(12.))
+                                        .text_color(p.text_muted)
+                                        .child(format!("本地版 · {date}")),
+                                )
+                            }),
                     )
                     .child(buttons),
             )
@@ -473,10 +508,21 @@ mod tests {
         cx.simulate_resize(gpui::size(px(500.), px(540.)));
         cx.run_until_parked();
         assert!(cx.debug_bounds("update-check").unwrap().right() <= px(500.));
+        assert!(cx.debug_bounds("running-local-build").is_none());
         assert!(cx.debug_bounds("update-badge").is_none());
+        view.update(cx, |app, cx| {
+            app.updates.running_build = build_time(1_798_105_394_852_179);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let build = cx.debug_bounds("running-local-build").unwrap();
+        let check = cx.debug_bounds("update-check").unwrap();
+        assert!(check.right() <= px(500.) && build.right() <= px(500.));
+        assert!(build.right() <= check.left() || build.bottom() <= check.top());
         let switch = cx.debug_bounds("update-auto").unwrap().center();
         cx.simulate_click(switch, gpui::Modifiers::none());
         cx.run_until_parked();
+        assert!(cx.debug_bounds("running-local-build").is_some());
         assert!(
             !SettingsStore::load_or_default(&path)
                 .unwrap()

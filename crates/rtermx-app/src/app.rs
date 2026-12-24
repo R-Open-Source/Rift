@@ -1639,7 +1639,7 @@ impl RtermxApp {
 
     fn setting_choices<T: Copy + PartialEq + 'static>(
         &self,
-        options: &[(&'static str, &'static str, T)],
+        options: &[(&'static str, &'static str, T, Option<Icon>)],
         current: T,
         indicator: &workspace::motion::Indicator,
         apply: fn(&mut Self, T, &'static str),
@@ -1655,8 +1655,9 @@ impl RtermxApp {
             .p(px(3.))
             .relative()
             .child(indicator.underlay(p.accent_soft, 6., self.motion_enabled(cx)));
-        for (index, &(id, label, value)) in options.iter().enumerate() {
+        for (index, &(id, label, value, icon)) in options.iter().enumerate() {
             let active = value == current;
+            let color = if active { p.accent } else { p.text_secondary };
             choices = choices.child(
                 div()
                     .id(id)
@@ -1668,8 +1669,9 @@ impl RtermxApp {
                     .items_center()
                     .button_motion()
                     .whitespace_nowrap()
-                    .text_color(if active { p.accent } else { p.text_secondary })
+                    .text_color(color)
                     .relative()
+                    .when_some(icon, |s, glyph| s.gap(px(6.)).child(glyph.draw(15., color)))
                     .when(active, |s| s.child(indicator.marker(index as u64)))
                     .when(!active, |s| s.hover(move |h| h.bg(p.bg_elevated)))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1693,13 +1695,19 @@ impl RtermxApp {
         let font_size = self.settings.settings().embedded_font_size;
         let materials = self.setting_choices(
             &[
-                ("material-solid", "实色", WindowMaterial::Solid),
+                ("material-solid", "实色", WindowMaterial::Solid, None),
                 (
                     "material-chrome",
                     "局部毛玻璃",
                     WindowMaterial::FrostedChrome,
+                    None,
                 ),
-                ("material-full", "全窗毛玻璃", WindowMaterial::FrostedWindow),
+                (
+                    "material-full",
+                    "全窗毛玻璃",
+                    WindowMaterial::FrostedWindow,
+                    None,
+                ),
             ],
             self.settings.settings().window_material,
             &self.ui.motion.material,
@@ -1710,11 +1718,25 @@ impl RtermxApp {
             p,
             cx,
         );
+        let session_navigation = self.setting_choices(
+            &[
+                ("navigation-top", "顶栏", true, Some(Icon::TopTabs)),
+                ("navigation-side", "侧栏", false, Some(Icon::Sidebar)),
+            ],
+            self.sidebar_collapsed(),
+            &self.ui.motion.session_navigation,
+            |this, collapsed, label| {
+                this.settings.settings_mut().sidebar_collapsed = collapsed;
+                this.status_message = format!("会话导航已切换为{label}");
+            },
+            p,
+            cx,
+        );
         let cursor_style = self.settings.settings().terminal_cursor_style;
         let cursor_choices = self.setting_choices(
             &[
-                ("cursor-block", "方块", TerminalCursorStyle::Block),
-                ("cursor-bar", "竖线", TerminalCursorStyle::Bar),
+                ("cursor-block", "方块", TerminalCursorStyle::Block, None),
+                ("cursor-bar", "竖线", TerminalCursorStyle::Bar, None),
             ],
             cursor_style,
             &self.ui.motion.cursor_style,
@@ -1952,46 +1974,7 @@ impl RtermxApp {
                     }
                 },
             ))
-            .child(
-                setting("会话导航").child(
-                    div()
-                        .id("toggle-sidebar")
-                        .debug_selector(|| "toggle-sidebar".into())
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .px(px(9.))
-                        .h(px(29.))
-                        .text_size(px(12.))
-                        .text_color(p.text_secondary)
-                        .button_motion()
-                        .rounded(px(6.))
-                        .hover(move |s| s.bg(p.bg_surface_alt))
-                        .tooltip(hint(
-                            if self.sidebar_collapsed() {
-                                "切换到侧栏"
-                            } else {
-                                "切换到顶部标签"
-                            },
-                            p,
-                        ))
-                        .child(
-                            if self.sidebar_collapsed() {
-                                Icon::Sidebar
-                            } else {
-                                Icon::TopTabs
-                            }
-                            .draw(15., p.text_muted),
-                        )
-                        .when(self.shortcut_enabled("sidebar"), |s| {
-                            s.child(workspace::keycap(self.shortcut_label("sidebar", "b"), p))
-                        })
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            app.toggle_sidebar();
-                            cx.notify();
-                        })),
-                ),
-            )
+            .child(setting("会话导航").child(session_navigation))
             .child(self.render_font_picker(preview, p, cx))
             .child(
                 div()

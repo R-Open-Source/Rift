@@ -364,7 +364,16 @@ fn window_material_switches_leave_the_terminal_opaque_until_explicitly_selected(
     });
     cx.run_until_parked();
     assert!(cx.debug_bounds("workspace-tools").is_none());
-    click(cx, "toggle-sidebar");
+    assert!(cx.debug_bounds("toggle-sidebar").is_none());
+    let top = cx.debug_bounds("navigation-top").unwrap();
+    let side = cx.debug_bounds("navigation-side").unwrap();
+    assert!(top.right() <= side.left());
+    click(cx, "navigation-side");
+    click(cx, "navigation-side");
+    assert!(!view.read_with(cx, |app, _| app.sidebar_collapsed()));
+    click(cx, "navigation-top");
+    assert!(view.read_with(cx, |app, _| app.sidebar_collapsed()));
+    click(cx, "navigation-side");
     assert!(view.read_with(cx, |app, _| app.settings().settings().terminal_animations));
     for (id, sidebar_translucent, terminal_translucent) in [
         ("material-solid", false, false),

@@ -254,7 +254,7 @@ async def run(base):
                     raise ValueError("unknown fixture port")
                 src, dst = argv[argv.index("--")+1:argv.index("--")+3]
                 remote = f"{LOGIN}@{LOCAL}:"
-                if src == "/src/hello 中文.txt" and dst.startswith(remote + "/dst/.rtermx-"):
+                if src in ("/src/hello 中文.txt", "/src/move-direct.txt") and dst.startswith(remote + "/dst/.rtermx-"):
                     src = str(root / src[1:])
                 elif src == remote + "/src/hello 中文.txt" and dst.startswith("/dst/.rtermx-"):
                     dst = str(root / dst[1:])

@@ -845,7 +845,19 @@ impl RtermxApp {
         } else {
             None
         };
-        let return_tab = (!picker.is_some()).then_some(self.ui.return_tab).flatten();
+        let return_tab = self.ui.return_tabs.remove(&removed.id);
+        // Closing a background tab should neither consume another session's
+        // origin nor leave a dangling reference in a nested chain.
+        self.ui.return_tabs.retain(|id, parent| {
+            if *parent != removed.id {
+                return true;
+            }
+            if let Some(previous) = return_tab.filter(|p| p != id) {
+                *parent = previous;
+                return true;
+            }
+            false
+        });
         self.active_tab = match self.active_tab {
             _ if self.tabs.is_empty() => None,
             Some(active) if active == idx && picker.is_some() => self
@@ -858,9 +870,6 @@ impl RtermxApp {
             Some(active) if active > idx => Some(active - 1),
             active => active,
         };
-        if return_tab.is_some() {
-            self.ui.return_tab = None;
-        }
         self.reconcile_focus_for_active_tab();
         if picker.is_some() {
             if let Some(id) = self.ui.resume_command.take()
@@ -1047,20 +1056,8 @@ impl RtermxApp {
         let mods = event.keystroke.modifiers;
 
         if let Some(action) = self.shortcut_capture.take() {
-            if key != "escape" {
-                let binding = workspace::binding_from_event(event);
-                self.settings.settings_mut().shortcuts.insert(
-                    action,
-                    rtermx_core::ShortcutBinding {
-                        enabled: true,
-                        binding,
-                    },
-                );
-                self.persist_settings();
-                self.status_message = "快捷键已更新".into();
-            } else {
-                self.status_message = "已取消快捷键设置".into();
-            }
+            self.capture_shortcut(action, event);
+            cx.stop_propagation();
             cx.notify();
             return;
         }
@@ -1831,18 +1828,8 @@ impl RtermxApp {
                 .child(name)
         };
         let mut shortcuts = div().flex().flex_col().flex_shrink_0();
-        for (id, action, key) in [
-            ("shortcut-library", "连接中心", "p"),
-            ("shortcut-search", "搜索连接或会话", "k"),
-            ("shortcut-new-session", "新建会话", "t"),
-            ("shortcut-new-connection", "新建连接", "n"),
-            ("shortcut-transfers", "文件传输", "o"),
-            ("shortcut-command", "切换命令栏", "l"),
-            ("shortcut-sidebar", "收起或展开侧栏", "b"),
-            ("shortcut-tabs", "切换标签", "1"),
-            ("shortcut-close", "关闭当前标签", "w"),
-        ] {
-            let action_id = id.strip_prefix("shortcut-").unwrap();
+        for (action_id, action, key) in workspace::SHORTCUTS {
+            let id = format!("shortcut-{action_id}");
             let enabled = self.shortcut_enabled(action_id);
             let label = self.shortcut_label(action_id, key);
             let capturing = self.shortcut_capture.as_deref() == Some(action_id);
@@ -1858,6 +1845,8 @@ impl RtermxApp {
             };
             let toggle = div()
                 .id(toggle_id)
+                .debug_selector(move || format!("shortcut-{action_id}-toggle"))
+                .button_motion()
                 .w(px(31.))
                 .h(px(18.))
                 .rounded(px(9.))
@@ -1878,6 +1867,7 @@ impl RtermxApp {
                         .when(enabled, |s| s.ml(px(13.))),
                 )
                 .on_click(cx.listener(move |app, _, _, cx| {
+                    app.shortcut_capture = None;
                     let entry = app
                         .settings
                         .settings_mut()
@@ -1893,6 +1883,8 @@ impl RtermxApp {
                 }));
             let key_button = div()
                 .id(key_id)
+                .debug_selector(move || format!("shortcut-{action_id}-key"))
+                .button_motion()
                 .min_w(px(56.))
                 .h(px(24.))
                 .px(px(7.))
@@ -1905,10 +1897,10 @@ impl RtermxApp {
                 .items_center()
                 .justify_center()
                 .child(display)
-                .on_click(cx.listener(move |app, _, _, cx| {
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    window.focus(&app.focus_handle, cx);
                     app.shortcut_capture = Some(capture_action.clone());
-                    app.status_message =
-                        format!("正在设置「{capture_action}」，按下新的组合键，Esc 取消");
+                    app.status_message = format!("正在设置「{action}」，按下新的组合键，Esc 取消");
                     cx.notify();
                 }));
             shortcuts = shortcuts.child(
@@ -1991,7 +1983,9 @@ impl RtermxApp {
                             }
                             .draw(15., p.text_muted),
                         )
-                        .child(workspace::keycap(workspace::shortcut("B"), p))
+                        .when(self.shortcut_enabled("sidebar"), |s| {
+                            s.child(workspace::keycap(self.shortcut_label("sidebar", "b"), p))
+                        })
                         .on_click(cx.listener(|app, _, _, cx| {
                             app.toggle_sidebar();
                             cx.notify();

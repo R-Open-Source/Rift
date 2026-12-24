@@ -120,6 +120,12 @@ pub trait RemoteFs: Send + Sync {
     fn remove(&self, path: &str) -> Result<(), ProtocolError>;
     fn rename(&self, from: &str, to: &str) -> Result<(), ProtocolError>;
 
+    /// Optional same-volume move. Return false without changing either path
+    /// when atomic, exclusive rename is unavailable.
+    fn try_move_local(&self, _from: &str, _to: &str) -> Result<bool, ProtocolError> {
+        Ok(false)
+    }
+
     /// Nonrecursive deletion for the interactive workspace and staging cleanup.
     /// Older providers may implement remove() recursively, so check them first.
     fn remove_item(&self, path: &str) -> Result<(), ProtocolError> {

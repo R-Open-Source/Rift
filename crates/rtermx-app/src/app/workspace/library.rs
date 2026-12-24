@@ -350,7 +350,7 @@ impl RtermxApp {
         }
         let width = f32::from(window.viewport_size().width);
         let layout = Layout::new(
-            width - sidebar_size(width, self.sidebar_collapsed()),
+            width - sidebar_size(width, self.sidebar_collapsed()) - self.catalog_rail_width(width),
             self.settings.settings().connection_list_view,
         );
         let (rows, _) = self.library_rows(layout.columns);
@@ -386,9 +386,73 @@ impl RtermxApp {
         true
     }
 
+    // The catalog owns its secondary navigation. It never changes the user's
+    // session layout or reserves any space when a terminal or files are active.
+    fn catalog_rail_width(&self, width: f32) -> f32 {
+        if self.sidebar_collapsed() && width >= 850. {
+            184.
+        } else {
+            0.
+        }
+    }
+
+    pub(super) fn render_connection_center(
+        &self,
+        available: f32,
+        p: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let rail = self.catalog_rail_width(available);
+        let width = available - rail;
+        let pad = if width < 540. { 14. } else { 26. };
+        let content = if self.showing_credentials() {
+            self.render_keychain(width, p, cx)
+        } else {
+            self.render_library(width, p, cx)
+        };
+        element("connection-center")
+            .flex()
+            .flex_1()
+            .min_h(px(0.))
+            .min_w(px(0.))
+            .when(rail > 0., |s| {
+                s.child(
+                    element("library-sidebar")
+                        .w(px(rail))
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .pl(px(14.))
+                        .pt(px(10.))
+                        .pb(px(12.))
+                        .gap(px(18.))
+                        .child(self.library_sections(rail - 14., true, p, cx))
+                        .child(self.library_group_links(p, cx)),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .min_h(px(0.))
+                    .child(
+                        div()
+                            .mt(px(10.))
+                            .pl(px(pad))
+                            .flex_shrink_0()
+                            .child(self.library_toolbar(width - pad * 2., rail > 0., p, cx)),
+                    )
+                    .child(content),
+            )
+            .into_any_element()
+    }
+
     fn library_sections(
         &self,
         width: f32,
+        vertical: bool,
         p: ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
@@ -397,21 +461,28 @@ impl RtermxApp {
         let single = width < 60.;
         let mut tabs = element("library-sections")
             .w(px(width))
-            .h(px(31.))
             .relative()
             .flex()
-            .items_center()
             .flex_shrink_0()
-            .gap(px(2.))
-            .p(px(2.))
+            .gap(px(3.))
             .rounded(px(8.))
+            .when(vertical, |s| s.flex_col())
+            .when(!vertical, |s| {
+                s.h(px(31.))
+                    .items_center()
+                    .p(px(2.))
+                    .bg(p.bg_window.opacity(0.50))
+            })
             .when(!single, |s| {
-                s.bg(p.bg_window.opacity(0.50))
-                    .child(self.ui.motion.section.underlay(
-                        p.bg_elevated,
-                        6.,
-                        self.motion_enabled(cx),
-                    ))
+                s.child(self.ui.motion.section.underlay(
+                    if vertical {
+                        p.accent_soft
+                    } else {
+                        p.bg_elevated
+                    },
+                    6.,
+                    self.motion_enabled(cx),
+                ))
             });
         for (is_credentials, id, name, icon) in [
             (false, "library-connections", "连接", Icon::Server),
@@ -427,12 +498,15 @@ impl RtermxApp {
                     .relative()
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .h_full()
                     .rounded(px(6.))
-                    .gap(px(5.))
-                    .when(labels && is_credentials, |s| s.flex_shrink_0().w(px(90.)))
-                    .when(!labels || !is_credentials, |s| s.flex_1())
+                    .when(vertical, |s| s.w_full().h(px(33.)).px(px(10.)).gap(px(9.)))
+                    .when(!vertical, |s| {
+                        s.justify_center()
+                            .h_full()
+                            .gap(px(5.))
+                            .when(labels && is_credentials, |s| s.flex_shrink_0().w(px(90.)))
+                            .when(!labels || !is_credentials, |s| s.flex_1())
+                    })
                     .text_size(px(12.))
                     .text_color(color)
                     .button_motion()
@@ -458,9 +532,10 @@ impl RtermxApp {
         tabs
     }
 
-    pub(super) fn library_toolbar(
+    fn library_toolbar(
         &self,
         width: f32,
+        rail: bool,
         p: ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
@@ -471,7 +546,9 @@ impl RtermxApp {
         } else {
             &self.search_query
         };
-        let sections = if width >= 659. {
+        let sections = if rail {
+            0.
+        } else if width >= 659. {
             164.
         } else if width >= 401. {
             64.
@@ -570,7 +647,9 @@ impl RtermxApp {
             } else {
                 8.
             }))
-            .child(self.library_sections(sections, p, cx))
+            .when(!rail, |s| {
+                s.child(self.library_sections(sections, false, p, cx))
+            })
             .child(search);
         if credentials {
             return toolbar
@@ -649,7 +728,7 @@ impl RtermxApp {
                         include_groups: tiny,
                         include_layout: fold_layout,
                     },
-                    point(e.position().x + px(18.), px(BAR - 4.)),
+                    e.position() + point(px(18.), px(16.)),
                 );
                 cx.notify();
             }));
@@ -722,14 +801,16 @@ impl RtermxApp {
             .font_weight(FontWeight::SEMIBOLD)
             .child(Icon::Plus.draw(if compact { 18. } else { 16. }, p.text_on_accent))
             .when(!compact, |s| s.child("新建连接"))
-            .tooltip(hint(format!("新建连接    {}", shortcut("N")), p))
+            .tooltip(hint(self.shortcut_hint("new-connection", "新建连接"), p))
             .on_click(cx.listener(|app, _, window, cx| {
                 app.open_new_profile_modal(None);
                 window.focus(&app.focus_handle, cx);
                 cx.notify();
             }));
         toolbar
-            .when(!tiny, |s| s.child(self.groups_button(width, p, cx)))
+            .when(!rail && !tiny, |s| {
+                s.child(self.groups_button(width, p, cx))
+            })
             .child(filter_btn)
             .when(!fold_layout, |s| s.child(modes))
             .child(create)
@@ -1169,13 +1250,15 @@ mod tests {
                 let new = bounds(cx, "btn-new-profile");
                 let drag = bounds(cx, "titlebar-drag-area");
                 assert!(nav.left() >= px(84.));
-                assert!((nav.center().y - search.center().y).abs() <= px(1.));
+                assert!(search.top() >= bar.bottom());
                 assert!(plus.right() <= drag.left() && drag.size.width >= px(16.));
                 assert!(
-                    search.left() >= drag.right() && search.size.width >= px(70.),
+                    search.left() >= bar.left() && search.size.width >= px(70.),
                     "width={width} count={count}: search={search:?}"
                 );
-                assert!(new.right() <= bar.right() && new.bottom() <= bar.bottom());
+                assert!(new.right() <= bar.right() && new.left() >= search.right());
+                assert_eq!(new.center().y, search.center().y);
+                assert_eq!(cx.debug_bounds("library-sidebar").is_some(), width >= 850.);
                 if count > 0 {
                     let tabs = bounds(cx, "workspace-tabs");
                     assert!(
@@ -1187,8 +1270,9 @@ mod tests {
         }
         cx.simulate_resize(gpui::size(px(500.), px(540.)));
         cx.run_until_parked();
-        // Even at minimum width, folders remain reachable through the filter.
-        for selector in ["filter-menu", "group-menu"] {
+        // At minimum width, folders are still directly accessible.
+        {
+            let selector = "group-menu";
             let at = cx.debug_bounds(selector).unwrap().center();
             cx.simulate_click(at, gpui::Modifiers::none());
             cx.run_until_parked();

@@ -340,23 +340,66 @@ impl RtermxApp {
             .into_any_element()
     }
 
-    fn file_actions(&self, side: Side, p: ThemePalette, cx: &mut Context<Self>) -> AnyElement {
+    fn file_actions(
+        &self,
+        side: Side,
+        folder: &Option<String>,
+        p: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some(pane) = self.file_pane(side) else {
             return div().into_any_element();
         };
         let mut menu = div()
             .id("files-options")
             .p(px(5.))
-            .max_h(px(310.))
+            .max_h(px(405.))
             .overflow_y_scroll()
             .flex()
             .flex_col();
-        if self.file_ui.clipboard.is_some() {
-            menu = menu.child(
-                item("file-paste", Icon::Return, "粘贴到此处", p)
-                    .on_click(cx.listener(|app, _, _, cx| app.paste_file_clipboard(cx))),
-            );
+        let folder = folder.clone();
+        let paste_label = if folder.is_some() {
+            "粘贴到文件夹"
+        } else {
+            "粘贴"
+        };
+        let shortcut = |key: &str| {
+            if cfg!(target_os = "macos") {
+                format!("⌘{key}")
+            } else {
+                format!("Ctrl+{key}")
+            }
+        };
+        if pane.selected_count() > 0 {
+            menu = menu
+                .child(
+                    item("file-copy", Icon::Copy, "复制", p)
+                        .child(div().text_color(p.text_muted).child(shortcut("C")))
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.set_file_clipboard(side, false, cx)
+                        })),
+                )
+                .child(
+                    item("file-cut", Icon::Cut, "剪切", p)
+                        .child(div().text_color(p.text_muted).child(shortcut("X")))
+                        .on_click(
+                            cx.listener(move |app, _, _, cx| {
+                                app.set_file_clipboard(side, true, cx)
+                            }),
+                        ),
+                );
         }
+        menu = menu
+            .child(
+                item("file-paste", Icon::Paste, paste_label, p)
+                    .when(folder.is_none(), |row| {
+                        row.child(div().text_color(p.text_muted).child(shortcut("V")))
+                    })
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.paste_file_clipboard(side, folder.clone(), cx)
+                    })),
+            )
+            .child(div().h(px(1.)).bg(p.border).my(px(4.)));
         if let Some(selected) = pane.selected_entry() {
             let entry = selected.clone();
             let edit = entry.kind == FileKind::File && pane.fs.protocol() == ProtocolKind::Sftp;
@@ -425,13 +468,6 @@ impl RtermxApp {
                     cx.notify();
                 }),
             ));
-            menu = menu
-                .child(item("file-copy", Icon::Copy, "复制文件", p).on_click(
-                    cx.listener(move |app, _, _, cx| app.set_file_clipboard(side, false, cx)),
-                ))
-                .child(item("file-cut", Icon::Transfer, "剪切文件", p).on_click(
-                    cx.listener(move |app, _, _, cx| app.set_file_clipboard(side, true, cx)),
-                ));
             if pane.selected_count() == 1 {
                 for (action, name, icon, title) in [
                     (Action::Rename, "file-rename", Icon::Edit, "重命名"),
@@ -544,7 +580,7 @@ impl RtermxApp {
                             .into_any_element(),
                     );
                 }
-                Popup::Actions(side, pos) => {
+                Popup::Actions(side, pos, folder) => {
                     return Some(
                         overlay
                             .child(
@@ -552,12 +588,17 @@ impl RtermxApp {
                                     .position(*pos)
                                     .anchor(Anchor::TopRight)
                                     .snap_to_window_with_margin(px(8.))
-                                    .child(self.present(
-                                        panel(p).w(px(188.)).child(self.file_actions(*side, p, cx)),
-                                        "file-menu-in",
-                                        -4.,
-                                        cx,
-                                    )),
+                                    .child(
+                                        self.present(
+                                            panel(p)
+                                                .w(px(200.))
+                                                .max_h(height - px(16.))
+                                                .child(self.file_actions(*side, folder, p, cx)),
+                                            "file-menu-in",
+                                            -4.,
+                                            cx,
+                                        ),
+                                    ),
                             )
                             .into_any_element(),
                     );

@@ -511,6 +511,9 @@ fn server_to_server_with_builtin_auth_and_drag(cx: &mut TestAppContext) {
         ConnectionConfig, ConnectionProfile, ProtocolKind, S3Config, SftpConfig, SmbConfig,
     };
     let svc = fixtures::start(false);
+    for name in ["move-direct.txt", "move-share.txt", "move-bucket.txt"] {
+        fs::write(svc.base.join("a/src").join(name), name).unwrap();
+    }
     let mut store = ProfileStore::new_in_memory();
     for (n, port) in svc.ports.iter().enumerate() {
         let profile = ConnectionProfile::new(
@@ -612,6 +615,40 @@ fn server_to_server_with_builtin_auth_and_drag(cx: &mut TestAppContext) {
         fs::read(svc.base.join("b/dst/hello 中文.txt")).unwrap(),
         b"direct file\n"
     );
+    let move_item =
+        |cx: &mut VisualTestContext, selector: &'static str, name: &str, route: Route| {
+            click(cx, selector);
+            click(cx, "files-actions-0");
+            click(cx, "file-cut");
+            click(cx, "files-actions-1");
+            click(cx, "file-paste");
+            view.read_with(cx, |app, _| {
+                let b = app.active_tab().unwrap().files().unwrap();
+                let done = b
+                    .transfer
+                    .as_ref()
+                    .unwrap()
+                    .result
+                    .as_ref()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(done.last_route, Some(route));
+                let item = b.panes[1].entries.iter().find(|e| e.name == name).unwrap();
+                assert_eq!(
+                    b.panes[1].fs.read_bytes(&item.path, name.len()).unwrap(),
+                    name.as_bytes()
+                );
+                assert!(!b.panes[0].entries.iter().any(|e| e.name == name));
+            });
+            assert!(!svc.base.join("a/src").join(name).exists());
+        };
+    move_item(
+        cx,
+        "file-0-move-direct.txt",
+        "move-direct.txt",
+        Route::Direct,
+    );
     for (profile, kind) in [
         ("files-saved-1-share", ProtocolKind::Smb),
         ("files-saved-1-bucket", ProtocolKind::S3),
@@ -655,6 +692,43 @@ fn server_to_server_with_builtin_auth_and_drag(cx: &mut TestAppContext) {
                     .any(|e| e.name == "hello 中文.txt")
             );
         });
+        let (left, right, name) = if kind == ProtocolKind::S3 {
+            (
+                "file-0-move-bucket.txt",
+                "file-1-move-bucket.txt",
+                "move-bucket.txt",
+            )
+        } else {
+            (
+                "file-0-move-share.txt",
+                "file-1-move-share.txt",
+                "move-share.txt",
+            )
+        };
+        move_item(cx, left, name, Route::Relay);
+        click(cx, right);
+        click(cx, "files-actions-1");
+        click(cx, "file-cut");
+        click(cx, "files-actions-0");
+        click(cx, "file-paste");
+        view.read_with(cx, |app, _| {
+            let b = app.active_tab().unwrap().files().unwrap();
+            let done = b
+                .transfer
+                .as_ref()
+                .unwrap()
+                .result
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap();
+            assert_eq!(done.last_route, Some(Route::Relay));
+            assert!(!b.panes[1].entries.iter().any(|e| e.name == name));
+        });
+        assert_eq!(
+            fs::read(svc.base.join("a/src").join(name)).unwrap(),
+            name.as_bytes()
+        );
     }
     // The file client may reuse only the credentials for this exact endpoint.
     click(cx, "files-location-1");
@@ -2551,6 +2625,149 @@ fn file_selection_toggle_range_filter_and_batch_drag(cx: &mut TestAppContext) {
     assert_eq!(names(cx, 1), ["notes.txt", "z.bin"]);
 }
 
+#[gpui::test]
+fn file_clipboard_copy_paste_and_cut_keep_transfer_feedback(cx: &mut TestAppContext) {
+    let fixture = Sample::new();
+    let (view, cx) = cx.add_window_view(|_, cx| RtermxApp::new(ProfileStore::new_in_memory(), cx));
+    cx.simulate_resize(size(px(1240.), px(675.)));
+    view.update(cx, |app, cx| {
+        fixture.open(app);
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    click(cx, "file-0-notes.txt");
+    click(cx, "files-actions-0");
+    assert!(cx.debug_bounds("file-copy").is_some());
+    assert!(cx.debug_bounds("file-cut").is_some());
+    click(cx, "file-copy");
+    click(cx, "files-actions-1");
+    click(cx, "file-paste");
+    cx.run_until_parked();
+    assert_eq!(
+        fs::read_to_string(fixture.0.join("b/notes.txt")).unwrap(),
+        "你好，文件"
+    );
+    assert!(fixture.0.join("a/notes.txt").is_file());
+
+    click(cx, "file-0-z.bin");
+    click(cx, "files-actions-0");
+    click(cx, "file-cut");
+    click(cx, "files-actions-1");
+    click(cx, "file-paste");
+    cx.run_until_parked();
+    assert!(fixture.0.join("b/z.bin").is_file());
+    assert!(!fixture.0.join("a/z.bin").exists());
+    assert!(cx.debug_bounds("file-0-z.bin").is_none());
+    assert!(cx.debug_bounds("file-1-z.bin").is_some());
+    click(cx, "transfer-dismiss");
+    assert!(cx.debug_bounds("files-transfer-status").is_none());
+    click(cx, "transfer-list-button");
+    assert!(cx.debug_bounds("transfer-job-1").is_some());
+    assert!(cx.debug_bounds("transfer-job-2").is_some());
+    assert!(
+        cx.debug_bounds("transfer-job-2").unwrap().top()
+            < cx.debug_bounds("transfer-job-1").unwrap().top()
+    );
+    click(cx, "transfer-action-1");
+    assert!(cx.debug_bounds("transfer-job-1").is_none());
+    assert!(cx.debug_bounds("transfer-job-2").is_some());
+    click(cx, "transfer-history-clear");
+    assert!(cx.debug_bounds("transfer-list-empty").is_some());
+    click(cx, "transfer-list-close");
+    assert!(cx.debug_bounds("transfer-list").is_none());
+    view.read_with(cx, |app, _| {
+        assert!(
+            app.active_tab()
+                .and_then(|tab| tab.files())
+                .is_some_and(|browser| browser.transfer.is_none())
+        );
+    });
+}
+
+fn file_shortcut(cx: &mut VisualTestContext, key: &str) {
+    let modifier = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+    cx.simulate_keystrokes(&format!("{modifier}-{key}"));
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn file_clipboard_repeats_copy_retries_cut_and_never_moves_stale_clipboard(
+    cx: &mut TestAppContext,
+) {
+    use gpui::Focusable;
+    let fixture = Sample::new();
+    let (view, cx) = cx.add_window_view(|_, cx| RtermxApp::new(ProfileStore::new_in_memory(), cx));
+    cx.simulate_resize(size(px(1100.), px(670.)));
+    cx.update(|w, cx| w.focus(&view.read(cx).focus_handle(cx), cx));
+    view.update(cx, |app, cx| {
+        fixture.open(app);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    click(cx, "file-0-notes.txt");
+    modified_click(cx, "file-0-z.bin", additive());
+    file_shortcut(cx, "c");
+    cx.simulate_keystrokes("tab");
+    file_shortcut(cx, "v");
+    assert!(fixture.0.join("b/notes.txt").is_file() && fixture.0.join("b/z.bin").is_file());
+    // A context click targets the folder, even with focus on the other side.
+    click(cx, "file-0-notes.txt");
+    let at = cx.debug_bounds("file-1-folder").unwrap().center();
+    cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+    cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+    cx.run_until_parked();
+    click(cx, "file-paste");
+    assert_eq!(
+        fs::read(fixture.0.join("b/folder/z.bin")).unwrap(),
+        [1, 2, 3, 4, 5]
+    );
+    assert!(fixture.0.join("b/folder/notes.txt").is_file());
+    click(cx, "file-0-z.bin");
+    file_shortcut(cx, "x");
+    cx.simulate_keystrokes("tab");
+    file_shortcut(cx, "v");
+    assert!(
+        fixture.0.join("a/z.bin").is_file(),
+        "conflict must keep the source"
+    );
+    fs::remove_file(fixture.0.join("b/z.bin")).unwrap();
+    file_shortcut(cx, "v");
+    assert!(fixture.0.join("b/z.bin").is_file() && !fixture.0.join("a/z.bin").exists());
+    click(cx, "file-0-.hidden");
+    file_shortcut(cx, "x");
+    cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("unrelated".into())));
+    cx.simulate_keystrokes("tab");
+    file_shortcut(cx, "v");
+    assert!(fixture.0.join("a/.hidden").exists());
+    assert!(!fixture.0.join("b/.hidden").exists());
+    cx.update(|_, cx| {
+        cx.write_to_clipboard(gpui::ClipboardItem::from(
+            gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+                [fixture.0.join("a/.hidden")].into_iter().collect(),
+            )),
+        ))
+    });
+    file_shortcut(cx, "v");
+    assert_eq!(fs::read(fixture.0.join("b/.hidden")).unwrap(), b"hidden");
+    assert!(fixture.0.join("a/.hidden").exists());
+    click(cx, "transfer-list-button");
+    for selector in [
+        "transfer-job-1",
+        "transfer-job-2",
+        "transfer-job-3",
+        "transfer-job-4",
+        "transfer-job-5",
+    ] {
+        assert!(cx.debug_bounds(selector).is_some());
+    }
+    assert!(cx.debug_bounds("transfer-job-6").is_none());
+}
+
 #[cfg(unix)]
 fn wait_for_sample_output(
     view: &gpui::Entity<RtermxApp>,
@@ -3778,4 +3995,82 @@ fn marquee_at_the_edge_autoscrolls_and_excludes_parent_and_filtered_rows(cx: &mu
         .advance_clock(std::time::Duration::from_secs(1));
     cx.run_until_parked();
     assert_eq!(count(cx), after);
+}
+
+#[cfg(unix)]
+#[gpui::test]
+#[ignore = "requires loopback SSH server"]
+fn closing_ssh_chosen_from_picker_returns_to_original_shell_over_pinned_transfer(
+    cx: &mut TestAppContext,
+) {
+    use rtermx_core::{ConnectionConfig, ConnectionProfile, SshAuth, SshConfig};
+    let svc = fixtures::start(false);
+    let mut store = ProfileStore::new_in_memory();
+    store
+        .add(ConnectionProfile::new(
+            "loopback",
+            "测试会话",
+            ConnectionConfig::Ssh(SshConfig {
+                host: "127.0.0.1".into(),
+                username: "fixture".into(),
+                port: svc.ports[0],
+                auth: SshAuth::PrivateKey {
+                    key_path: svc.base.join("identity"),
+                    has_passphrase: false,
+                },
+                ..Default::default()
+            }),
+        ))
+        .unwrap();
+    let (view, cx) = cx.add_window_view(|_, cx| RtermxApp::new(store, cx));
+    cx.simulate_resize(size(px(1260.), px(780.)));
+    view.update(cx, |app, cx| {
+        app.set_ssh_options(rtermx_desktop::SshOptions {
+            helper: Some(common::binary()),
+            isolated_hosts: Some(svc.base.join("pretrusted")),
+        });
+        app.open_embedded_local_terminal(
+            "Zsh".into(),
+            LocalTerminalConfig {
+                shell: Some(
+                    if cfg!(target_os = "macos") {
+                        "/bin/zsh"
+                    } else {
+                        "/bin/sh"
+                    }
+                    .into(),
+                ),
+                args: if cfg!(target_os = "macos") {
+                    vec!["-f".into()]
+                } else {
+                    vec![]
+                },
+                ..Default::default()
+            },
+        );
+        cx.notify();
+    });
+    cx.run_until_parked();
+    click(cx, "show-transfers");
+    click(cx, "tab-select-1");
+    click(cx, "btn-new-session");
+    click(cx, "session-profile-loopback");
+    click(cx, "toggle-files-panel");
+    wait_for_control(&view, cx, "file-1-src");
+    click(cx, "tab-close-4");
+    view.read_with(cx, |app, _| {
+        assert_eq!(app.active_tab().unwrap().id, 1);
+        assert_eq!(
+            app.focused_target(),
+            rtermx_app::FocusedTarget::TerminalViewport
+        );
+        assert_eq!(app.tabs().len(), 2);
+    });
+    assert!(cx.debug_bounds("terminal-viewport").is_some());
+    view.update(cx, |app, cx| {
+        while !app.tabs().is_empty() {
+            app.close_tab_async(0, cx);
+        }
+    });
+    cx.run_until_parked();
 }

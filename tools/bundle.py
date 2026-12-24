@@ -18,6 +18,8 @@ ROOT = Path(__file__).resolve().parents[1]
 VERSION = re.search(r'(?m)^version = "([^"]+)"', (ROOT / "Cargo.toml").read_text()).group(1)
 BUNDLE_ID = "io.ayasukaran.rtermx.local"
 APP_ICON = ROOT / "assets/rtermx-icon.png"
+# The original updater accepted exactly six paths. The icon is the seventh.
+MAC_UPDATE_FORMAT = 2
 LICENSES = {
     "vt100.txt": ROOT / "vendor/vt100/LICENSE",
     "JetBrainsMono.txt": ROOT / "vendor/fonts/JetBrainsMono/OFL.txt",
@@ -94,9 +96,10 @@ def mac_destination(build):
             return dest
         if parent == build:
             info = plistlib.loads((dest / "Contents/Info.plist").read_bytes())
-            if info.get("RtermxBuildRoot") == build_root_id(build):
+            if (info.get("RtermxBuildRoot") == build_root_id(build)
+                    and info.get("RtermxUpdateFormat") == MAC_UPDATE_FORMAT):
                 return None  # The running application can update in place.
-        # One-time fallback for pre-updater builds.
+        # Preserve a live bundle whose updater cannot accept this archive.
         parent = build / ("rtermx-next" if index == 1 else f"rtermx-next-{index}")
         index += 1
 
@@ -114,12 +117,14 @@ def package_mac(build, *, stage_update=False, release_asset=False):
             CFBundlePackageType="APPL", CFBundleShortVersionString=VERSION,
             CFBundleVersion="1", NSHighResolutionCapable=True,
         )
-        if APP_ICON.is_file():
-            install(APP_ICON, app / "Resources/rtermx-icon.png")
-            info["CFBundleIconFile"] = "rtermx-icon.png"
+        install(APP_ICON, app / "Resources/rtermx-icon.png")
+        info["CFBundleIconFile"] = "rtermx-icon.png"
+        info["RtermxUpdateFormat"] = MAC_UPDATE_FORMAT
+        dest = None if stage_update or release_asset else mac_destination(build)
         build_id = time.time_ns() // 1000
         if not release_asset:
-            info.update(RtermxBuildRoot=build_root_id(build), RtermxBuild=build_id)
+            root = build if dest is None else dest.parent
+            info.update(RtermxBuildRoot=build_root_id(root), RtermxBuild=build_id)
         (app / "Info.plist").write_bytes(plistlib.dumps(info))
         subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none",
                         str(staged)], check=True)
@@ -129,7 +134,6 @@ def package_mac(build, *, stage_update=False, release_asset=False):
         # directory just because it happens to be named rtermx.app.
         if release_asset:
             return update_asset(build, staged)
-        dest = None if stage_update else mac_destination(build)
         if dest is None:
             archive = update_asset(build, staged, build_id)
             print(f"本地更新已准备好，请在 rtermx 设置中更新。{archive}", file=sys.stderr)
@@ -137,6 +141,8 @@ def package_mac(build, *, stage_update=False, release_asset=False):
         dest.parent.mkdir(parents=True, exist_ok=True)
         previous = Path(temp) / "previous.app"
         if dest.exists():
+            if mac_destination(build) != dest:
+                raise RuntimeError("应用运行状态已变化，保留现有版本，请重新打包")
             info = plistlib.loads((dest / "Contents/Info.plist").read_bytes())
             if dest.is_symlink() or info.get("CFBundleIdentifier") != BUNDLE_ID:
                 raise RuntimeError(f"无法替换非本项目构建的应用 {dest}")

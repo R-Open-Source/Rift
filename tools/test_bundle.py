@@ -69,6 +69,27 @@ class MacBundleTests(unittest.TestCase):
 
     @patch("tools.bundle.subprocess.run")
     @patch("tools.bundle.subprocess.check_output")
+    def test_live_pre_icon_updater_gets_a_launchable_sibling(self, processes, _commands):
+        processes.return_value = ""
+        current = bundle.package_mac(self.build)
+        path = current / "Contents/Info.plist"
+        legacy = plistlib.loads(path.read_bytes())
+        del legacy["RtermxUpdateFormat"]
+        path.write_bytes(plistlib.dumps(legacy))
+        exe = current / "Contents/MacOS/rtermx"
+        processes.return_value = f"{exe}\n"
+        (self.build / "rtermx").write_bytes(b"next")
+        latest = bundle.package_mac(self.build)
+        self.assertEqual(latest, self.build / "rtermx-next/rtermx.app")
+        self.assertEqual(exe.read_bytes(), b"app")
+        self.assertFalse((self.build / ".rtermx-updates").exists())
+        info = plistlib.loads((latest / "Contents/Info.plist").read_bytes())
+        self.assertEqual(info["RtermxBuildRoot"], bundle.build_root_id(latest.parent))
+        self.assertEqual(info["RtermxUpdateFormat"], bundle.MAC_UPDATE_FORMAT)
+        self.assertEqual((latest / "Contents/MacOS/rtermx").read_bytes(), b"next")
+
+    @patch("tools.bundle.subprocess.run")
+    @patch("tools.bundle.subprocess.check_output")
     def test_running_app_gets_verified_in_place_update(self, processes, _commands):
         processes.return_value = ""
         first = bundle.package_mac(self.build)

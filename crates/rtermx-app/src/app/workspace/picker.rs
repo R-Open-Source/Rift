@@ -90,7 +90,6 @@ impl RtermxApp {
 
     pub(super) fn new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let previous = self.active_tab().map(|t| t.id);
-        self.ui.return_tab = previous;
         if !self.showing_picker() {
             self.ui.resume_command =
                 previous.filter(|_| self.focused_target == FocusedTarget::TerminalCommand);
@@ -280,6 +279,9 @@ impl RtermxApp {
         }
         let index = self.active_tab.unwrap();
         let picker = self.tabs[index].id;
+        let TabKind::NewSession { previous } = self.tabs[index].kind else {
+            return;
+        };
         window.focus(&self.focus_handle, cx);
         match target {
             Target::Tab(id, side) => {
@@ -324,6 +326,13 @@ impl RtermxApp {
             }
         }
         if let Some(active) = self.active_tab().map(|t| t.id).filter(|id| *id != picker) {
+            if let Some(previous) = previous.filter(|id| *id != active)
+                && self
+                    .active_tab()
+                    .is_some_and(|tab| matches!(tab.kind, TabKind::LocalTerminal { .. }))
+            {
+                self.ui.return_tabs.insert(active, previous);
+            }
             self.close_tab_async(index, cx);
             if let Some(index) = self.tabs.iter().position(|t| t.id == active) {
                 self.select_tab(index);
@@ -354,7 +363,9 @@ impl RtermxApp {
             return false;
         }
         let mods = event.keystroke.modifiers;
-        if (mods.platform || mods.control) && matches!(key, "f" | "k") {
+        if (mods.platform || mods.control) && key == "f"
+            || self.configured_action(event) == Some("search")
+        {
             self.focus_session_search(window, cx);
             return true;
         }
@@ -450,11 +461,15 @@ impl RtermxApp {
                 p,
                 cx,
             ))
-            .when(show_details && self.ui.picker.query.is_empty(), |s| {
-                s.child(
-                    keycap(shortcut("K"), p).debug_selector(|| "session-search-shortcut".into()),
-                )
-            })
+            .when(
+                show_details && self.ui.picker.query.is_empty() && self.shortcut_enabled("search"),
+                |s| {
+                    s.child(
+                        keycap(self.shortcut_label("search", "k"), p)
+                            .debug_selector(|| "session-search-shortcut".into()),
+                    )
+                },
+            )
             .when(!self.ui.picker.query.is_empty(), |s| {
                 s.child(
                     icon_button(

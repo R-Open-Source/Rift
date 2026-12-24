@@ -187,6 +187,89 @@ impl RtermxApp {
         cx.notify();
     }
 
+    pub(super) fn library_group_links(&self, p: ThemePalette, cx: &mut Context<Self>) -> gpui::Div {
+        let mut counts = std::collections::BTreeMap::new();
+        for profile in self.store.profiles() {
+            *counts.entry(profile.group.as_deref()).or_insert(0usize) += 1;
+        }
+        let mut links = div()
+            .id("library-folders")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .gap(px(2.))
+            .overflow_y_scroll();
+        for (i, scope) in [Scope::All, Scope::Ungrouped]
+            .into_iter()
+            .chain(self.store.groups().iter().cloned().map(Scope::Named))
+            .enumerate()
+        {
+            let count = match &scope {
+                Scope::All => self.store.profiles().len(),
+                Scope::Named(name) => *counts.get(&Some(name.as_str())).unwrap_or(&0),
+                Scope::Ungrouped => *counts.get(&None).unwrap_or(&0),
+            };
+            let active = !self.showing_credentials() && self.ui.groups.selected == scope;
+            if !active && scope == Scope::Ungrouped && count == 0 {
+                continue;
+            }
+            let color = if active { p.accent } else { p.text_secondary };
+            links = links.child(
+                div()
+                    .id(("catalog-group", i))
+                    .debug_selector(move || format!("catalog-group-{i}"))
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(10.))
+                    .h(px(30.))
+                    .rounded(px(6.))
+                    .button_motion()
+                    .text_color(color)
+                    .text_size(px(12.))
+                    .when(active, |s| s.bg(p.text_primary.opacity(0.055)))
+                    .hover(move |s| s.bg(p.bg_surface_alt))
+                    .child(Icon::Folder.draw(14., color))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .child(scope.label().to_owned()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(p.text_muted)
+                            .child(count.to_string()),
+                    )
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.choose_group(scope.clone());
+                        app.show_library(window, cx);
+                    })),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pl(px(10.))
+                    .text_color(p.text_muted)
+                    .text_size(px(11.))
+                    .child("分组")
+                    .child(self.groups_button(0., p, cx)),
+            )
+            .child(links)
+    }
+
     pub(super) fn groups_button(
         &self,
         width: f32,
@@ -214,7 +297,14 @@ impl RtermxApp {
             .when(selected, |s| s.bg(p.accent_soft))
             .hover(move |s| s.bg(p.bg_elevated))
             .tooltip(hint(format!("{}  ·  筛选与管理分组", scope.label()), p))
-            .child(Icon::Folder.draw(16., color))
+            .child(
+                if width == 0. {
+                    Icon::More
+                } else {
+                    Icon::Folder
+                }
+                .draw(16., color),
+            )
             .when(show_label, |s| {
                 s.child(
                     div()
@@ -225,7 +315,7 @@ impl RtermxApp {
             })
             .when(width >= 510., |s| s.child(Icon::Down.draw(12., color)))
             .on_click(cx.listener(|app, e: &ClickEvent, window, cx| {
-                app.open_menu(Menu::Groups, point(e.position().x + px(18.), px(BAR - 4.)));
+                app.open_menu(Menu::Groups, e.position() + point(px(18.), px(16.)));
                 app.start_group_menu(window, cx);
             }))
     }

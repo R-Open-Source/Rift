@@ -617,8 +617,10 @@ fn full_library_keeps_sessions_keyboard_focus_and_sidebar_preference(cx: &mut Te
     cx.run_until_parked();
     assert!(cx.debug_bounds("sidebar").is_none());
     let lib = cx.debug_bounds("connection-library").unwrap();
-    assert_eq!(lib.left(), px(0.));
-    assert_eq!(lib.size.width, px(1240.));
+    let rail = cx.debug_bounds("library-sidebar").unwrap();
+    assert_eq!(rail.left(), px(0.));
+    assert_eq!(lib.left(), rail.right());
+    assert_eq!(lib.right(), px(1240.));
     assert!(cx.debug_bounds("open-project").unwrap().left() > lib.left());
     click(cx, "open-project");
     let id = view.read_with(cx, |app, _| app.active_tab().unwrap().id);
@@ -1358,10 +1360,13 @@ fn library_has_one_toolbar_and_uses_the_remaining_height_for_connections(cx: &mu
         let toolbar = cx.debug_bounds("library-toolbar").unwrap();
         let search = cx.debug_bounds("library-search-box").unwrap();
         let create = cx.debug_bounds("btn-new-profile").unwrap();
-        assert!((toolbar.center().y - nav.center().y).abs() <= px(1.));
-        assert!(toolbar.top() >= nav.top() && toolbar.bottom() <= nav.bottom());
+        assert!(toolbar.top() >= nav.bottom());
         assert!(toolbar.right() <= nav.right() && toolbar.left() >= nav.left());
-        assert!(cx.debug_bounds("titlebar-drag-area").unwrap().right() <= toolbar.left());
+        assert!(cx.debug_bounds("titlebar-drag-area").unwrap().bottom() <= toolbar.top());
+        assert_eq!(
+            cx.debug_bounds("library-sidebar").is_some(),
+            width >= 850. && !sidebar
+        );
         assert_eq!(create.size.height, search.size.height);
         assert!(search.size.width > px(100.));
         let mut right = search.right();
@@ -1384,7 +1389,7 @@ fn library_has_one_toolbar_and_uses_the_remaining_height_for_connections(cx: &mu
         }
         let list = cx.debug_bounds("library-results").unwrap();
         assert_eq!(list.bottom(), px(height));
-        assert!(list.top() >= nav.bottom() && list.top() <= nav.bottom() + px(12.));
+        assert!(list.top() >= toolbar.bottom() && list.top() <= toolbar.bottom() + px(12.));
         let tools = cx.debug_bounds("glass-tools").unwrap();
         assert_eq!(tools.right(), px(width - 14.));
         assert!(list.right() < tools.left());
@@ -1900,7 +1905,12 @@ fn credentials_share_the_center_and_never_activate_a_hidden_connection(cx: &mut 
     assert!(cx.debug_bounds("open-node").is_some() && cx.debug_bounds("open-bucket").is_none());
     let header = cx.debug_bounds("workspace-titlebar").unwrap();
     let section = cx.debug_bounds("library-credentials").unwrap();
-    assert!(header.contains(&section.center()));
+    assert!(header.bottom() <= section.top());
+    assert!(
+        cx.debug_bounds("library-sidebar")
+            .unwrap()
+            .contains(&section.center())
+    );
     click(cx, "library-credentials");
     assert!(cx.debug_bounds("connection-search").is_none());
     assert!(cx.debug_bounds("keychain-page").is_some());
@@ -2015,4 +2025,139 @@ fn toolbar_feedback_tracks_hover_press_and_release_without_changing_targets(
     cx.update(|_, cx| cx.set_reduce_motion(true));
     cx.simulate_mouse_move(target.center(), None, Modifiers::none());
     assert_eq!(sample(cx, 100), 0.);
+}
+
+#[gpui::test]
+fn library_rail_filters_the_catalog_without_changing_session_layout(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(|_, cx| RtermxApp::new(library_store(), cx));
+    cx.simulate_resize(size(px(1120.), px(710.)));
+    cx.run_until_parked();
+    let rail = cx.debug_bounds("library-sidebar").unwrap();
+    assert!(rail.contains(&cx.debug_bounds("library-credentials").unwrap().center()));
+    click(cx, "catalog-group-2"); // 日常
+    assert!(cx.debug_bounds("open-local").is_some());
+    assert!(cx.debug_bounds("open-project").is_none());
+    click(cx, "library-credentials");
+    click(cx, "catalog-group-3"); // 研发
+    assert!(cx.debug_bounds("open-project").is_some());
+    assert!(cx.debug_bounds("open-local").is_none());
+    cx.simulate_resize(size(px(650.), px(420.)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("library-sidebar").is_none());
+    assert!(cx.debug_bounds("open-local").is_none());
+    click(cx, "show-transfers");
+    assert!(cx.debug_bounds("library-sidebar").is_none());
+    assert!(view.read_with(cx, |app, _| app.sidebar_collapsed()));
+}
+
+#[gpui::test]
+fn session_picker_remembers_nested_origins_even_after_background_close(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(|_, cx| RtermxApp::new(library_store(), cx));
+    cx.simulate_resize(size(px(1260.), px(780.)));
+    cx.run_until_parked();
+    click(cx, "open-project");
+    click(cx, "show-transfers");
+    click(cx, "tab-select-1");
+    click(cx, "btn-new-session");
+    click(cx, "session-profile-other");
+    let active =
+        |cx: &mut VisualTestContext| view.read_with(cx, |app, _| app.active_tab().unwrap().id);
+    assert_eq!(active(cx), 4);
+    click(cx, "btn-new-session");
+    click(cx, "session-profile-local");
+    assert_eq!(active(cx), 6);
+    click(cx, "tab-close-6");
+    assert_eq!(active(cx), 4);
+    click(cx, "btn-new-session");
+    click(cx, "session-profile-local");
+    click(cx, "tab-close-4");
+    assert_eq!(active(cx), 8);
+    shortcut(cx, "w");
+    assert_eq!(active(cx), 1);
+    assert!(cx.debug_bounds("terminal-viewport").is_some());
+    assert_eq!(view.read_with(cx, |app, _| app.tabs().len()), 2);
+}
+
+#[gpui::test]
+fn shortcut_switches_and_recordings_govern_the_actions_they_label(cx: &mut TestAppContext) {
+    use gpui::Focusable;
+    use rtermx_core::SettingsStore;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    let settings = SettingsStore::load_or_default(&path).unwrap();
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        RtermxApp::with_dependencies(
+            library_store(),
+            settings,
+            std::sync::Arc::new(rtermx_desktop::SystemTerminalLauncher),
+            cx,
+        )
+    });
+    cx.simulate_resize(size(px(1200.), px(1100.)));
+    cx.update(|w, cx| w.focus(&view.read(cx).focus_handle(cx), cx));
+    cx.run_until_parked();
+    click(cx, "open-project");
+    click(cx, "btn-terminals");
+    click(cx, "shortcut-new-session-toggle");
+    shortcut(cx, "t");
+    assert!(cx.debug_bounds("session-search").is_none());
+    shortcut(cx, "k");
+    assert!(cx.debug_bounds("session-search").is_some());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    click(cx, "shortcut-search-key");
+    shortcut(cx, "p");
+    assert!(view.read_with(cx, |app, _| app.status_message().contains("已用于")));
+    shortcut(cx, "j");
+    shortcut(cx, "k");
+    assert!(cx.debug_bounds("session-search").is_none());
+    shortcut(cx, "j");
+    assert!(cx.debug_bounds("session-search").is_some());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    click(cx, "shortcut-new-connection-toggle");
+    shortcut(cx, "n");
+    assert!(!view.read_with(cx, |app, _| app.is_new_profile_modal_open()));
+    click(cx, "shortcut-sidebar-toggle");
+    shortcut(cx, "b");
+    assert!(view.read_with(cx, |app, _| app.sidebar_collapsed()));
+    click(cx, "shortcut-close-toggle");
+    shortcut(cx, "w");
+    assert_eq!(view.read_with(cx, |app, _| app.tabs().len()), 2);
+    click(cx, "shortcut-tabs-key");
+    cx.simulate_keystrokes("ctrl-alt-4");
+    cx.run_until_parked();
+    shortcut(cx, "1");
+    assert!(cx.debug_bounds("shortcut-tabs-key").is_some());
+    cx.simulate_keystrokes("ctrl-alt-1");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("terminal-viewport").is_some());
+    let saved = SettingsStore::load_from_path(path).unwrap();
+    for id in ["new-session", "new-connection", "sidebar", "close"] {
+        assert!(!saved.settings().shortcuts[id].enabled);
+    }
+    assert!(saved.settings().shortcuts["search"].binding.ends_with("+j"));
+    assert_eq!(saved.settings().shortcuts["tabs"].binding, "ctrl+alt+1");
+}
+
+#[gpui::test]
+fn font_list_scroll_does_not_move_the_settings_page(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(|_, cx| RtermxApp::new(ProfileStore::new_in_memory(), cx));
+    cx.simulate_resize(size(px(1000.), px(635.)));
+    view.update(cx, |app, cx| {
+        app.open_terminals_manager_tab();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    click(cx, "terminal-font-picker");
+    let search = cx.debug_bounds("font-search").unwrap();
+    for amount in [-4., -150., -4., 4., 150.] {
+        cx.simulate_event(gpui::ScrollEvent {
+            position: search.center() + gpui::point(px(0.), px(65.)),
+            delta: gpui::ScrollDelta::Lines(gpui::point(0., amount)),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("font-search"), Some(search));
+    }
 }

@@ -1,5 +1,6 @@
 //! File workspace controllers. Network I/O and disk operations never run on the GPUI thread.
 mod actions;
+mod clipboard;
 mod columns;
 mod dialog;
 mod edits;
@@ -11,7 +12,10 @@ mod terminal_gestures;
 pub(super) use send::{SendTarget, TerminalPick};
 pub(super) use terminal_gestures::TerminalIntent;
 mod ssh;
+mod transfers;
 mod view;
+use clipboard::FileClipboard;
+use transfers::TransferRequest;
 
 use super::*;
 use crate::file_browser::{SortBy, TransferJob, kind_label};
@@ -67,7 +71,7 @@ enum Action {
 
 enum Popup {
     Locations(Side, Point<Pixels>),
-    Actions(Side, Point<Pixels>),
+    Actions(Side, Point<Pixels>, Option<String>),
     Dialog(Side, Action),
     Preview(Box<FilePreview>),
     Paths(Box<send::PathDialog>),
@@ -81,7 +85,8 @@ pub(super) struct FileUi {
     detached: BTreeMap<u64, TransferJob>,
     /// Completed transfers remain available from the dedicated transfer
     /// workspace as a short in-memory history.
-    pub(super) history: Vec<TransferJob>,
+    history: std::collections::VecDeque<TransferJob>,
+    next_job: u64,
     pending_send: Option<send::PendingSend>,
     pub(super) picked: Option<(TerminalPick, bool)>,
     selection_drag: Option<terminal_gestures::SelectionDrag>,
@@ -96,7 +101,7 @@ pub(super) struct FileUi {
     pub(super) control_down: bool,
     /// App-local file clipboard. The OS clipboard receives path text for
     /// interoperability while this retains the provider and selected entries.
-    pub(super) clipboard: Option<FileClipboard>,
+    clipboard: Option<FileClipboard>,
     // Pending mounts also participate in bookmark reuse before the first
     // response or authentication dialog arrives.
     mounting: BTreeMap<(u64, Side), (u64, ConnectionProfile)>,
@@ -117,14 +122,6 @@ pub(super) struct FileUi {
     shell_names: crate::terminal_listing::Names,
     panel_width: Option<f32>,
     reveal: Option<layout::Reveal>,
-}
-
-#[derive(Clone)]
-pub(super) struct FileClipboard {
-    pub fs: Arc<dyn RemoteFs>,
-    pub file_link: Option<Arc<rtermx_desktop::SshLink>>,
-    pub entries: Arc<[FileEntry]>,
-    pub cut: bool,
 }
 
 impl FileUi {

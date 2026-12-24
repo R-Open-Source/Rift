@@ -54,9 +54,13 @@ pub(super) enum Icon {
     RightPanel,
     Expand,
     Copy,
+    Cut,
+    Paste,
+    History,
     Transfer,
     Swap,
     ArrowLeft,
+    ArrowRight,
     Eye,
     FolderAdd,
     Tag,
@@ -143,8 +147,16 @@ impl Icon {
             }
             Self::RightPanel => path!("M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2ZM15 4v16"),
             Self::Expand => path!("M9 4H4v5m11-5h5v5M4 15v5h5m6 0h5v-5M4 4l6 6m4 4 6 6"),
+            Self::Cut => path!(
+                "M9 6a3 3 0 1 1-6 0 3 3 0 0 1 6 0ZM9 18a3 3 0 1 1-6 0 3 3 0 0 1 6 0ZM8.2 8.2 20 20M8.2 15.8 20 4"
+            ),
+            Self::Paste => {
+                path!("M9 5H6q-2 0-2 2v12q0 2 2 2h12q2 0 2-2V7q0-2-2-2h-3M9 3h6v4H9ZM8 12h8m-8 4h5")
+            }
+            Self::History => path!("M3 11a9 9 0 1 1 2.5 7M3 5v6h6M12 7v5l3.5 2"),
             Self::Copy => path!("M9 9h11v11H9ZM5 15H4V4h11v1"),
             Self::Transfer => path!("M3 8h18l-4-4m4 12H3l4 4"),
+            Self::ArrowRight => path!("M4 12h16m-6-6 6 6-6 6"),
             Self::ArrowLeft => path!("M19 12H5l5-5m-5 5 5 5"),
             Self::Swap => path!("M5 12h14m-5-5 5 5-5 5"),
             Self::Eye => path!("M2 12q10-16 20 0-10 16-20 0ZM9 12a3 3 0 1 1 6 0 3 3 0 1 1-6 0"),

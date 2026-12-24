@@ -178,6 +178,21 @@ impl RemoteFs for LocalFs {
         }
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn try_move_local(&self, from: &str, to: &str) -> Result<bool, ProtocolError> {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        use rustix::io::Errno;
+        if !Path::new(from).is_absolute() || !Path::new(to).is_absolute() {
+            return Ok(false);
+        }
+        match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+            Ok(()) => Ok(true),
+            Err(Errno::XDEV | Errno::NOSYS | Errno::NOTSUP) => Ok(false),
+            Err(Errno::EXIST) => Err(ProtocolError::Other(format!("目标已存在，未覆盖 {to}"))),
+            Err(error) => Err(map_io_error(Path::new(to), error.into())),
+        }
+    }
+
     fn rename(&self, from: &str, to: &str) -> Result<(), ProtocolError> {
         let src = self.resolve(from);
         let dst = self.resolve(to);

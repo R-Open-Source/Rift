@@ -18,6 +18,7 @@ pub enum Route {
     Upload,
     Download,
     Local,
+    Rename,
 }
 
 impl Route {
@@ -29,6 +30,7 @@ impl Route {
             Self::Upload => "上传",
             Self::Download => "下载",
             Self::Local => "本地复制",
+            Self::Rename => "本地移动",
         }
     }
 }
@@ -43,7 +45,7 @@ pub struct Progress {
     /// One-based top-level item, independent of recursive file count.
     pub item: usize,
     pub items: usize,
-    /// Overall throughput since the transfer started, in bytes per second.
+    /// Throughput in bytes per second over the most recent sampling interval.
     pub bytes_per_second: u64,
 }
 
@@ -109,56 +111,138 @@ pub fn copy_many(
     destination: &dyn RemoteFs,
     directory: &str,
     cancel: &AtomicBool,
-    mut notify: impl FnMut(Progress),
+    notify: impl FnMut(Progress),
 ) -> Result<Summary> {
-    if entries.is_empty() {
-        return Err(ProtocolError::InvalidConfig("请选择要传输的文件".into()));
-    }
-    let total = entries
-        .iter()
-        .try_fold(0u64, |sum, e| {
-            (e.kind == FileKind::File).then(|| sum.saturating_add(e.size))
-        })
-        .unwrap_or(0);
-    let mut job = Job {
-        total,
-        item: 1,
-        items: entries.len(),
-        source,
-        destination,
-        cancel,
-        notify: &mut notify,
-        summary: Summary::default(),
-        started: Instant::now(),
-    };
-    if entries.len() > 1 {
-        let mut targets = HashSet::with_capacity(entries.len());
-        for entry in entries {
+    Operation::Copy.run(source, entries, destination, directory, cancel, notify)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Operation {
+    Copy,
+    Move,
+}
+
+impl Operation {
+    pub fn run(
+        self,
+        source: &dyn RemoteFs,
+        entries: &[FileEntry],
+        destination: &dyn RemoteFs,
+        directory: &str,
+        cancel: &AtomicBool,
+        mut notify: impl FnMut(Progress),
+    ) -> Result<Summary> {
+        if entries.is_empty() {
+            return Err(ProtocolError::InvalidConfig("请选择要传输的文件".into()));
+        }
+        let total = entries
+            .iter()
+            .try_fold(0u64, |sum, e| {
+                (e.kind == FileKind::File).then(|| sum.saturating_add(e.size))
+            })
+            .unwrap_or(0);
+        let mut job = Job {
+            total,
+            item: 1,
+            items: entries.len(),
+            source,
+            destination,
+            cancel,
+            notify: &mut notify,
+            summary: Summary::default(),
+            rate: Rate::new(),
+            published: (self == Operation::Move).then(Vec::new),
+        };
+        // An exclusive native rename preserves metadata and does not copy the
+        // bytes. Multi-item moves still have the all-or-nothing copy preflight.
+        if self == Operation::Move
+            && let [entry] = entries
+            && source.protocol() == ProtocolKind::LocalTerminal
+            && destination.protocol() == ProtocolKind::LocalTerminal
+        {
             job.check()?;
             let target = job.check_target(entry, directory)?;
-            if !targets.insert(target) {
+            let live = job.check_source(entry)?;
+            job.check()?;
+            if source.try_move_local(&live.path, &target)? {
+                job.summary.files = usize::from(live.kind == FileKind::File);
+                job.summary.bytes = live.size;
+                job.summary.last_route = Some(Route::Rename);
+                job.report(Route::Rename, 0);
+                return Ok(job.summary);
+            }
+        }
+        if entries.len() > 1 {
+            let mut targets = HashSet::with_capacity(entries.len());
+            for entry in entries {
+                job.check()?;
+                let target = job.check_target(entry, directory)?;
+                if !targets.insert(target) {
+                    return Err(ProtocolError::Other(format!(
+                        "所选项目中有同名文件「{}」，请分开传输",
+                        entry.name
+                    )));
+                }
+                job.check_source(entry)?;
+            }
+        }
+        for (i, entry) in entries.iter().enumerate() {
+            job.item = i + 1;
+            if let Err(e) = job.entry(entry, directory, 0) {
+                if entries.len() == 1 {
+                    return Err(e);
+                }
                 return Err(ProtocolError::Other(format!(
-                    "所选项目中有同名文件「{}」，请分开传输",
+                    "已完成 {i}/{} 项，在「{}」处停止。{e}",
+                    entries.len(),
                     entry.name
                 )));
             }
-            job.check_source(entry)?;
+        }
+        if let Some(published) = job.published.take() {
+            job.check()?;
+            job.finish_move(&published).map_err(|err| {
+                ProtocolError::Other(format!("目标已复制，源位置清理未完成。{err}"))
+            })?;
+        }
+        Ok(job.summary)
+    }
+}
+
+// Only a move needs a journal. Record children before their directories so
+// removal never needs a recursive delete or a fresh scan for items to delete.
+struct Published {
+    source: FileEntry,
+    destination: FileEntry,
+}
+
+struct Rate {
+    since: Instant,
+    bytes: u64,
+    last: u64,
+}
+
+impl Rate {
+    fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            bytes: 0,
+            last: 0,
         }
     }
-    for (i, entry) in entries.iter().enumerate() {
-        job.item = i + 1;
-        if let Err(e) = job.entry(entry, directory, 0) {
-            if entries.len() == 1 {
-                return Err(e);
-            }
-            return Err(ProtocolError::Other(format!(
-                "已完成 {i}/{} 项，在「{}」处停止。{e}",
-                entries.len(),
-                entry.name
-            )));
+
+    fn sample(&mut self, now: Instant, bytes: u64) -> u64 {
+        let elapsed = now.saturating_duration_since(self.since);
+        if elapsed.as_millis() >= 500 || self.bytes == 0 {
+            self.last =
+                (bytes.saturating_sub(self.bytes) as f64 / elapsed.as_secs_f64().max(0.001)) as u64;
         }
+        if elapsed.as_millis() >= 500 {
+            self.since = now;
+            self.bytes = bytes;
+        }
+        self.last
     }
-    Ok(job.summary)
 }
 
 struct Job<'a> {
@@ -170,7 +254,8 @@ struct Job<'a> {
     cancel: &'a AtomicBool,
     notify: &'a mut dyn FnMut(Progress),
     summary: Summary,
-    started: Instant,
+    rate: Rate,
+    published: Option<Vec<Published>>,
 }
 
 impl Job<'_> {
@@ -188,10 +273,10 @@ impl Job<'_> {
             total: self.total,
             item: self.item,
             items: self.items,
-            bytes_per_second: (self.summary.bytes.saturating_add(pending_bytes))
-                .saturating_mul(1000)
-                .checked_div(self.started.elapsed().as_millis().max(1) as u64)
-                .unwrap_or(0),
+            bytes_per_second: self.rate.sample(
+                Instant::now(),
+                self.summary.bytes.saturating_add(pending_bytes),
+            ),
         });
     }
 
@@ -213,7 +298,14 @@ impl Job<'_> {
 
     fn check_source(&self, item: &FileEntry) -> Result<FileEntry> {
         let live = self.source.stat(&item.path)?;
-        if live.kind != item.kind || live.size != item.size && !item.kind.is_container() {
+        if live.kind != item.kind
+            || live.size != item.size && !item.kind.is_container()
+            || (self.published.is_some()
+                && (!matches!(live.kind, FileKind::Directory | FileKind::File)
+                    || live.path != item.path
+                    || (item.modified_epoch_secs.is_some()
+                        && item.modified_epoch_secs != live.modified_epoch_secs)))
+        {
             return Err(ProtocolError::Other(format!(
                 "源文件已变化，请刷新后重试 {}",
                 item.name
@@ -245,6 +337,7 @@ impl Job<'_> {
                 child.path = child_path(src.protocol(), &item.path, &child.name)?;
                 self.entry(&child, &target, depth + 1)?;
             }
+            self.record_publication(&live, &target)?;
             return Ok(());
         }
         let route = match (
@@ -339,6 +432,73 @@ impl Job<'_> {
         self.commit(&live, &temp, &target, route)
     }
 
+    fn record_publication(&mut self, source: &FileEntry, target: &str) -> Result<()> {
+        if let Some(items) = self.published.as_mut() {
+            let destination = self.destination.stat(target)?;
+            if destination.kind != source.kind
+                || destination.path != target
+                || (!source.kind.is_container() && destination.size != source.size)
+            {
+                return Err(ProtocolError::Io(format!(
+                    "目标校验失败，已保留源文件 {}",
+                    source.name
+                )));
+            }
+            items.push(Published {
+                source: source.clone(),
+                destination,
+            });
+        }
+        Ok(())
+    }
+
+    fn finish_move(&self, items: &[Published]) -> Result<()> {
+        // Check the whole batch before touching the source. No cancellation,
+        // conflict or failed publication can trigger a partial cleanup.
+        for item in items {
+            self.check()?;
+            if self.source.stat(&item.source.path)? != item.source
+                || self.destination.stat(&item.destination.path)? != item.destination
+            {
+                return Err(ProtocolError::Io(format!(
+                    "源或目标已变化，保留源文件 {}",
+                    item.source.name
+                )));
+            }
+        }
+        for item in items {
+            self.check()?;
+            let entry = &item.source;
+            // Removing children changes directory mtimes. Re-check files
+            // immediately before unlinking and only ever remove empty folders.
+            if entry.kind == FileKind::File {
+                if self.source.stat(&entry.path)? != *entry
+                    || self.destination.stat(&item.destination.path)? != item.destination
+                {
+                    return Err(ProtocolError::Io(format!(
+                        "源或目标已变化，已停止移动 {}",
+                        entry.name
+                    )));
+                }
+            } else {
+                match self.source.stat(&entry.path) {
+                    // S3 prefixes without explicit folder markers disappear
+                    // when their last child is moved.
+                    Err(ProtocolError::NotFound(_))
+                        if self.source.protocol() == ProtocolKind::S3 =>
+                    {
+                        continue;
+                    }
+                    Ok(dir) if dir.kind == FileKind::Directory => (),
+                    Err(err) => return Err(err),
+                    _ => return Err(ProtocolError::Io(format!("源目录已变化 {}", entry.name))),
+                }
+            }
+            self.source.remove_item(&entry.path)?;
+        }
+        Ok(())
+    }
+
     fn commit(&mut self, live: &FileEntry, temp: &str, target: &str, route: Route) -> Result<()> {
         let dst = self.destination;
         let result = (|| {
@@ -361,6 +521,7 @@ impl Job<'_> {
             cleanup(dst, temp)?;
             return Err(err);
         }
+        self.record_publication(live, target)?;
         self.summary.files += 1;
         self.summary.bytes = self.summary.bytes.saturating_add(live.size);
         self.summary.direct += usize::from(route == Route::Direct);
@@ -576,6 +737,138 @@ mod tests {
         assert!(outcome.is_err());
         assert!(b.list_dir("").unwrap().is_empty());
         assert!(a.read_bytes("large", payload.len()).unwrap() == payload);
+    }
+
+    #[test]
+    fn move_only_removes_the_published_tree_and_rechecks_both_ends() {
+        let root = Folder::new();
+        let a = LocalFs::new(root.0.join("from"));
+        let b = LocalFs::new(root.0.join("to"));
+        a.mkdir("nested").unwrap();
+        a.mkdir("nested/empty").unwrap();
+        a.write_bytes("nested/file", b"original").unwrap();
+        let entry = a.stat("nested").unwrap();
+        let cancel = AtomicBool::new(false);
+        Operation::Move
+            .run(&a, &[entry], &b, &b.root_path(), &cancel, |_| {})
+            .unwrap();
+        assert!(a.stat("nested").is_err());
+        assert!(b.stat("nested/empty").unwrap().kind.is_container());
+        assert_eq!(b.read_bytes("nested/file", 32).unwrap(), b"original");
+
+        for name in ["new-source", "new-target", "cancelled", "collision"] {
+            let second = format!("{name}-second");
+            a.write_bytes(&second, b"second").unwrap();
+            a.write_bytes(name, b"initial").unwrap();
+            if name == "collision" {
+                b.write_bytes(name, b"existing").unwrap();
+            }
+            let cancel = AtomicBool::new(false);
+            let moved = Operation::Move.run(
+                &a,
+                &[a.stat(name).unwrap(), a.stat(&second).unwrap()],
+                &b,
+                &b.root_path(),
+                &cancel,
+                |p| {
+                    if p.bytes > 0 && b.stat(name).is_ok() {
+                        match name {
+                            "new-source" => a.write_bytes(name, b"source changed").unwrap(),
+                            "new-target" => b.write_bytes(name, b"target changed").unwrap(),
+                            "cancelled" => cancel.store(true, Ordering::Release),
+                            _ => unreachable!(),
+                        }
+                    }
+                },
+            );
+            assert!(moved.is_err(), "{name}");
+            assert!(a.stat(name).is_ok());
+        }
+        assert_eq!(a.read_bytes("new-source", 32).unwrap(), b"source changed");
+        assert_eq!(b.read_bytes("collision", 32).unwrap(), b"existing");
+    }
+
+    #[test]
+    fn moving_a_batch_never_deletes_uncopied_or_late_arrivals() {
+        let root = Folder::new();
+        let a = LocalFs::new(root.0.join("from"));
+        let b = LocalFs::new(root.0.join("to"));
+        a.mkdir("tree").unwrap();
+        a.write_bytes("tree/item", b"item").unwrap();
+        a.write_bytes("another", b"other").unwrap();
+        let entries = [a.stat("tree").unwrap(), a.stat("another").unwrap()];
+        let moved = Operation::Move.run(
+            &a,
+            &entries,
+            &b,
+            &b.root_path(),
+            &AtomicBool::new(false),
+            |p| {
+                if p.item == 2 {
+                    a.write_bytes("tree/late", b"late").unwrap();
+                    a.write_bytes("another", b"content has changed").unwrap();
+                }
+            },
+        );
+        assert!(moved.is_err());
+        assert_eq!(a.read_bytes("tree/late", 32).unwrap(), b"late");
+        assert_eq!(a.read_bytes("tree/item", 32).unwrap(), b"item");
+        assert_eq!(a.read_bytes("another", 32).unwrap(), b"content has changed");
+    }
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn same_volume_move_keeps_executable_mode_and_never_replaces_a_racing_target() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let root = Folder::new();
+        let fs = LocalFs::new(&root.0);
+        let name = root.0.join("from/launch");
+        fs.write_bytes("from/launch", b"script").unwrap();
+        fs::set_permissions(&name, fs::Permissions::from_mode(0o751)).unwrap();
+        let before = fs::metadata(&name).unwrap();
+        let source = fs.stat("from/launch").unwrap();
+        let target = root.0.join("to/launch");
+        fs.write_bytes("to/launch", b"existing").unwrap();
+        assert!(
+            fs.try_move_local(&source.path, target.to_str().unwrap())
+                .is_err()
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"existing");
+        fs::remove_file(&target).unwrap();
+        let done = Operation::Move
+            .run(
+                &fs,
+                &[source],
+                &fs,
+                root.0.join("to").to_str().unwrap(),
+                &AtomicBool::new(false),
+                |_| {},
+            )
+            .unwrap();
+        assert_eq!(done.last_route, Some(Route::Rename));
+        let after = fs::metadata(&target).unwrap();
+        assert_eq!(after.ino(), before.ino());
+        assert_eq!(after.mode(), before.mode());
+        assert!(!name.exists());
+    }
+
+    #[test]
+    fn speed_tracks_the_recent_interval_and_never_divides_by_zero() {
+        let mut rate = Rate::new();
+        let t = rate.since;
+        assert_eq!(rate.sample(t, 0), 0);
+        assert_eq!(
+            rate.sample(t + std::time::Duration::from_millis(500), 1000),
+            2000
+        );
+        assert_eq!(
+            rate.sample(t + std::time::Duration::from_millis(1000), 1500),
+            1000
+        );
+        assert_eq!(
+            rate.sample(t + std::time::Duration::from_millis(2000), 1500),
+            0
+        );
     }
 
     #[test]

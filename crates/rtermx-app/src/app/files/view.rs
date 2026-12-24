@@ -318,10 +318,8 @@ impl RtermxApp {
         let terminal = self
             .active_tab()
             .is_some_and(|t| matches!(t.kind, TabKind::LocalTerminal { .. }));
-        let show_history = self.active_tab().is_some_and(WorkspaceTab::is_transfer)
-            && !self.file_ui.history.is_empty();
-        if browser.transfer.is_none()
-            && (terminal || (self.file_ui.detached.is_empty() && !show_history))
+        if self.transfer_list_open()
+            || browser.transfer.is_none() && (terminal || self.file_ui.detached.is_empty())
         {
             return workspace;
         }
@@ -335,19 +333,21 @@ impl RtermxApp {
             .flex_col()
             .items_center()
             .gap(px(6.));
-        if let Some(job) = &browser.transfer {
-            bars = bars.child(self.render_transfer(job, None, p, cx));
-        }
-        if !terminal && !self.file_ui.detached.is_empty() {
-            bars = bars.max_h(relative(0.45)).overflow_y_scroll();
-            for (&tab, job) in &self.file_ui.detached {
-                bars = bars.child(self.render_transfer(job, Some(tab), p, cx));
-            }
-        }
-        if self.active_tab().is_some_and(WorkspaceTab::is_transfer) {
-            for (index, job) in self.file_ui.history.iter().enumerate().rev() {
-                bars = bars.child(self.render_transfer(job, Some(10_000 + index as u64), p, cx));
-            }
+        // Keep one compact status over the pane. The list contains every
+        // live task and recent result, including detached SSH transfers.
+        let local = browser.transfer.as_ref().map(|job| (None, job));
+        let detached = self
+            .file_ui
+            .detached
+            .iter()
+            .filter(|_| !terminal)
+            .map(|(&tab, job)| (Some(tab), job));
+        if let Some((tab, job)) = local
+            .into_iter()
+            .chain(detached)
+            .max_by_key(|(_, job)| (job.result.is_none(), job.id))
+        {
+            bars = bars.child(self.render_transfer(job, tab, p, cx));
         }
         div()
             .size_full()
@@ -819,7 +819,7 @@ impl RtermxApp {
                         if let Some(b) = app.active_tab_mut().and_then(WorkspaceTab::files_mut) {
                             b.active = side;
                         }
-                        app.file_ui.popup = Some(Popup::Actions(side, e.position()));
+                        app.file_ui.popup = Some(Popup::Actions(side, e.position(), None));
                         app.focused_target = FocusedTarget::None;
                         cx.notify();
                     }),
@@ -996,10 +996,11 @@ impl RtermxApp {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |app, e: &MouseDownEvent, _, cx| {
-                    if let Some(pane) = app.file_pane_mut(side) {
-                        pane.clear_selection();
+                    if let Some(browser) = app.active_tab_mut().and_then(WorkspaceTab::files_mut) {
+                        browser.active = side;
+                        browser.current_mut().clear_selection();
                     }
-                    app.file_ui.popup = Some(Popup::Actions(side, e.position));
+                    app.file_ui.popup = Some(Popup::Actions(side, e.position, None));
                     app.focused_target = FocusedTarget::None;
                     cx.notify();
                 }),
@@ -1438,6 +1439,7 @@ impl RtermxApp {
             .when(!selected && entry.name.starts_with('.'), |s| {
                 s.opacity(0.62)
             })
+            .when(self.is_cut_entry(pane, entry), |s| s.opacity(0.5))
             .on_click(cx.listener(move |app, e: &ClickEvent, _, cx| {
                 let mods = selection_modifiers(e);
                 if e.click_count() >= 2 && !mods.shift && !mods.platform && !mods.control {
@@ -1475,7 +1477,10 @@ impl RtermxApp {
                     } else {
                         app.select_file(side, &on_menu, gpui::Modifiers::none());
                     }
-                    app.file_ui.popup = Some(Popup::Actions(side, e.position));
+                    let folder = (on_menu.kind.is_container()
+                        && app.file_pane(side).is_some_and(|p| p.selected_count() == 1))
+                    .then(|| on_menu.path.clone());
+                    app.file_ui.popup = Some(Popup::Actions(side, e.position, folder));
                     cx.stop_propagation();
                     cx.notify();
                 }),
@@ -1594,216 +1599,6 @@ impl RtermxApp {
                 .into_any_element();
         }
         row.into_any_element()
-    }
-
-    fn render_transfer(
-        &self,
-        job: &TransferJob,
-        detached: Option<u64>,
-        p: ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let progress = job.progress.lock().map(|g| *g).unwrap_or(Progress {
-            route: Route::Negotiating,
-            bytes: 0,
-            total: 0,
-            item: 1,
-            items: 1,
-            bytes_per_second: 0,
-        });
-        let (label, detail, color, icon) = match &job.result {
-            Some(Ok(done)) => {
-                let route = if done.direct > 0 && done.relayed > 0 {
-                    format!("直传 {} · 中转 {}", done.direct, done.relayed)
-                } else {
-                    done.last_route.map_or("复制", Route::label).to_owned()
-                };
-                let speed = if progress.bytes_per_second > 0 {
-                    format!(" · {}/s", format_bytes(progress.bytes_per_second))
-                } else {
-                    String::new()
-                };
-                (
-                    format!("{route}完成"),
-                    format!(
-                        "{} 个文件 · {}{}",
-                        done.files,
-                        format_bytes(done.bytes),
-                        speed
-                    ),
-                    p.success,
-                    Icon::Check,
-                )
-            }
-            Some(Err(error)) => ("未完成".into(), error.clone(), p.danger, Icon::Stop),
-            None if job.cancel.load(Ordering::Acquire) => (
-                "正在取消".into(),
-                "等待当前操作结束".into(),
-                p.warning,
-                Icon::Stop,
-            ),
-            None => (
-                progress.route.label().into(),
-                if progress.route == Route::Negotiating {
-                    "正在协商传输方式…".into()
-                } else if progress.total == 0 {
-                    format!(
-                        "已传输 {}{}",
-                        format_bytes(progress.bytes),
-                        if progress.bytes_per_second > 0 {
-                            format!(" · {}/s", format_bytes(progress.bytes_per_second))
-                        } else {
-                            String::new()
-                        }
-                    )
-                } else {
-                    format!(
-                        "{} / {}{}",
-                        format_bytes(progress.bytes),
-                        format_bytes(progress.total),
-                        if progress.bytes_per_second > 0 {
-                            format!(" · {}/s", format_bytes(progress.bytes_per_second))
-                        } else {
-                            String::new()
-                        }
-                    )
-                },
-                p.accent,
-                Icon::Transfer,
-            ),
-        };
-        let stop = job.result.is_none();
-        let selector =
-            |base: &str| detached.map_or_else(|| base.to_owned(), |n| format!("{base}-{n}"));
-        let mut bar = glass::surface(
-            id(selector("files-transfer-status"))
-                .relative()
-                .occlude()
-                .flex_shrink_0()
-                .w_full()
-                .max_w(px(510.))
-                .min_w(px(0.))
-                .flex()
-                .flex_col()
-                .overflow_hidden(),
-            p,
-            true,
-            0.28,
-        );
-        if stop {
-            let unknown = progress.total == 0 || progress.route == Route::Negotiating;
-            let fraction = if unknown {
-                1.
-            } else {
-                (progress.bytes as f32 / progress.total as f32).clamp(0., 1.)
-            };
-            let sweep = div()
-                .absolute()
-                .h_full()
-                .w(relative(0.24))
-                .rounded_full()
-                .bg(if unknown {
-                    p.accent
-                } else {
-                    p.text_primary.opacity(0.55)
-                })
-                .with_animation(
-                    "transfer-sweep",
-                    Animation::new(Duration::from_millis(1250))
-                        .repeat()
-                        .with_max_fps(30.),
-                    |s, t| s.left(relative(-0.24 + 1.24 * t)),
-                );
-            bar = bar.child(
-                div()
-                    .absolute()
-                    .left(px(22.))
-                    .right(px(22.))
-                    .bottom(px(2.))
-                    .h(px(2.))
-                    .rounded_full()
-                    .bg(p.bg_surface_alt)
-                    .child(
-                        div()
-                            .relative()
-                            .overflow_hidden()
-                            .h_full()
-                            .w(relative(fraction))
-                            .when(!unknown, |s| s.bg(color))
-                            .child(sweep),
-                    ),
-            );
-        }
-        bar.child(
-            div()
-                .h(px(38.))
-                .flex()
-                .items_center()
-                .px(px(12.))
-                .gap(px(9.))
-                .text_size(px(12.))
-                .child(icon.draw(16., color))
-                .child(div().flex_shrink_0().text_color(color).child(label))
-                .child(div().flex_1().min_w(px(0.)).truncate().child(
-                    if stop && progress.items > 1 {
-                        format!("第 {}/{} 项 · {}", progress.item, progress.items, job.name)
-                    } else {
-                        job.name.clone()
-                    },
-                ))
-                .child(
-                    id(selector("transfer-detail"))
-                        .max_w(relative(0.55))
-                        .truncate()
-                        .tooltip(hint(detail.clone(), p))
-                        .text_color(p.text_secondary)
-                        .child(detail),
-                )
-                .child(icon_button(
-                    selector("transfer-dismiss"),
-                    if stop { Icon::Stop } else { Icon::Close },
-                    if stop { "取消传输" } else { "关闭" },
-                    p,
-                    cx.listener(move |app, _, _, cx| {
-                        if let Some(tab) = detached {
-                            if tab >= 10_000 {
-                                let index = (tab - 10_000) as usize;
-                                if !stop && index < app.file_ui.history.len() {
-                                    app.file_ui.history.remove(index);
-                                }
-                            } else {
-                                if stop {
-                                    if let Some(job) = app.file_ui.detached.get(&tab) {
-                                        job.cancel.store(true, Ordering::Release);
-                                    }
-                                } else if let Some(job) = app.file_ui.detached.remove(&tab) {
-                                    app.file_ui.history.push(job);
-                                    if app.file_ui.history.len() > 32 {
-                                        app.file_ui.history.remove(0);
-                                    }
-                                }
-                            }
-                        } else if let Some(b) =
-                            app.active_tab_mut().and_then(WorkspaceTab::files_mut)
-                        {
-                            if stop {
-                                if let Some(j) = &b.transfer {
-                                    j.cancel.store(true, Ordering::Release);
-                                }
-                            } else {
-                                if let Some(job) = b.transfer.take() {
-                                    app.file_ui.history.push(job);
-                                    if app.file_ui.history.len() > 32 {
-                                        app.file_ui.history.remove(0);
-                                    }
-                                }
-                            }
-                        }
-                        cx.notify();
-                    }),
-                )),
-        )
-        .into_any_element()
     }
 }
 

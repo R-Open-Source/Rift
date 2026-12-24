@@ -1,5 +1,4 @@
 use super::*;
-use crate::file_browser::TransferCleanup;
 
 impl RtermxApp {
     pub fn toggle_files_panel(&mut self, cx: &mut Context<Self>) {
@@ -543,61 +542,6 @@ impl RtermxApp {
         }
     }
 
-    pub(super) fn set_file_clipboard(&mut self, side: Side, cut: bool, cx: &mut Context<Self>) {
-        let Some(pane) = self.file_pane(side) else {
-            return;
-        };
-        let entries = pane.selected_entries();
-        if entries.is_empty() {
-            return;
-        }
-        let text = entries
-            .iter()
-            .map(|e| e.path.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-        self.file_ui.clipboard = Some(FileClipboard {
-            fs: pane.fs.clone(),
-            file_link: pane.file_link.clone(),
-            entries,
-            cut,
-        });
-        self.dismiss_file_popup();
-        cx.notify();
-    }
-
-    pub(super) fn paste_file_clipboard(&mut self, cx: &mut Context<Self>) {
-        let Some(clipboard) = self.file_ui.clipboard.clone() else {
-            return;
-        };
-        let Some(tab) = self.active_tab() else { return };
-        let Some(browser) = tab.files() else { return };
-        let to = browser.active;
-        let pane = &browser.panes[to];
-        if pane.choose_server || pane.loading.is_some() || clipboard.entries.is_empty() {
-            return;
-        }
-        let source = clipboard.fs.clone();
-        let entries = clipboard.entries.clone();
-        let names = entries.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
-        let cleanup = clipboard.cut.then(|| TransferCleanup {
-            fs: source.clone(),
-            entries: entries.clone(),
-        });
-        self.start_transfer(
-            to,
-            pane.current_path.clone(),
-            names,
-            clipboard.file_link.clone(),
-            cleanup,
-            move |_| Ok((source, entries)),
-            cx,
-        );
-        self.file_ui.clipboard = None;
-        cx.notify();
-    }
-
     pub(super) fn drop_file(
         &mut self,
         drag: &DragFile,
@@ -632,163 +576,9 @@ impl RtermxApp {
         }
         let directory = folder.unwrap_or_else(|| dst.current_path.clone());
         let source = src.fs.clone();
-        let source_link = src.file_link.clone();
         let entries = drag.entries.clone();
-        let names = entries.iter().map(|e| e.name.clone()).collect();
-        self.start_transfer(
-            to,
-            directory,
-            names,
-            source_link,
-            None,
-            move |_| Ok((source, entries)),
-            cx,
-        );
-    }
-
-    /// A terminal selection resolves against the real filesystem on this same
-    /// worker before entering the usual no-clobber, cancellable transfer path.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn start_transfer(
-        &mut self,
-        to: Side,
-        directory: String,
-        names: Vec<String>,
-        source_link: Option<Arc<rtermx_desktop::SshLink>>,
-        cleanup: Option<TransferCleanup>,
-        resolve: impl FnOnce(&AtomicBool) -> Result<TransferSource, ProtocolError> + Send + 'static,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(tab) = self.active_tab_mut() else {
-            return;
-        };
-        let id = tab.id;
-        let Some(browser) = tab.files_mut() else {
-            return;
-        };
-        if browser.transferring()
-            || browser.panes[to].choose_server
-            || browser.panes[to].loading.is_some()
-        {
-            return;
-        }
-        let destination = browser.panes[to].fs.clone();
-        let destination_link = browser.panes[to].file_link.clone();
-        let destination_generation = browser.panes[to].generation;
-        let Some(first) = names.first() else {
-            return;
-        };
-        let name = batch_label(first, names.len());
-        let previous_selection = browser.panes[to].selection.clone();
-        let arrivals = if browser.panes[to].current_path == directory {
-            names
-                .iter()
-                .filter_map(|name| {
-                    transfer::child_path(destination.protocol(), &directory, name).ok()
-                })
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-        browser.panes[to].received = None;
-        let progress = Arc::new(Mutex::new(Progress {
-            route: Route::Negotiating,
-            bytes: 0,
-            total: 0,
-            item: 1,
-            items: names.len(),
-            bytes_per_second: 0,
-        }));
-        let cancel = Arc::new(AtomicBool::new(false));
-        browser.panes[to].last_error = None;
-        browser.transfer = Some(TransferJob {
-            name,
-            progress: progress.clone(),
-            cancel: cancel.clone(),
-            result: None,
-        });
-        let dirty = self.pty_dirty.clone();
-        let job_id = cancel.clone();
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    // Keep both control directories available throughout
-                    // source lookup, direct-copy negotiation and publication.
-                    let _links = (source_link, destination_link);
-                    if cancel.load(Ordering::Acquire) {
-                        return Err("传输已取消".to_owned());
-                    }
-                    let (source, entries) = resolve(&cancel).map_err(|e| e.to_string())?;
-                    let copied = transfer::copy_many(
-                        &*source,
-                        &entries,
-                        &*destination,
-                        &directory,
-                        &cancel,
-                        |p| {
-                            if let Ok(mut lock) = progress.lock() {
-                                *lock = p;
-                            }
-                            dirty.store(true, Ordering::Release);
-                        },
-                    )
-                    .map_err(|e| e.to_string());
-                    if copied.is_ok()
-                        && let Some(cleanup) = cleanup
-                    {
-                        for entry in cleanup.entries.iter() {
-                            cleanup
-                                .fs
-                                .remove_item(&entry.path)
-                                .map_err(|e| e.to_string())?;
-                        }
-                    }
-                    copied
-                })
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                if let Some(job) = app.file_ui.detached.get_mut(&id)
-                    && Arc::ptr_eq(&job.cancel, &job_id)
-                {
-                    job.result = Some(result);
-                    cx.notify();
-                    return;
-                }
-                let Some(browser) = app
-                    .tabs
-                    .iter_mut()
-                    .find(|tab| tab.id == id)
-                    .and_then(WorkspaceTab::files_mut)
-                else {
-                    return;
-                };
-                let Some(job) = browser
-                    .transfer
-                    .as_mut()
-                    .filter(|job| Arc::ptr_eq(&job.cancel, &job_id))
-                else {
-                    return;
-                };
-                let pane = &mut browser.panes[to];
-                if result.is_ok()
-                    && pane.generation == destination_generation
-                    && pane.selection == previous_selection
-                    && !arrivals.is_empty()
-                {
-                    let first = arrivals[0].clone();
-                    pane.select_paths(arrivals);
-                    pane.received = Some(first);
-                }
-                job.result = Some(result);
-                if pane.generation == destination_generation {
-                    app.refresh(id, to, cx);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+        let request = TransferRequest::from_pane(src, &entries);
+        self.start_transfer(to, directory, request, move |_| Ok((source, entries)), cx);
     }
 
     pub(super) fn insert_path(&mut self, drag: &DragFile, cx: &mut Context<Self>) {
@@ -1003,12 +793,26 @@ impl RtermxApp {
             }
             return false;
         }
+        if key == "escape" {
+            let selected = p.selected_count() > 0;
+            if self.cancel_cut(cx) {
+                return true;
+            }
+            if selected {
+                self.file_pane_mut(side).unwrap().clear_selection();
+            }
+            return selected;
+        }
         if (mods.platform || mods.control) && !mods.alt {
             match key {
                 "a" => {
                     if let Some(pane) = self.file_pane_mut(side) {
                         pane.select_all();
                     }
+                    return true;
+                }
+                "c" if mods.shift => {
+                    self.copy_file_paths(side, cx);
                     return true;
                 }
                 "c" => {
@@ -1020,7 +824,9 @@ impl RtermxApp {
                     return true;
                 }
                 "v" => {
-                    self.paste_file_clipboard(cx);
+                    if !event.is_held {
+                        self.paste_file_clipboard(side, None, cx);
+                    }
                     return true;
                 }
                 _ => (),
@@ -1048,9 +854,6 @@ impl RtermxApp {
             return true;
         }
         match key {
-            "escape" if p.selected_count() > 0 => {
-                self.file_pane_mut(side).unwrap().clear_selection()
-            }
             "enter" | "space" if p.selected_entry().is_some() => {
                 let entry = p.selected_entry().unwrap().clone();
                 if key == "space" && entry.kind == FileKind::File {

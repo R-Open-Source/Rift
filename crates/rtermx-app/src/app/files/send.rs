@@ -818,13 +818,22 @@ impl RtermxApp {
             .find(|tab| tab.id == pick.tab)
             .and_then(WorkspaceTab::ssh_transport)
             .cloned();
+        let source_label = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == pick.tab)
+            .map(WorkspaceTab::display_title)
+            .unwrap_or_else(|| "终端".into());
         self.dismiss_file_popup();
         self.start_transfer(
             side,
             directory,
-            pick.items.iter().map(|e| e.name.clone()).collect(),
-            source_link,
-            None,
+            TransferRequest {
+                names: pick.items.iter().map(|e| e.name.clone()).collect(),
+                origin: format!("{}  {}", source_label, pick.directory),
+                source_link,
+                cut: None,
+            },
             move |cancel| source.resolve(pick, cancel),
             cx,
         );

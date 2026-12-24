@@ -410,20 +410,18 @@ pub fn kind_label(item: &FileEntry) -> String {
     item.kind.label().to_owned()
 }
 
+#[derive(Clone)]
 pub struct TransferJob {
+    pub(crate) id: u64,
+    pub(crate) source: String,
+    pub(crate) destination: String,
+    pub(crate) moving: bool,
+    pub(crate) started: std::time::Instant,
+    pub(crate) finished: Option<chrono::DateTime<chrono::Local>>,
     pub name: String,
     pub progress: Arc<Mutex<Progress>>,
     pub cancel: Arc<AtomicBool>,
     pub result: Option<Result<Summary, String>>,
-}
-
-/// Source items held by the file workspace clipboard for a later paste.
-/// Keeping the provider handle means paste works across local, SFTP, SMB and
-/// S3 panes without serializing credentials or routing through the OS clipboard.
-#[derive(Clone)]
-pub struct TransferCleanup {
-    pub fs: Arc<dyn RemoteFs>,
-    pub entries: Arc<[FileEntry]>,
 }
 
 pub struct FileBrowser {

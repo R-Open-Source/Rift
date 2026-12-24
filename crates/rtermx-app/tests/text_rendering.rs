@@ -350,9 +350,9 @@ fn main() {
     // Sample the actual label and plus, excluding the edges of the CTA.
     let create_rect = LogicalRect {
         x0: 1142.,
-        y0: 12.,
+        y0: 60.,
         x1: 1226.,
-        y1: 35.,
+        y1: 83.,
     };
 
     // 2a. The only page title is the pinned navigation item. Check the toolbar separately.
@@ -713,6 +713,40 @@ fn main() {
             cx.notify();
         });
         capture(&mut cx, window, "files.png");
+        // Render a success and a name conflict using disposable local folders.
+        let demo = tempfile::tempdir().unwrap();
+        let outgoing = demo.path().join("outgoing");
+        let incoming = demo.path().join("incoming");
+        std::fs::create_dir_all(&outgoing).unwrap();
+        std::fs::create_dir_all(&incoming).unwrap();
+        let note = outgoing.join("项目说明.md");
+        std::fs::write(&note, vec![b'a'; 64 * 1024]).unwrap();
+        cx.update_entity(&view, |app, cx| {
+            let b = app.active_tab_mut().unwrap().files_mut().unwrap();
+            for (pane, dir) in b.panes.iter_mut().zip([outgoing, incoming]) {
+                *pane =
+                    rtermx_app::file_browser::FilePane::local(rtermx_protocols::LocalFs::new(dir));
+                pane.load();
+            }
+            b.panes[0].select_only(note.display().to_string());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        click_at(&mut cx, window, 581., 67.);
+        capture(&mut cx, window, "file-menu.png");
+        click_at(&mut cx, window, 853., 490.);
+        cx.update_entity(&view, |app, cx| app.copy_selected(0, cx));
+        cx.run_until_parked();
+        cx.update_entity(&view, |app, cx| app.copy_selected(0, cx));
+        capture(&mut cx, window, "transfer-result.png");
+        click_at(&mut cx, window, 1235., 22.);
+        capture(&mut cx, window, "transfer-list.png");
+        click_at(&mut cx, window, 432., 490.);
+        cx.update_entity(&view, |app, cx| {
+            app.close_tab_async(app.tabs().len() - 1, cx);
+            browse(app);
+            cx.notify();
+        });
         cx.update_entity(&view, |app, cx| {
             app.toggle_theme();
             cx.notify();
@@ -1566,7 +1600,7 @@ fn capture_host_library(cx: &mut HeadlessAppContext) {
         save_review_image!(filename, &cx.capture_screenshot(win.into()).unwrap());
     };
     shot(cx, "connection-groups.png");
-    click_at(cx, win, 910., 22.);
+    click_at(cx, win, 170., 158.);
     shot(cx, "group-menu.png");
     click_at(cx, win, 610., 648.);
     cx.update_entity(&view, |app, cx| {
@@ -2353,7 +2387,7 @@ fn capture_library_demo(cx: &mut HeadlessAppContext) {
     shortcut(cx, "p");
     assert!(cx.read_entity(&view, |app, _| app.active_tab().is_none()));
     shot(cx, "library-grid.png");
-    click_at(cx, window, 1104., 23.);
+    click_at(cx, window, 1104., 71.);
     assert!(cx.read_entity(&view, |app, _| {
         app.settings().settings().connection_list_view
     }));

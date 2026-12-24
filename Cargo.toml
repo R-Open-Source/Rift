@@ -2,11 +2,11 @@
 resolver = "2"
 exclude = ["vendor/vt100"]
 members = [
-    "crates/rtermx-core",
-    "crates/rtermx-terminal",
-    "crates/rtermx-protocols",
-    "crates/rtermx-desktop",
-    "crates/rtermx-app",
+    "crates/rift-core",
+    "crates/rift-terminal",
+    "crates/rift-protocols",
+    "crates/rift-desktop",
+    "crates/rift-app",
 ]
 
 [workspace.package]
@@ -14,7 +14,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 license = "AGPL-3.0-only"
-repository = "https://github.com/Ran-Open-Source/rTermX"
+repository = "https://github.com/R-Open-Source/Rift"
 authors = ["AyasukaRan"]
 
 [workspace.dependencies]
@@ -36,12 +36,12 @@ toml = "1.2"
 unicode-width = "0.2"
 vt100 = "0.18.1"
 
-rtermx-core = { path = "crates/rtermx-core" }
-rtermx-terminal = { path = "crates/rtermx-terminal" }
-rtermx-protocols = { path = "crates/rtermx-protocols" }
-rtermx-desktop = { path = "crates/rtermx-desktop" }
+rift-core = { path = "crates/rift-core" }
+rift-terminal = { path = "crates/rift-terminal" }
+rift-protocols = { path = "crates/rift-protocols" }
+rift-desktop = { path = "crates/rift-desktop" }
 
-# Preserve wrapped output across terminal resizes. See vendor/vt100/RTERMX.md.
+# Preserve wrapped output across terminal resizes. See vendor/vt100/RIFT.md.
 [patch.crates-io]
 vt100 = { path = "vendor/vt100" }
 

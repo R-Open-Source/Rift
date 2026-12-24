@@ -40,7 +40,7 @@ pub fn start(with_examples: bool) -> Fixture {
             .arg("ignore")
             .arg(root.join("tools/storage_fixtures.py"))
             .env(
-                "RTERMX_FIXTURE_EXAMPLES",
+                "RIFT_FIXTURE_EXAMPLES",
                 if with_examples { "1" } else { "0" },
             )
             .stdin(Stdio::piped())

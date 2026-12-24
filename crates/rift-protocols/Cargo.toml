@@ -1,0 +1,32 @@
+[package]
+name = "rift-protocols"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+uuid.workspace = true
+rift-core.workspace = true
+base64.workspace = true
+chrono.workspace = true
+directories.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+ssh2 = { version = "0.9.7", features = ["vendored-openssl"] }
+smb = { version = "0.12.1", default-features = false, features = ["async", "sign", "encrypt", "netbios-transport"] }
+rust-s3 = { version = "0.39.0", default-features = false, features = ["tokio-rustls-tls-ring", "fail-on-err"] }
+futures-util = "0.3"
+zeroize = "1.9"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+libc = "0.2"
+bytes = "1"
+russh-sftp = { version = "4", features = ["raw-string"] }
+tokio = { workspace = true, features = ["process", "io-util"] }
+
+[lints]
+workspace = true

@@ -1,6 +1,8 @@
-# rTermX
+# Rift
 
-基于 Rust + GPUI 的桌面终端与连接工作区，默认使用简体中文界面。**本机 Shell 与 SSH 会话全部在 rtermx 标签页内运行，不启动或交接给外部终端应用。**
+基于 Rust + GPUI 的桌面终端与连接工作区，默认使用简体中文界面。**本机 Shell 与 SSH 会话全部在 Rift 标签页内运行，不启动或交接给外部终端应用。**
+
+从 rTermX 升级时，请首次打开新版 `Rift.app`。Rift 沿用旧配置目录和系统凭据，保留连接、设置和导入的字体。脚本中的命令改用 `rift ctl`，原有 `RTERMX_CONTROL_DIR` 仍然可用。
 
 启动后进入「连接中心」。点开连接会切到对应的终端或文件传输页。默认使用顶部标签。点「＋」打开「新建会话」页，选择「本机终端」才会启动本地 Shell。在「终端设置 → 会话导航」选择「顶栏」或「侧栏」，也可按 **⌘B** 切换。应用记住这项选择，进入连接中心、切换会话或调整窗口大小都不会自动切换布局。
 
@@ -25,7 +27,7 @@
 
 ## 新建会话
 
-- 在 macOS 上，新建或重启未指定启动参数的本地 Zsh 时，rtermx 会使用登录模式（`zsh -l`）。系统和用户的 `.zprofile` 会在 `.zshrc` 之前加载，从访达启动也能使用登录环境中的命令。显式指定的启动参数保持原样。
+- 在 macOS 上，新建或重启未指定启动参数的本地 Zsh 时，Rift 会使用登录模式（`zsh -l`）。系统和用户的 `.zprofile` 会在 `.zshrc` 之前加载，从访达启动也能使用登录环境中的命令。显式指定的启动参数保持原样。
 - 顶栏和侧栏的「＋」都打开同一个新建会话页。焦点直接进入搜索框，可以输入名称、主机地址、分组、标签或会话别名。按 **↑ / ↓** 选择，回车打开。**⌘K / Ctrl+Shift+K** 在本页选中搜索词。**Esc** 先清空搜索，再返回原来的会话或连接中心。
 - 首次使用时显示「可用连接」。之后「最近连接」按最近使用时间排序，最多记住 30 个已保存的连接标识。临时连接地址和认证信息不会写入这份列表。
 - 点「已打开的标签」可以切回原来的会话。点本机或 SSH 连接可以再开一个终端，已打开的存储连接会回到「文件传输」的原位置。选好之后，新建会话页自动关闭。关闭从这里打开的终端时，优先返回发起新建的会话。未搜到匹配项时，也可输入 `用户名@主机` 或完整连接地址，按回车快速连接。
@@ -89,7 +91,7 @@
 
 Powerline 圆角和箭头按字符格绘制。btop 等全屏程序大面积使用纯黑或纯白底色时，终端会在同为深色或浅色的主题中沿用窗口材质。深浅相反时，程序底色会延伸到终端边缘。局部色块保留程序指定的颜色。
 
-本机终端控制默认关闭。启用后，同一系统账户的程序可以通过 `rtermx ctl` 列出会话、读屏、订阅原始输出和画面事件。读写模式还可新建终端、发送命令、按键和原始输入。在终端内容区点右键，选择「复制当前输出」即可复制。
+本机终端控制默认关闭。启用后，同一系统账户的程序可以通过 `rift ctl` 列出会话、读屏、订阅原始输出和画面事件。读写模式还可新建终端、发送命令、按键和原始输入。在终端内容区点右键，选择「复制当前输出」即可复制。
 
 [终端控制命令与接入说明](docs/terminal-control.md)包含示例、权限范围、初始画面、尺寸及关闭事件、慢订阅者处理。控制接口仅使用本机 Unix 域套接字。当前 macOS 和 Linux 使用系统 OpenSSH 进行会话复用和端口转发，Windows 尚未接入这两项及本机控制 IPC。
 
@@ -125,7 +127,7 @@ Powerline 圆角和箭头按字符格绘制。btop 等全屏程序大面积使�
 
 在 SSH 终端按住 **⌥ Option / Alt** 点文件名，或在「会话文件」和双栏的 SFTP 文件列表里双击文件、选中后按回车、右键选「用本地编辑器打开」。只想查看内容时，按空格键或右键选「预览文件」。
 
-- 在系统默认编辑器中按 **⌘S / Ctrl+S** 保存。等写入稳定后，rtermx 会自动把内容传回原主机的原路径。切换标签或收起文件面板也能继续回传。重复打开同一会话中的同一个文件，会返回已有的本地副本。
+- 在系统默认编辑器中按 **⌘S / Ctrl+S** 保存。等写入稳定后，Rift 会自动把内容传回原主机的原路径。切换标签或收起文件面板也能继续回传。重复打开同一会话中的同一个文件，会返回已有的本地副本。
 - 点击顶栏的「自动回传」或「已同步」可查看文件、主机、路径和最近回传时间。「本地位置」可找到临时副本。「停止」会结束该文件的回传并保留副本。
 - 远端内容也有变化时会显示「版本冲突」，两份内容都会保留。核对后可选「用本地覆盖」并确认。如果远端再次改动，会重新提示冲突。断开后先重新登录原主机，再点「恢复回传」。恢复前会核对连接与主机身份。
 - 只跟踪最初打开的普通文件。编辑器用临时文件替换原件的保存方式也受支持。另存为、备份文件、本地删除和目录内的其他改动都不会同步。退出应用会结束跟踪，未回传的改动会留在系统临时目录，重要修改请在退出前通过「本地位置」另行备份。
@@ -236,19 +238,19 @@ Powerline 圆角和箭头按字符格绘制。btop 等全屏程序大面积使�
 
 点右下角齿轮，选择「检查更新」。默认在启动后和连续运行期间每 12 小时检查一次，关闭「自动检查」仍可手动检查。发现新版时齿轮上出现小圆点。检查只读取版本信息，点击更新后才开始下载。
 
-- 从本项目的 [GitHub Releases](https://github.com/Ran-Open-Source/rTermX/releases) 获取适合当前系统和架构的正式版本。客户端固定使用官方仓库，校验版本、文件名、大小、SHA-256 和压缩包内容。GitHub API 受限时使用同一仓库发布的版本清单。SHA-256 用于校验文件完整性，发布者信任依赖仓库和 HTTPS。
+- 从本项目的 [GitHub Releases](https://github.com/R-Open-Source/Rift/releases) 获取适合当前系统和架构的正式版本。客户端固定使用官方仓库，校验版本、文件名、大小、SHA-256 和压缩包内容。GitHub API 受限时使用同一仓库发布的版本清单。SHA-256 用于校验文件完整性，发布者信任依赖仓库和 HTTPS。
 - 新版先在安装目录旁校验，再整体替换程序，连接、密钥和字体目录保持原样。macOS 还会校验应用标识、版本、代码签名和已有的签名团队。macOS 和 Linux 通过文件系统原子交换，Windows 先移开旧程序再还原到同一路径。安装目录需要有写权限。
 - 已经运行的原生代码继续服务当前会话。重启前可点「撤销更新」。有终端、传输、转发或远程编辑活动时，应用会等待下次启动。空闲时可点「立即重启」，新版窗口启动成功后原窗口才退出。若新版无法启动，原窗口会尝试恢复旧版。
 
 ## 运行
 
-SFTP、SMB 和 S3 直接编入主程序，使用当前稳定版 Rust 即可构建和运行。更新时继续沿用原来的连接和系统凭据，旧的扩展目录不会被扫描。可用 Python 3 打包。macOS 默认生成 `target/release/rtermx.app`，完成本地临时签名和资源完整性检查。此构建供本机调试使用，未做 Developer ID 签名和公证。
+SFTP、SMB 和 S3 直接编入主程序，使用当前稳定版 Rust 即可构建和运行。更新时继续沿用原来的连接和系统凭据，旧的扩展目录不会被扫描。可用 Python 3 打包。macOS 默认生成 `target/release/Rift.app`，完成本地临时签名和资源完整性检查。此构建供本机调试使用，未做 Developer ID 签名和公证。
 
 ```bash
 python3 tools/bundle.py --release
 ```
 
-macOS 本地开发版会在「终端设置」的版本号旁显示当前运行包的构建时间。即使版本号相同，也可以借此确认当前打开的是哪一版。当前开发版运行时，再次执行打包命令会在同一个构建目录生成 `.rtermx-updates`。原窗口自动发现后，点击「更新本地版」即可。也可以执行 `python3 tools/bundle.py --release --stage-update` 明确生成本地更新。只有本地开发包在原构建目录中才会读取该目录。首次从没有更新功能或无法识别新版更新包格式的旧包迁移时，打包脚本会保留原窗口使用的应用，另行生成可直接打开的新版应用。请使用脚本最后打印的路径。
+macOS 本地开发版会在「终端设置」的版本号旁显示当前运行包的构建时间。即使版本号相同，也可以借此确认当前打开的是哪一版。当前开发版运行时，再次执行打包命令会在同一个构建目录生成 `.rift-updates`。原窗口自动发现后，点击「更新本地版」即可。也可以执行 `python3 tools/bundle.py --release --stage-update` 明确生成本地更新。只有本地开发包在原构建目录中才会读取该目录。首次从没有更新功能或无法识别新版更新包格式的旧包迁移时，打包脚本会保留原窗口使用的应用，另行生成可直接打开的新版应用。请使用脚本最后打印的路径。
 
 ### 准备正式更新
 
@@ -258,13 +260,13 @@ macOS 本地开发版会在「终端设置」的版本号旁显示当前运行�
 python3 tools/bundle.py --release --update-asset
 ```
 
-`target/release/updates/` 下会生成对应平台的一对文件，例如 `rtermx-macos-aarch64.zip` 和 `rtermx-macos-aarch64.json`。在 GitHub 创建与工作区版本一致的 `vX.Y.Z` 正式 Release，保持文件名不变，同时附上各平台的 ZIP 和 JSON。先准备好所有文件再发布。该命令只生成文件，不上传或发布。正式分发包不读取本地开发更新。默认 macOS 包只有本地临时签名，需要对外分发时还要完成开发者签名和公证，并以最终包生成清单。
+`target/release/updates/` 下会生成对应平台的一对文件，例如 `rift-macos-aarch64.zip` 和 `rift-macos-aarch64.json`。在 GitHub 创建与工作区版本一致的 `vX.Y.Z` 正式 Release，保持文件名不变，同时附上各平台的 ZIP 和 JSON。先准备好所有文件再发布。该命令只生成文件，不上传或发布。正式分发包不读取本地开发更新。默认 macOS 包只有本地临时签名，需要对外分发时还要完成开发者签名和公证，并以最终包生成清单。
 
 钥匙串授权暂时不可用时，解锁后可直接在认证框里选「重新读取钥匙串」。
 
-可用 `rtermx --profile 连接标识` 在启动时打开一个已保存的连接。参数只接受连接中心中的 ID。
+可用 `rift --profile 连接标识` 在启动时打开一个已保存的连接。参数只接受连接中心中的 ID。
 
-调试时可直接运行 `cargo run --locked -p rtermx-app --bin rtermx`，三种文件协议都会随主程序编译。
+调试时可直接运行 `cargo run --locked -p rift-app --bin rift`，三种文件协议都会随主程序编译。
 
 macOS 使用 Command Line Tools 构建。`gpui_platform` 启用 `font-kit` 和 `runtime_shaders`。Linux 需要 GPUI 的字体、Wayland / X11 和 Vulkan 开发依赖，安装列表见 [CI 配置](.github/workflows/ci.yml)。
 
@@ -290,7 +292,7 @@ cargo test --workspace
 通过以下命令可保存 GPU 渲染截图。
 
 ```bash
-RTERMX_SCREENSHOT_DIR=/tmp/rtermx-screenshots cargo test -p rtermx-app --test text_rendering
+RIFT_SCREENSHOT_DIR=/tmp/rift-screenshots cargo test -p rift-app --test text_rendering
 ```
 
 额外的集成测试在 127.0.0.1 创建一次性的 SSH、SFTP、SMB、回显和 S3 兼容服务。它们使用临时目录、随机密码和专用测试密钥，覆盖内置协议连接、图形界面认证、直传与回退、跨协议拖放、大文件往返以及 SSH 编辑回传、冲突与断线恢复。需要本地 OpenSSH 的 `scp` 和 Python 3.12。
@@ -298,25 +300,25 @@ RTERMX_SCREENSHOT_DIR=/tmp/rtermx-screenshots cargo test -p rtermx-app --test te
 ```bash
 python3 -m venv target/storage-venv
 target/storage-venv/bin/python -m pip install -r tools/storage-test-requirements.txt
-cargo test -p rtermx-desktop --test storage_loopback -- --ignored
-cargo test -p rtermx-app --test file_workspace --test ssh_transport -- --ignored
-cargo test -p rtermx-app --test terminal_control
-RTERMX_CAPTURE_STORAGE=1 RTERMX_SCREENSHOT_DIR=/tmp/rtermx-screenshots cargo test -p rtermx-app --test text_rendering
+cargo test -p rift-desktop --test storage_loopback -- --ignored
+cargo test -p rift-app --test file_workspace --test ssh_transport -- --ignored
+cargo test -p rift-app --test terminal_control
+RIFT_CAPTURE_STORAGE=1 RIFT_SCREENSHOT_DIR=/tmp/rift-screenshots cargo test -p rift-app --test text_rendering
 ```
 
-在 macOS 上运行 `RTERMX_TEST_TRASH=1 cargo test -p rtermx-app --test file_workspace native_trash -- --ignored` 可以验证文件列表的 ⌘⌫ 快捷键。测试将随机命名的临时文件移入系统废纸篓，核对文件标识后还原，只操作测试创建的文件。
+在 macOS 上运行 `RIFT_TEST_TRASH=1 cargo test -p rift-app --test file_workspace native_trash -- --ignored` 可以验证文件列表的 ⌘⌫ 快捷键。测试将随机命名的临时文件移入系统废纸篓，核对文件标识后还原，只操作测试创建的文件。
 
-如需在 macOS 测试真实钥匙串，可运行 `RTERMX_TEST_KEYCHAIN=1 cargo test -p rtermx-desktop --lib disposable_system_vault_roundtrip -- --ignored`。该测试创建并删除一次性的测试条目。加上 `RTERMX_TEST_RELEASE_BUNDLE=1` 可让终端控制和 SSH 认证辅助进程使用默认位置的发布版程序。macOS 可将该变量设为打包脚本打印的 `.app` 绝对路径，测试指定的并行构建。运行 `python3 -B -m unittest tools.test_bundle` 可检查应用在用和验签失败时的打包行为。回环测试不能覆盖生产端的权限、网络策略和所有厂商兼容性。
+如需在 macOS 测试真实钥匙串，可运行 `RIFT_TEST_KEYCHAIN=1 cargo test -p rift-desktop --lib disposable_system_vault_roundtrip -- --ignored`。该测试创建并删除一次性的测试条目。加上 `RIFT_TEST_RELEASE_BUNDLE=1` 可让终端控制和 SSH 认证辅助进程使用默认位置的发布版程序。macOS 可将该变量设为打包脚本打印的 `.app` 绝对路径，测试指定的并行构建。运行 `python3 -B -m unittest tools.test_bundle` 可检查应用在用和验签失败时的打包行为。回环测试不能覆盖生产端的权限、网络策略和所有厂商兼容性。
 
 ## 结构
 
 ```text
 crates/
-├── rtermx-core/       # 连接模型、配置持久化、会话接口、终端网格数据
-├── rtermx-terminal/   # VT100 解析、样式与模式、历史、设备查询响应
-├── rtermx-protocols/  # 本地文件、SFTP、SMB、S3、连接探测和传输路径选择
-├── rtermx-desktop/    # PTY、OpenSSH、系统凭据、本机控制、远程编辑与应用更新
-└── rtermx-app/        # GPUI 工作区、文本输入、终端绘制与后台操作
+├── rift-core/       # 连接模型、配置持久化、会话接口、终端网格数据
+├── rift-terminal/   # VT100 解析、样式与模式、历史、设备查询响应
+├── rift-protocols/  # 本地文件、SFTP、SMB、S3、连接探测和传输路径选择
+├── rift-desktop/    # PTY、OpenSSH、系统凭据、本机控制、远程编辑与应用更新
+└── rift-app/        # GPUI 工作区、文本输入、终端绘制与后台操作
 tools/bundle.py        # 打包桌面应用
 ```
 

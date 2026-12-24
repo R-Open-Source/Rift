@@ -15,7 +15,7 @@
 使用正在运行的应用对应的可执行程序。在 macOS 上，设置页的复制按钮会生成包含完整路径的查询命令。开发目录下可以这样列出会话。
 
 ```sh
-bin="./target/release/rtermx.app/Contents/MacOS/rtermx"
+bin="./target/release/Rift.app/Contents/MacOS/rift"
 "$bin" ctl sessions
 ```
 
@@ -23,14 +23,14 @@ bin="./target/release/rtermx.app/Contents/MacOS/rtermx"
 
 | 命令 | 行为 |
 | --- | --- |
-| `rtermx ctl read 12345` | 读取最新的纯文本，默认取一个屏幕的行数 |
-| `rtermx ctl read 12345 150` | 从可用历史中取最后 150 个物理行，拼接软换行。保持用户当前的滚动位置 |
-| `rtermx ctl follow 12345` | 将订阅后的原始 PTY 字节写到标准输出，保留 ANSI、空字节和非 UTF-8 数据 |
-| `rtermx ctl events 12345` | 先输出当前屏幕状态，再逐行输出 JSON 事件。适合构建独立的终端视图 |
-| `rtermx ctl new /tmp` | 在应用内打开本地终端，返回新编号。目录可省略 |
-| `rtermx ctl send 12345 'pwd'` | 将文本与一次回车一起发给该终端 |
-| `rtermx ctl write 12345` | 从标准输入读取到 EOF，一次写入原始字节，最多 1 MiB，不追加回车 |
-| `rtermx ctl key 12345 ctrl-c` | 使用和界面相同的按键编码器，可按顺序指定多个按键。整个序列验证成功后才写入 |
+| `rift ctl read 12345` | 读取最新的纯文本，默认取一个屏幕的行数 |
+| `rift ctl read 12345 150` | 从可用历史中取最后 150 个物理行，拼接软换行。保持用户当前的滚动位置 |
+| `rift ctl follow 12345` | 将订阅后的原始 PTY 字节写到标准输出，保留 ANSI、空字节和非 UTF-8 数据 |
+| `rift ctl events 12345` | 先输出当前屏幕状态，再逐行输出 JSON 事件。适合构建独立的终端视图 |
+| `rift ctl new /tmp` | 在应用内打开本地终端，返回新编号。目录可省略 |
+| `rift ctl send 12345 'pwd'` | 将文本与一次回车一起发给该终端 |
+| `rift ctl write 12345` | 从标准输入读取到 EOF，一次写入原始字节，最多 1 MiB，不追加回车 |
+| `rift ctl key 12345 ctrl-c` | 使用和界面相同的按键编码器，可按顺序指定多个按键。整个序列验证成功后才写入 |
 
 只想填入文本时，可以先写入，再单独发送回车。
 
@@ -43,7 +43,7 @@ printf '%s' 'echo 你好' | "$bin" ctl write 12345
 
 ## 接入终端视图
 
-`rtermx_core::ShellSession` 提供 `read_text`、`subscribe_output`、`write_bytes`、`resize` 和 `close`。应用控制命令只提供上述表格列出的操作。窗口尺寸仍由本地界面控制，远程协议可以在实现尺寸协商后使用底层的 `resize` 接口。
+`rift_core::ShellSession` 提供 `read_text`、`subscribe_output`、`write_bytes`、`resize` 和 `close`。应用控制命令只提供上述表格列出的操作。窗口尺寸仍由本地界面控制，远程协议可以在实现尺寸协商后使用底层的 `resize` 接口。
 
 1. 调用 `subscribe_output` 获得 `TerminalSubscription`。`initial` 与订阅在同一次终端状态锁内取得。它包含 `sequence`、`size`、`alternate_screen` 和 `vt`。按对应行列数、主屏或备用屏初始化渲染器，再送入 `vt`。
 2. 按序处理 `recv_timeout` 提供的事件。`output` 是 PTY 的一段原始字节，单次读取不保证完整的 UTF-8 字符或转义序列。保留解析器的跨帧状态。`resized` 表示尺寸已经改变，`clear` 表示清屏，`closed` 表示流结束。

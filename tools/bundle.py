@@ -1,4 +1,4 @@
-"""Build the self-contained rtermx executable, including all file protocols."""
+"""Build the self-contained rift executable, including all file protocols."""
 import argparse
 import hashlib
 import json
@@ -16,8 +16,9 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = re.search(r'(?m)^version = "([^"]+)"', (ROOT / "Cargo.toml").read_text()).group(1)
+# Preserve macOS app identity across the rename.
 BUNDLE_ID = "io.ayasukaran.rtermx.local"
-APP_ICON = ROOT / "assets/rtermx-icon.png"
+APP_ICON = ROOT / "assets/rift-icon.png"
 # The original updater accepted exactly six paths. The icon is the seventh.
 MAC_UPDATE_FORMAT = 2
 LICENSES = {
@@ -42,12 +43,12 @@ def asset_name():
     system = {"darwin": "macos", "linux": "linux", "win32": "windows"}[sys.platform]
     machine = platform.machine().lower()
     arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(machine, machine)
-    return f"rtermx-{system}-{arch}.zip"
+    return f"rift-{system}-{arch}.zip"
 
 
 def update_asset(build, bundle=None, local_build=None):
     """Publish the archive first. A reader with stale metadata will reject it."""
-    directory = build / (".rtermx-updates" if local_build else "updates")
+    directory = build / (".rift-updates" if local_build else "updates")
     if directory.is_symlink():
         raise RuntimeError("更新包目录不能是符号链接")
     directory.mkdir(exist_ok=True)
@@ -62,7 +63,7 @@ def update_asset(build, bundle=None, local_build=None):
                     if source.is_file():
                         archive.write(source, source.relative_to(bundle.parent))
             else:
-                exe = "rtermx.exe" if sys.platform == "win32" else "rtermx"
+                exe = "rift.exe" if sys.platform == "win32" else "rift"
                 archive.write(build / exe, exe)
                 for name, source in LICENSES.items():
                     archive.write(source, f"Licenses/{name}")
@@ -86,58 +87,58 @@ def mac_destination(build):
     try:
         processes = subprocess.check_output(["/bin/ps", "-Aww", "-o", "comm="], text=True, errors="replace")
     except (OSError, subprocess.CalledProcessError):
-        return Path(tempfile.mkdtemp(prefix="rtermx-next-", dir=build)) / "rtermx.app"
-    active = {Path(p).resolve() for p in processes.splitlines() if p.endswith("/Contents/MacOS/rtermx")}
+        return Path(tempfile.mkdtemp(prefix="rift-next-", dir=build)) / "Rift.app"
+    active = {Path(p).resolve() for p in processes.splitlines() if p.endswith("/Contents/MacOS/rift")}
     parent = build
     index = 1
     while True:
-        dest = parent / "rtermx.app"
-        if (dest / "Contents/MacOS/rtermx").resolve() not in active:
+        dest = parent / "Rift.app"
+        if (dest / "Contents/MacOS/rift").resolve() not in active:
             return dest
         if parent == build:
             info = plistlib.loads((dest / "Contents/Info.plist").read_bytes())
-            if (info.get("RtermxBuildRoot") == build_root_id(build)
-                    and info.get("RtermxUpdateFormat") == MAC_UPDATE_FORMAT):
+            if (info.get("RiftBuildRoot") == build_root_id(build)
+                    and info.get("RiftUpdateFormat") == MAC_UPDATE_FORMAT):
                 return None  # The running application can update in place.
         # Preserve a live bundle whose updater cannot accept this archive.
-        parent = build / ("rtermx-next" if index == 1 else f"rtermx-next-{index}")
+        parent = build / ("rift-next" if index == 1 else f"rift-next-{index}")
         index += 1
 
 
 def package_mac(build, *, stage_update=False, release_asset=False):
-    with tempfile.TemporaryDirectory(prefix=".rtermx-build-", dir=build) as temp:
-        staged = Path(temp) / "rtermx.app"
+    with tempfile.TemporaryDirectory(prefix=".rift-build-", dir=build) as temp:
+        staged = Path(temp) / "Rift.app"
         app = staged / "Contents"
-        install(build / "rtermx", app / "MacOS" / "rtermx")
+        install(build / "rift", app / "MacOS" / "rift")
         for name, source in LICENSES.items():
             install(source, app / "Resources/Licenses" / name)
         info = dict(
-            CFBundleDisplayName="rTermX", CFBundleExecutable="rtermx",
-            CFBundleIdentifier=BUNDLE_ID, CFBundleName="rTermX",
+            CFBundleDisplayName="Rift", CFBundleExecutable="rift",
+            CFBundleIdentifier=BUNDLE_ID, CFBundleName="Rift",
             CFBundlePackageType="APPL", CFBundleShortVersionString=VERSION,
             CFBundleVersion="1", NSHighResolutionCapable=True,
         )
-        install(APP_ICON, app / "Resources/rtermx-icon.png")
-        info["CFBundleIconFile"] = "rtermx-icon.png"
-        info["RtermxUpdateFormat"] = MAC_UPDATE_FORMAT
+        install(APP_ICON, app / "Resources/rift-icon.png")
+        info["CFBundleIconFile"] = "rift-icon.png"
+        info["RiftUpdateFormat"] = MAC_UPDATE_FORMAT
         dest = None if stage_update or release_asset else mac_destination(build)
         build_id = time.time_ns() // 1000
         if not release_asset:
             root = build if dest is None else dest.parent
-            info.update(RtermxBuildRoot=build_root_id(root), RtermxBuild=build_id)
+            info.update(RiftBuildRoot=build_root_id(root), RiftBuild=build_id)
         (app / "Info.plist").write_bytes(plistlib.dumps(info))
         subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none",
                         str(staged)], check=True)
         subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict",
                         str(staged)], check=True)
         # Publish only complete, verified bundles. Never clear an arbitrary
-        # directory just because it happens to be named rtermx.app.
+        # directory just because it happens to be named Rift.app.
         if release_asset:
             return update_asset(build, staged)
         if dest is None:
             archive = update_asset(build, staged, build_id)
-            print(f"本地更新已准备好，请在 rtermx 设置中更新。{archive}", file=sys.stderr)
-            return build / "rtermx.app"
+            print(f"本地更新已准备好，请在 Rift 设置中更新。{archive}", file=sys.stderr)
+            return build / "Rift.app"
         dest.parent.mkdir(parents=True, exist_ok=True)
         previous = Path(temp) / "previous.app"
         if dest.exists():
@@ -169,7 +170,7 @@ if __name__ == "__main__":
     if args.update_asset and not args.release:
         parser.error("发布更新包请同时使用 --release")
     if not args.skip_build:
-        cmd = ["cargo", "build", "--locked", "-p", "rtermx-app", "--bin", "rtermx"]
+        cmd = ["cargo", "build", "--locked", "-p", "rift-app", "--bin", "rift"]
         if args.release:
             cmd.append("--release")
         subprocess.run(cmd, cwd=ROOT, check=True)

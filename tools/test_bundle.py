@@ -14,11 +14,11 @@ from tools import bundle
 
 class MacBundleTests(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory(prefix="rtermx build ")
+        temp = tempfile.TemporaryDirectory(prefix="rift build ")
         self.addCleanup(temp.cleanup)
         self.build = Path(temp.name)
-        self.primary = self.build / "rtermx.app"
-        (self.build / "rtermx").write_bytes(b"app")
+        self.primary = self.build / "Rift.app"
+        (self.build / "rift").write_bytes(b"app")
 
     @patch("tools.bundle.subprocess.run")
     @patch("tools.bundle.subprocess.check_output")
@@ -28,11 +28,11 @@ class MacBundleTests(unittest.TestCase):
         self.assertEqual(first, self.primary)
         info = first / "Contents/Info.plist"
         legacy = plistlib.loads(info.read_bytes())
-        del legacy["RtermxBuildRoot"]
+        del legacy["RiftBuildRoot"]
         info.write_bytes(plistlib.dumps(legacy))
-        main = "Contents/MacOS/rtermx"
+        main = "Contents/MacOS/rift"
         processes.return_value = f"{first / main}\n"
-        (self.build / "rtermx").write_bytes(b"new app")
+        (self.build / "rift").write_bytes(b"new app")
         second = bundle.package_mac(self.build)
         self.assertNotEqual(second, first)
         self.assertEqual((first / main).read_bytes(), b"app")
@@ -52,20 +52,20 @@ class MacBundleTests(unittest.TestCase):
         (self.build / "rtermx-plugin-s3").write_bytes(b"obsolete")
         app = bundle.package_mac(self.build)
         files = {str(p.relative_to(app)) for p in app.rglob("*") if p.is_file()}
-        self.assertEqual(files, {"Contents/MacOS/rtermx", "Contents/Info.plist",
-                                 "Contents/Resources/rtermx-icon.png",
+        self.assertEqual(files, {"Contents/MacOS/rift", "Contents/Info.plist",
+                                 "Contents/Resources/rift-icon.png",
                                  *(f"Contents/Resources/Licenses/{name}" for name in bundle.LICENSES)})
 
     @patch("tools.bundle.subprocess.run")
     @patch("tools.bundle.subprocess.check_output", return_value="")
     def test_failed_verification_leaves_last_app_untouched(self, _processes, commands):
         bundle.package_mac(self.build)
-        (self.build / "rtermx").write_bytes(b"unverified app")
+        (self.build / "rift").write_bytes(b"unverified app")
         commands.side_effect = [None, subprocess.CalledProcessError(1, "codesign")]
         with self.assertRaises(subprocess.CalledProcessError):
             bundle.package_mac(self.build)
-        self.assertEqual((self.primary / "Contents/MacOS/rtermx").read_bytes(), b"app")
-        self.assertFalse(list(self.build.glob(".rtermx-build-*")))
+        self.assertEqual((self.primary / "Contents/MacOS/rift").read_bytes(), b"app")
+        self.assertFalse(list(self.build.glob(".rift-build-*")))
 
     @patch("tools.bundle.subprocess.run")
     @patch("tools.bundle.subprocess.check_output")
@@ -74,48 +74,54 @@ class MacBundleTests(unittest.TestCase):
         current = bundle.package_mac(self.build)
         path = current / "Contents/Info.plist"
         legacy = plistlib.loads(path.read_bytes())
-        del legacy["RtermxUpdateFormat"]
+        del legacy["RiftUpdateFormat"]
         path.write_bytes(plistlib.dumps(legacy))
-        exe = current / "Contents/MacOS/rtermx"
+        exe = current / "Contents/MacOS/rift"
         processes.return_value = f"{exe}\n"
-        (self.build / "rtermx").write_bytes(b"next")
+        (self.build / "rift").write_bytes(b"next")
         latest = bundle.package_mac(self.build)
-        self.assertEqual(latest, self.build / "rtermx-next/rtermx.app")
+        self.assertEqual(latest, self.build / "rift-next/Rift.app")
         self.assertEqual(exe.read_bytes(), b"app")
-        self.assertFalse((self.build / ".rtermx-updates").exists())
+        self.assertFalse((self.build / ".rift-updates").exists())
         info = plistlib.loads((latest / "Contents/Info.plist").read_bytes())
-        self.assertEqual(info["RtermxBuildRoot"], bundle.build_root_id(latest.parent))
-        self.assertEqual(info["RtermxUpdateFormat"], bundle.MAC_UPDATE_FORMAT)
-        self.assertEqual((latest / "Contents/MacOS/rtermx").read_bytes(), b"next")
+        self.assertEqual(info["RiftBuildRoot"], bundle.build_root_id(latest.parent))
+        self.assertEqual(info["RiftUpdateFormat"], bundle.MAC_UPDATE_FORMAT)
+        self.assertEqual((latest / "Contents/MacOS/rift").read_bytes(), b"next")
 
     @patch("tools.bundle.subprocess.run")
     @patch("tools.bundle.subprocess.check_output")
     def test_running_app_gets_verified_in_place_update(self, processes, _commands):
         processes.return_value = ""
         first = bundle.package_mac(self.build)
-        exe = first / "Contents/MacOS/rtermx"
+        exe = first / "Contents/MacOS/rift"
         processes.return_value = f"{exe}\n"
-        (self.build / "rtermx").write_bytes(b"new app")
+        (self.build / "rift").write_bytes(b"new app")
         self.assertEqual(bundle.package_mac(self.build), first)
         self.assertEqual(exe.read_bytes(), b"app")
-        self.assertFalse(list(self.build.glob("rtermx-next*")))
-        folder = self.build / ".rtermx-updates"
+        self.assertFalse(list(self.build.glob("rift-next*")))
+        folder = self.build / ".rift-updates"
         data = json.loads((folder / "latest.json").read_text())
         asset = folder / bundle.asset_name()
         self.assertEqual(data["size"], asset.stat().st_size)
         self.assertEqual(data["sha256"], hashlib.sha256(asset.read_bytes()).hexdigest())
         with zipfile.ZipFile(asset) as archive:
-            self.assertEqual(archive.read("rtermx.app/Contents/MacOS/rtermx"), b"new app")
-            info = plistlib.loads(archive.read("rtermx.app/Contents/Info.plist"))
-            self.assertEqual(info["RtermxBuild"], data["build"])
-            self.assertEqual(info["RtermxBuildRoot"], bundle.build_root_id(self.build))
+            self.assertEqual(archive.read("Rift.app/Contents/MacOS/rift"), b"new app")
+            info = plistlib.loads(archive.read("Rift.app/Contents/Info.plist"))
+            self.assertEqual(info["RiftBuild"], data["build"])
+            self.assertEqual(info["RiftBuildRoot"], bundle.build_root_id(self.build))
 
     @patch("tools.bundle.subprocess.run")
     def test_distributed_asset_has_no_local_update_channel(self, _commands):
         dest = bundle.package_mac(self.build, release_asset=True)
         with zipfile.ZipFile(dest) as archive:
-            info = plistlib.loads(archive.read("rtermx.app/Contents/Info.plist"))
-            self.assertNotIn("RtermxBuildRoot", info)
+            info = plistlib.loads(archive.read("Rift.app/Contents/Info.plist"))
+            self.assertEqual(info["CFBundleDisplayName"], "Rift")
+            self.assertEqual(info["CFBundleName"], "Rift")
+            self.assertEqual(info["CFBundleExecutable"], "rift")
+            self.assertEqual(info["CFBundleIdentifier"], "io.ayasukaran.rtermx.local")
+            self.assertIn("Rift.app/Contents/MacOS/rift", archive.namelist())
+            self.assertTrue(dest.name.startswith("rift-"))
+            self.assertNotIn("RiftBuildRoot", info)
             self.assertEqual(info["CFBundleShortVersionString"], bundle.VERSION)
         self.assertFalse(self.primary.exists())
         data = json.loads(dest.with_suffix(".json").read_text())

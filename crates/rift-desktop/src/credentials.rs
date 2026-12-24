@@ -1,0 +1,461 @@
+//! Connection credentials live in the operating system's secret store. Neither
+//! the keychain item name nor the profile file contains a password or access ID.
+use rift_core::{ConnectionConfig, ConnectionProfile, SessionAuth, SshAuth};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+use zeroize::{Zeroize, Zeroizing};
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+// Keep the existing service identifier so saved logins survive the product rename.
+const SERVICE: &str = "io.ayasukaran.rtermx.connections.v1";
+pub const STORE_NAME: &str = if cfg!(target_os = "macos") {
+    "macOS 钥匙串"
+} else if cfg!(windows) {
+    "Windows 凭据管理器"
+} else {
+    "系统密钥环"
+};
+
+/// The profile id distinguishes accounts in two otherwise identical bookmarks.
+/// Repointing a saved connection must never disclose its credentials to a new server.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct LoginKey(String);
+impl LoginKey {
+    pub fn for_profile(p: &ConnectionProfile) -> Option<Self> {
+        let identity = match &p.config {
+            ConnectionConfig::LocalTerminal(_) => return None,
+            ConnectionConfig::Ssh(c) => {
+                // Preserve the old credential key for direct and manually entered jumps.
+                let jump = c.jump_profile_id.as_ref().map_or_else(
+                    || serde_json::json!(c.jump_host),
+                    |id| serde_json::json!(["profile", id]),
+                );
+                serde_json::json!(["ssh", c.host, c.port, c.username, jump, c.auth])
+            }
+            ConnectionConfig::Sftp(c) => {
+                serde_json::json!(["sftp", c.host, c.port, c.username, c.auth])
+            }
+            ConnectionConfig::Smb(c) => {
+                serde_json::json!(["smb", c.host, c.port, c.domain, c.username, c.share])
+            }
+            ConnectionConfig::S3(c) => serde_json::json!([
+                "s3",
+                c.endpoint,
+                c.use_tls,
+                c.region,
+                c.bucket,
+                c.force_path_style
+            ]),
+        };
+        let digest = Sha256::digest(serde_json::to_vec(&(&p.id, identity)).ok()?);
+        Some(Self(format!("{digest:x}")))
+    }
+
+    pub fn ssh_password(p: &ConnectionProfile) -> Option<Self> {
+        matches!(p.config, ConnectionConfig::Ssh(_))
+            .then(|| Self::for_ssh_prompt(p, "password"))
+            .flatten()
+    }
+
+    pub fn ssh_passphrase(p: &ConnectionProfile) -> Option<Self> {
+        matches!(p.config, ConnectionConfig::Ssh(_))
+            .then(|| Self::for_ssh_prompt(p, "key"))
+            .flatten()
+    }
+
+    pub fn for_identity(identity: &rift_core::LoginIdentity) -> Self {
+        // Preserve all existing SSH identity keys. Never interpret an object
+        // storage key as a password after a metadata change.
+        match identity.protocol {
+            rift_core::ProtocolKind::Ssh => Self::identity(&identity.id),
+            kind => Self(format!(
+                "{}-{}",
+                kind.scheme(),
+                Self::identity(&identity.id).0
+            )),
+        }
+    }
+
+    pub fn identity(id: &str) -> Self {
+        Self(format!("identity-{:x}", Sha256::digest(id.as_bytes())))
+    }
+
+    /// The password and key passphrase are distinct even when the login uses
+    /// an implicit identity file discovered by OpenSSH.
+    pub(crate) fn for_ssh_prompt(p: &ConnectionProfile, kind: &str) -> Option<Self> {
+        let mut key = Self::for_profile(p)?;
+        if kind == "key"
+            && let ConnectionConfig::Ssh(cfg) = &p.config
+            && !matches!(cfg.auth, SshAuth::PrivateKey { .. })
+        {
+            return None;
+        }
+        key.0.push_str(kind);
+        Some(key)
+    }
+}
+
+/// An opaque credential for explicit copies and transactional rollback.
+/// Only the vault can decode or persist its contents.
+pub struct StoredLogin(Login);
+
+impl StoredLogin {
+    pub fn new(username: &str, password: &str, token: &str) -> Result<Self, String> {
+        if password.is_empty()
+            || [username, password, token]
+                .iter()
+                .any(|s| s.contains(['\0', '\n', '\r']))
+        {
+            return Err("凭据不能为空或包含换行".into());
+        }
+        Ok(Self(Login {
+            username: username.to_owned(),
+            password: password.to_owned(),
+            token: token.to_owned(),
+        }))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Login {
+    username: String,
+    password: String,
+    token: String,
+}
+impl Drop for Login {
+    fn drop(&mut self) {
+        self.username.zeroize();
+        self.password.zeroize();
+        self.token.zeroize();
+    }
+}
+
+enum Backend {
+    System,
+    /// For the app's explicit in-memory/test constructor only. Never a fallback
+    /// for a locked or unavailable OS credential store.
+    Memory(HashMap<String, Zeroizing<Vec<u8>>>),
+}
+#[derive(Clone)]
+pub struct CredentialVault(Arc<Mutex<Backend>>);
+
+impl CredentialVault {
+    pub fn system() -> Self {
+        Self(Arc::new(Mutex::new(Backend::System)))
+    }
+    pub fn in_memory() -> Self {
+        Self(Arc::new(Mutex::new(Backend::Memory(HashMap::new()))))
+    }
+    pub fn stored_login(&self, key: &LoginKey) -> Result<Option<StoredLogin>, String> {
+        let guard = self.0.lock().map_err(|_| "凭据存储不可用".to_owned())?;
+        let value = match &*guard {
+            Backend::Memory(map) => map.get(&key.0).cloned(),
+            Backend::System => os::read(key)?,
+        };
+        let Some(bytes) = value else { return Ok(None) };
+        serde_json::from_slice(&bytes)
+            .map(|login| Some(StoredLogin(login)))
+            .map_err(|_| "无法解析保存的登录信息".to_owned())
+    }
+
+    pub fn load(&self, key: &LoginKey) -> Result<Option<SessionAuth>, String> {
+        let Some(StoredLogin(mut login)) = self.stored_login(key)? else {
+            return Ok(None);
+        };
+        Ok(Some(SessionAuth {
+            username: std::mem::take(&mut login.username),
+            password: std::mem::take(&mut login.password),
+            token: std::mem::take(&mut login.token),
+            ..Default::default()
+        }))
+    }
+
+    pub fn save(&self, key: &LoginKey, auth: &SessionAuth) -> Result<(), String> {
+        if auth.password.is_empty() {
+            return Err("无法保存空凭据".into());
+        }
+        self.save_login(
+            key,
+            &StoredLogin(Login {
+                username: auth.username.clone(),
+                password: auth.password.clone(),
+                token: auth.token.clone(),
+            }),
+        )
+    }
+
+    pub fn save_login(&self, key: &LoginKey, login: &StoredLogin) -> Result<(), String> {
+        let bytes = Zeroizing::new(
+            serde_json::to_vec(&login.0).map_err(|_| "无法编码认证信息".to_owned())?,
+        );
+        let mut guard = self.0.lock().map_err(|_| "凭据存储不可用".to_owned())?;
+        match &mut *guard {
+            Backend::Memory(map) => {
+                map.insert(key.0.clone(), bytes);
+                Ok(())
+            }
+            Backend::System => os::write(key, &bytes),
+        }
+    }
+
+    /// Password-only operations for the SSH editor, without exposing saved
+    /// secrets to the text controls or the serializable form.
+    pub fn read_password(&self, key: &LoginKey) -> Result<Option<Zeroizing<String>>, String> {
+        Ok(self
+            .stored_login(key)?
+            .map(|mut record| Zeroizing::new(std::mem::take(&mut record.0.password))))
+    }
+
+    pub fn set_password(&self, key: &LoginKey, password: &str) -> Result<(), String> {
+        if password.is_empty() || password.contains(['\0', '\n', '\r']) {
+            return Err("登录密码不能为空或包含换行".into());
+        }
+        self.save_login(key, &StoredLogin::new("", password, "")?)
+    }
+
+    pub fn forget(&self, key: &LoginKey) -> Result<(), String> {
+        let mut guard = self.0.lock().map_err(|_| "凭据存储不可用".to_owned())?;
+        match &mut *guard {
+            Backend::Memory(map) => {
+                map.remove(&key.0);
+                Ok(())
+            }
+            Backend::System => os::delete(key),
+        }
+    }
+
+    /// Listing cards needs only an availability flag, even for a password plus a key.
+    pub fn contains_profile(&self, p: &ConnectionProfile) -> Result<bool, String> {
+        let keys = if p.kind() == rift_core::ProtocolKind::Ssh {
+            vec![LoginKey::ssh_password(p), LoginKey::ssh_passphrase(p)]
+        } else {
+            vec![LoginKey::for_profile(p)]
+        };
+        let guard = self.0.lock().map_err(|_| "凭据存储不可用".to_owned())?;
+        for key in keys.into_iter().flatten() {
+            let found = match &*guard {
+                Backend::Memory(map) => map.contains_key(&key.0),
+                Backend::System => os::contains(&key)?,
+            };
+            if found {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn forget_profile(&self, p: &ConnectionProfile) -> Result<(), String> {
+        if let Some(key) = LoginKey::for_profile(p) {
+            self.forget(&key)?;
+        }
+        if matches!(p.config, ConnectionConfig::Ssh(_)) {
+            for kind in ["key", "password"] {
+                if let Some(key) = LoginKey::for_ssh_prompt(p, kind) {
+                    self.forget(&key)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+mod os {
+    use super::*;
+    use keyring::{Entry, Error};
+    fn problem(error: Error) -> String {
+        // Surface OS status only. A keyring error's debug/display payload
+        // can contain private attributes or raw credential bytes.
+        #[cfg(target_os = "macos")]
+        if let Error::PlatformFailure(cause) | Error::NoStorageAccess(cause) = &error
+            && let Some(status) = cause.downcast_ref::<security_framework::base::Error>()
+        {
+            return match status.code() {
+                -67034 => "磁盘上的应用已更新。请重新打开新版 Rift 后再连接".into(),
+                -128 => "已取消钥匙串授权。重新连接可再次请求访问".into(),
+                -25308 => "macOS 暂不允许弹出钥匙串授权。请解锁屏幕并在前台重新连接".into(),
+                -25293 => "未获钥匙串访问权限。请重新连接并在系统提示中授权".into(),
+                code => format!("无法访问 macOS 钥匙串（系统错误 {code}），请检查解锁状态和权限"),
+            };
+        }
+        let _ = error;
+        format!("无法访问{STORE_NAME}，请检查解锁状态和访问权限")
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    #[test]
+    fn keychain_advice_distinguishes_replaced_apps_from_denied_prompts() {
+        for (code, hint) in [
+            (-67034, "新版"),
+            (-128, "取消"),
+            (-25308, "前台"),
+            (-25293, "权限"),
+            (-25291, "-25291"),
+        ] {
+            let reason = security_framework::base::Error::from_code(code);
+            assert!(problem(keyring::macos::decode_error(reason)).contains(hint));
+        }
+        let private = b"private-value".to_vec();
+        assert!(!problem(Error::BadEncoding(private)).contains("private-value"));
+    }
+    fn item(key: &LoginKey) -> Result<Entry, String> {
+        Entry::new(SERVICE, &key.0).map_err(problem)
+    }
+
+    // The macOS keyring backend implements get_attributes by reading the
+    // secret. Query only metadata in the same user keychain instead. A list
+    // refresh must not request password access for every connection.
+    #[cfg(target_os = "macos")]
+    pub(super) fn contains(key: &LoginKey) -> Result<bool, String> {
+        use security_framework::item::{ItemClass, ItemSearchOptions};
+        use security_framework::os::macos::keychain::{SecKeychain, SecPreferencesDomain};
+        let user = SecKeychain::default_for_domain(SecPreferencesDomain::User)
+            .map_err(|e| problem(keyring::macos::decode_error(e)))?;
+        match ItemSearchOptions::new()
+            .keychains(&[user])
+            .class(ItemClass::generic_password())
+            .service(SERVICE)
+            .account(&key.0)
+            .load_attributes(true)
+            .load_data(false)
+            .search()
+            .map_err(keyring::macos::decode_error)
+        {
+            Ok(items) => Ok(!items.is_empty()),
+            Err(Error::NoEntry) => Ok(false),
+            Err(e) => Err(problem(e)),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    pub(super) fn contains(key: &LoginKey) -> Result<bool, String> {
+        match item(key)?.get_attributes() {
+            Ok(_) => Ok(true),
+            Err(Error::NoEntry) => Ok(false),
+            Err(e) => Err(problem(e)),
+        }
+    }
+
+    pub(super) fn read(key: &LoginKey) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+        match item(key)?.get_secret() {
+            Ok(data) => Ok(Some(Zeroizing::new(data))),
+            Err(Error::NoEntry) => Ok(None),
+            Err(e) => Err(problem(e)),
+        }
+    }
+    pub(super) fn write(key: &LoginKey, data: &[u8]) -> Result<(), String> {
+        item(key)?.set_secret(data).map_err(problem)
+    }
+    pub(super) fn delete(key: &LoginKey) -> Result<(), String> {
+        match item(key)?.delete_credential() {
+            Ok(()) | Err(Error::NoEntry) => Ok(()),
+            Err(e) => Err(problem(e)),
+        }
+    }
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+mod os {
+    use super::*;
+    pub(super) fn contains(_: &LoginKey) -> Result<bool, String> {
+        Err("平台暂不支持系统凭据存储".into())
+    }
+    pub(super) fn read(_: &LoginKey) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+        Err("平台暂不支持系统凭据存储".into())
+    }
+    pub(super) fn write(_: &LoginKey, _: &[u8]) -> Result<(), String> {
+        Err("平台暂不支持系统凭据存储".into())
+    }
+    pub(super) fn delete(_: &LoginKey) -> Result<(), String> {
+        Err("平台暂不支持系统凭据存储".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rift_core::parse_quick_uri;
+    #[test]
+    fn scoped_credentials_do_not_follow_endpoint_changes_or_serialize_trust() {
+        let vault = CredentialVault::in_memory();
+        let mut p = parse_quick_uri("s3://bucket/dir?endpoint=https://s3.example.net").unwrap();
+        let key = LoginKey::for_profile(&p).unwrap();
+        let auth = SessionAuth {
+            username: "only-in-vault".into(),
+            password: "secret".into(),
+            token: "short-term".into(),
+            trusted_fingerprint: "never-trust-on-load".into(),
+            ..Default::default()
+        };
+        vault.save(&key, &auth).unwrap();
+        p.name = "renamed".into();
+        let saved = vault
+            .load(&LoginKey::for_profile(&p).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.username, auth.username);
+        assert_eq!(saved.password, auth.password);
+        assert_eq!(saved.token, auth.token);
+        assert!(saved.trusted_fingerprint.is_empty());
+        if let ConnectionConfig::S3(c) = &mut p.config {
+            c.endpoint = Some("https://other.example.net".into());
+        }
+        assert!(
+            vault
+                .load(&LoginKey::for_profile(&p).unwrap())
+                .unwrap()
+                .is_none()
+        );
+        vault.forget(&key).unwrap();
+        assert!(vault.load(&key).unwrap().is_none());
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+#[ignore = "enable RIFT_TEST_KEYCHAIN to use a disposable macOS Keychain item"]
+fn disposable_system_vault_roundtrip() {
+    if std::env::var_os("RIFT_TEST_KEYCHAIN").is_none() {
+        return;
+    }
+    struct Cleanup(LoginKey);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = CredentialVault::system().forget(&self.0);
+        }
+    }
+    let seed = tempfile::tempdir().unwrap();
+    let mut p = rift_core::parse_quick_uri("s3://rift-vault-test?endpoint=https://storage.invalid")
+        .unwrap();
+    p.id = format!(
+        "smoke-{}",
+        seed.path().file_name().unwrap().to_string_lossy()
+    );
+    let key = LoginKey::for_profile(&p).unwrap();
+    let first = CredentialVault::system();
+    assert!(!first.contains_profile(&p).unwrap());
+    assert!(first.load(&key).unwrap().is_none());
+    let _cleanup = Cleanup(key.clone());
+    let auth = SessionAuth {
+        username: "fixture-access-id".into(),
+        password: "fixture-secret".into(),
+        token: "fixture-session".into(),
+        ..Default::default()
+    };
+    first.save(&key, &auth).unwrap();
+    drop(first);
+    let other = CredentialVault::system();
+    let saved = other.load(&key).unwrap().unwrap();
+    assert!(
+        saved.username == auth.username
+            && saved.password == auth.password
+            && saved.token == auth.token
+    );
+    assert!(other.contains_profile(&p).unwrap());
+    other.forget_profile(&p).unwrap();
+    assert!(!other.contains_profile(&p).unwrap());
+    assert!(other.load(&key).unwrap().is_none());
+}

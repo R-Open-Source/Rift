@@ -146,7 +146,7 @@ def copy_chunk(conn_id, server, request):
         return smb2.SMB2Error(), smbserver.STATUS_INVALID_PARAMETER
     source = state["OpenedFiles"][state["copy_keys"][key]]
     target = state["OpenedFiles"][request["FileID"].getData()]
-    if not Path(target["FileName"]).name.startswith(".rtermx-"):
+    if not Path(target["FileName"]).name.startswith(".rift-"):
         return smb2.SMB2Error(), smbserver.STATUS_INVALID_PARAMETER
     written = 0
     for i in range(count):
@@ -187,7 +187,7 @@ async def run(base):
         (root / "src").mkdir()
         (root / "dst").mkdir()
         (root / "src/hello 中文.txt").write_bytes(b"direct file\n")
-        if os.environ.get("RTERMX_FIXTURE_EXAMPLES") == "1":
+        if os.environ.get("RIFT_FIXTURE_EXAMPLES") == "1":
             for folder in ("src", "dst"):
                 for sub in ("backups", "config", "data", "logs", "releases", "scripts", ".cache"):
                     (root / folder / sub).mkdir()
@@ -210,7 +210,7 @@ async def run(base):
                         line = await process.stdin.readline()
                         if not line or line.strip() == "exit":
                             break
-                        if line.strip() == "ll-demo" and os.environ.get("RTERMX_FIXTURE_EXAMPLES") == "1":
+                        if line.strip() == "ll-demo" and os.environ.get("RIFT_FIXTURE_EXAMPLES") == "1":
                             process.stdout.write("\x1b[2J\x1b[H\x1b]7;file://fixture/src\x07"
                                 "\x1b[36mfixture@build\x1b[0m  \x1b[35m/src\x1b[0m  $ ll\n")
                             for path in sorted((root / "src").iterdir(), key=lambda f: (not f.is_dir(), f.name)):
@@ -231,7 +231,7 @@ async def run(base):
                                 "\x1b[36mfixture\x1b[0m  \x1b[35m/src\x1b[0m  $ ll\n"
                                 "total 12\n"
                                 "-rw-r--r-- 1 fixture staff 12 Dec 16 18:14 \x1b[31mhello 中文.txt\x1b[0m\n")
-                        if line.strip() == "rtermx-capture":
+                        if line.strip() == "rift-capture":
                             process.stdout.write("\x1b[32mSSH_IO_OK\x1b[0m\n")
                     except asyncssh.TerminalSizeChanged:
                         # Resize is a notification to a shell, not end-of-input.
@@ -254,9 +254,9 @@ async def run(base):
                     raise ValueError("unknown fixture port")
                 src, dst = argv[argv.index("--")+1:argv.index("--")+3]
                 remote = f"{LOGIN}@{LOCAL}:"
-                if src in ("/src/hello 中文.txt", "/src/move-direct.txt") and dst.startswith(remote + "/dst/.rtermx-"):
+                if src in ("/src/hello 中文.txt", "/src/move-direct.txt") and dst.startswith(remote + "/dst/.rift-"):
                     src = str(root / src[1:])
-                elif src == remote + "/src/hello 中文.txt" and dst.startswith("/dst/.rtermx-"):
+                elif src == remote + "/src/hello 中文.txt" and dst.startswith("/dst/.rift-"):
                     dst = str(root / dst[1:])
                 else:
                     raise ValueError("invalid fixture copy")
@@ -267,7 +267,7 @@ async def run(base):
                 proc = await asyncio.create_subprocess_exec(
                     "scp", "-s", "-B", "-F", "/dev/null", "-i", str(key),
                     "-o", "IdentityAgent=none", "-o", "StrictHostKeyChecking=yes",
-                    "-o", "HostKeyAlias=rtermx-peer", "-o", f"UserKnownHostsFile={pins}",
+                    "-o", "HostKeyAlias=rift-peer", "-o", f"UserKnownHostsFile={pins}",
                     "-o", "GlobalKnownHostsFile=/dev/null", "-P", str(port), "--",
                     src, dst, stdin=asyncio.subprocess.DEVNULL,
                 )
@@ -311,7 +311,7 @@ async def run(base):
                        aws_access_key_id="fixture", aws_secret_access_key=PASSWORD)
     for bucket in ("demo-one", "demo-two"):
         aws.create_bucket(Bucket=bucket)
-    if os.environ.get("RTERMX_FIXTURE_EXAMPLES") == "1":
+    if os.environ.get("RIFT_FIXTURE_EXAMPLES") == "1":
         for object_key in ("builds/latest.json", "logs/deploy.log", "releases/2026-12/manifest.json",
                            "report-2026-12.csv", "工作记录.md", "build-1.12.tar.gz", "服务配置.json",
                            "build-1.13.tar.gz", "checksums.txt", "dashboard.png"):
@@ -332,5 +332,5 @@ async def run(base):
 
 if __name__ == "__main__":
     os.umask(0o077)
-    with tempfile.TemporaryDirectory(prefix="rtermx-fixtures-") as directory:
+    with tempfile.TemporaryDirectory(prefix="rift-fixtures-") as directory:
         asyncio.run(run(Path(directory)))

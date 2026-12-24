@@ -1,0 +1,48 @@
+[package]
+name = "rift-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "rift"
+path = "src/main.rs"
+
+[[test]]
+name = "text_rendering"
+path = "tests/text_rendering.rs"
+harness = false
+
+[dependencies]
+chrono.workspace = true
+regex = "1"
+percent-encoding = "2.3"
+sysinfo = {version="0.37.2", default-features=false, features=["system"]}
+gpui.workspace = true
+gpui_platform.workspace = true
+rift-core.workspace = true
+rift-desktop.workspace = true
+rift-protocols.workspace = true
+rift-terminal.workspace = true
+unicode-width.workspace = true
+unicode-segmentation = "1.12"
+tempfile = "3"
+sha2.workspace = true
+ttf-parser = "0.25"
+uuid.workspace = true
+zeroize = "1.9"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWorkspace", "NSAccessibility"] }
+
+[dev-dependencies]
+serde.workspace = true
+serde_json.workspace = true
+gpui = { workspace = true, features = ["test-support"] }
+gpui_platform = { workspace = true, features = ["test-support"] }
+
+[lints]
+workspace = true

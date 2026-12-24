@@ -6091,7 +6091,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rtermx-app"
+name = "rift-app"
 version = "0.1.0"
 dependencies = [
  "chrono",
@@ -6100,10 +6100,10 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "percent-encoding",
  "regex",
- "rtermx-core",
- "rtermx-desktop",
- "rtermx-protocols",
- "rtermx-terminal",
+ "rift-core",
+ "rift-desktop",
+ "rift-protocols",
+ "rift-terminal",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -6117,7 +6117,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rtermx-core"
+name = "rift-core"
 version = "0.1.0"
 dependencies = [
  "directories",
@@ -6127,7 +6127,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rtermx-desktop"
+name = "rift-desktop"
 version = "0.1.0"
 dependencies = [
  "block2 0.6.2",
@@ -6138,9 +6138,9 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "portable-pty",
  "reqwest",
- "rtermx-core",
- "rtermx-protocols",
- "rtermx-terminal",
+ "rift-core",
+ "rift-protocols",
+ "rift-terminal",
  "rustix",
  "same-file",
  "security-framework 3.7.0",
@@ -6157,7 +6157,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rtermx-protocols"
+name = "rift-protocols"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
@@ -6166,7 +6166,7 @@ dependencies = [
  "directories",
  "futures-util",
  "libc",
- "rtermx-core",
+ "rift-core",
  "russh-sftp",
  "rust-s3",
  "rustix",
@@ -6179,11 +6179,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "rtermx-terminal"
+name = "rift-terminal"
 version = "0.1.0"
 dependencies = [
  "percent-encoding",
- "rtermx-core",
+ "rift-core",
  "thiserror 2.0.21",
  "vt100",
 ]

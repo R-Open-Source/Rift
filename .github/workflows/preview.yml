@@ -1,0 +1,57 @@
+name: Build preview packages
+on: workflow_dispatch
+
+# Only the maintainer publishes a release after reviewing the files.
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Rift (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 70
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, windows-2025, macos-15, macos-15-intel]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install native Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libfontconfig-dev libfreetype-dev \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libvulkan-dev libasound2-dev
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Select stable Rust
+        run: rustup update stable --no-self-update
+      - name: Build the standalone application and its update manifest
+        run: python tools/bundle.py --release --update-asset
+      - name: Verify the update archive
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import hashlib, json, zipfile
+          root = Path("target/release/updates")
+          archive, = root.glob("rift-*.zip")
+          meta = json.loads(archive.with_suffix(".json").read_bytes())
+          if (meta["asset"] != archive.name or meta["size"] != archive.stat().st_size
+                  or meta["sha256"] != hashlib.sha256(archive.read_bytes()).hexdigest()):
+              raise SystemExit("The update manifest does not match the package")
+          with zipfile.ZipFile(archive) as contents:
+              if contents.testzip() is not None:
+                  raise SystemExit("Damaged update archive")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rift-${{ matrix.runner }}
+          path: target/release/updates/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3

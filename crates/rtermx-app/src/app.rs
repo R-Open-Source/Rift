@@ -1157,7 +1157,7 @@ impl RtermxApp {
                     .picked
                     .as_ref()
                     .map(|(pick, _)| pick.clipboard_text())
-                    .or_else(|| self.terminal_view_state.borrow().selected_text());
+                    .or_else(|| self.terminal_view_state.borrow().clipboard_text(session));
                 if let Some(text) = text {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
                 }
@@ -1573,16 +1573,7 @@ impl RtermxApp {
                     this.begin_terminal_selection(event, None, window, cx);
                 }),
             )
-            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
-                if event.pressed_button == Some(MouseButton::Left)
-                    && this
-                        .terminal_view_state
-                        .borrow_mut()
-                        .extend_selection(event.position)
-                {
-                    cx.notify();
-                }
-            }))
+            .child(self.terminal_selection_events(cx))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, event: &gpui::MouseUpEvent, _, cx| {
@@ -1594,18 +1585,7 @@ impl RtermxApp {
                 cx.listener(|this, _, _, cx| this.finish_terminal_selection(false, cx)),
             )
             .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
-                let lines = this
-                    .terminal_view_state
-                    .borrow_mut()
-                    .scroll_lines(event.delta);
-                if lines != 0
-                    && let Some(tab) = this.active_tab()
-                    && let TabKind::LocalTerminal { session, .. } = &tab.kind
-                {
-                    session.scroll(lines);
-                    cx.notify();
-                    cx.stop_propagation();
-                }
+                this.scroll_terminal_wheel(event, cx);
             }))
             .child(
                 div()

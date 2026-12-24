@@ -90,6 +90,7 @@ pub(super) struct FileUi {
     pending_send: Option<send::PendingSend>,
     pub(super) picked: Option<(TerminalPick, bool)>,
     selection_drag: Option<terminal_gestures::SelectionDrag>,
+    selection_scroll: Option<gpui::Task<()>>,
     pub(super) intent: TerminalIntent,
     opening: Option<Arc<AtomicBool>>,
     // The system viewer may read these copies after the originating tab closes.

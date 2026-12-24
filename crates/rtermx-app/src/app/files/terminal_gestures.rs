@@ -238,8 +238,12 @@ impl RtermxApp {
     }
 
     pub(in crate::app) fn cancel_terminal_gesture(&mut self) -> bool {
+        self.file_ui.selection_scroll = None;
         let opening = self.file_ui.cancel_open();
         let dragging = self.file_ui.selection_drag.take().is_some();
+        if dragging {
+            self.terminal_view_state.borrow_mut().clear_selection();
+        }
         if opening {
             self.status_message.clear();
         }
@@ -282,11 +286,108 @@ impl RtermxApp {
         cx.notify();
     }
 
+    // A drag can leave the viewport over the title bar or the file panel.
+    // Keep tracking only the press that actually began in this terminal.
+    pub(in crate::app) fn terminal_selection_events(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let moving = cx.listener(|app, e: &gpui::MouseMoveEvent, _, cx| {
+            if app.file_ui.selection_drag.is_none() {
+                return;
+            }
+            if !e.dragging() {
+                app.cancel_terminal_gesture();
+                cx.notify();
+                return;
+            }
+            app.extend_terminal_selection(e.position, cx);
+            cx.stop_propagation();
+        });
+        gpui::canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, window, cx| {
+                    if phase == gpui::DispatchPhase::Capture {
+                        moving(event, window, cx);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    fn extend_terminal_selection(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let mut view = self.terminal_view_state.borrow_mut();
+        if !view.extend_selection(position) {
+            return;
+        }
+        if view.selection_scroll_step() == 0 {
+            self.file_ui.selection_scroll = None;
+        } else if self.file_ui.selection_scroll.is_none() {
+            self.file_ui.selection_scroll = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(45))
+                        .await;
+                    let keep = this.update(cx, |app, cx| {
+                        let step = app.terminal_view_state.borrow().selection_scroll_step();
+                        if step == 0
+                            || app.file_ui.selection_drag.is_none()
+                            || app.focused_target != FocusedTarget::TerminalViewport
+                            || !app.scroll_terminal(step, cx)
+                        {
+                            app.file_ui.selection_scroll = None;
+                            return false;
+                        }
+                        true
+                    });
+                    if !keep.unwrap_or(false) {
+                        break;
+                    }
+                }
+            }));
+        }
+        cx.notify();
+    }
+
+    fn scroll_terminal(&self, lines: i32, cx: &mut Context<Self>) -> bool {
+        if lines == 0 {
+            return false;
+        }
+        let Some(TabKind::LocalTerminal { session, .. }) = self.active_tab().map(|tab| &tab.kind)
+        else {
+            return false;
+        };
+        session.scroll(lines);
+        cx.notify();
+        true
+    }
+
+    pub(in crate::app) fn scroll_terminal_wheel(
+        &mut self,
+        event: &gpui::ScrollEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let lines = self
+            .terminal_view_state
+            .borrow_mut()
+            .scroll_lines(event.delta);
+        if self.file_ui.selection_drag.is_some() {
+            self.extend_terminal_selection(event.position, cx);
+        }
+        if self.scroll_terminal(lines, cx) {
+            cx.stop_propagation();
+        }
+    }
+
     pub(in crate::app) fn finish_terminal_selection(
         &mut self,
         plain_release: bool,
         cx: &mut Context<Self>,
     ) {
+        self.file_ui.selection_scroll = None;
         let Some(drag) = self.file_ui.selection_drag.take() else {
             return;
         };
@@ -316,7 +417,10 @@ impl RtermxApp {
                 if !selected && let Some(file) = file {
                     view.select_listing_items(std::slice::from_ref(&file));
                 }
-                if let Some(text) = view.selected_text().filter(|s| !s.is_empty()) {
+                if let Some(TabKind::LocalTerminal { session, .. }) =
+                    self.active_tab().map(|t| &t.kind)
+                    && let Some(text) = view.clipboard_text(session).filter(|s| !s.is_empty())
+                {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
                 }
             }

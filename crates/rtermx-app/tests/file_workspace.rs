@@ -3995,6 +3995,26 @@ fn marquee_at_the_edge_autoscrolls_and_excludes_parent_and_filtered_rows(cx: &mu
         .advance_clock(std::time::Duration::from_secs(1));
     cx.run_until_parked();
     assert_eq!(count(cx), after);
+
+    // The pointer can stay stationary during a trackpad gesture. Reversing
+    // the wheel must shrink the same range, not begin another one.
+    let start = point(from.x, body.bottom() - px(60.));
+    let cursor = body.center();
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(cursor, MouseButton::Left, Modifiers::none());
+    let base = count(cx);
+    for (steps, expected) in [(6., 6), (-3., 3)] {
+        cx.simulate_event(gpui::ScrollEvent {
+            position: cursor,
+            delta: gpui::ScrollDelta::Lines(point(0., steps)),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        assert_eq!(count(cx), base + expected);
+    }
+    cx.simulate_mouse_up(cursor, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(count(cx), base + 3);
 }
 
 #[cfg(unix)]

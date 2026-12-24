@@ -182,7 +182,7 @@ impl RtermxApp {
                         .timer(Duration::from_millis(28))
                         .await;
                     if !this
-                        .update(cx, |app, cx| app.scroll_marquee(cx))
+                        .update(cx, |app, cx| app.scroll_marquee(None, cx))
                         .unwrap_or(false)
                     {
                         break;
@@ -195,10 +195,17 @@ impl RtermxApp {
         cx.notify();
     }
 
-    fn scroll_marquee(&mut self, cx: &mut Context<Self>) -> bool {
+    fn scroll_marquee(
+        &mut self,
+        wheel: Option<&gpui::ScrollEvent>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(drag) = self.file_ui.marquee.as_mut() else {
             return false;
         };
+        if drag.canceled || cx.has_active_drag() {
+            return false;
+        }
         let Some(browser) = self
             .active_tab
             .and_then(|i| self.tabs.get_mut(i))
@@ -211,9 +218,21 @@ impl RtermxApp {
         if pane.generation != drag.generation {
             return false;
         }
+        let delta = if let Some(wheel) = wheel {
+            let delta = wheel.delta.pixel_delta(drag.row_height).y;
+            if !drag.scroll.bounds().contains(&wheel.position) || delta == px(0.) {
+                return false;
+            }
+            drag.cursor = wheel.position;
+            cx.stop_propagation();
+            delta
+        } else {
+            drag.scroll_step()
+        };
         let offset = drag.scroll.offset();
-        let y = (offset.y + drag.scroll_step()).clamp(-drag.scroll.max_offset().y, px(0.));
+        let y = (offset.y + delta).clamp(-drag.scroll.max_offset().y, px(0.));
         if y != offset.y {
+            browser.active = drag.side;
             drag.scroll.set_offset(point(offset.x, y));
             drag.update(pane);
             cx.notify();
@@ -243,6 +262,9 @@ impl RtermxApp {
     // during capture before we consume a completed sweep during bubbling.
     pub(super) fn marquee_events(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let moving = cx.listener(|app, e: &MouseMoveEvent, _, cx| app.move_marquee(e, cx));
+        let wheel = cx.listener(|app, e: &gpui::ScrollEvent, _, cx| {
+            app.scroll_marquee(Some(e), cx);
+        });
         let finish = cx.listener(|app, e: &MouseUpEvent, _, cx| {
             if e.button == MouseButton::Left
                 && let Some(drag) = app.file_ui.marquee.take()
@@ -258,6 +280,11 @@ impl RtermxApp {
         gpui::canvas(
             |_, _, _| (),
             move |_, _, window, _| {
+                window.on_mouse_event(move |e: &gpui::ScrollEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        wheel(e, window, cx);
+                    }
+                });
                 window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture && (e.dragging() || pending) {
                         moving(e, window, cx);

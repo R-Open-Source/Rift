@@ -8,6 +8,7 @@
 - `src/grid.rs` 选择主屏重排或备用屏幕的固定网格。仅改变高度时沿用上游算法。
 - `src/row.rs` 保留历史行恢复空白填充时的软换行标记。
 - `src/screen.rs` 区分双宽字符在行末剩一格时的自动换行和显式换行。
+- `src/grid.rs` 和 `src/screen.rs` 提供当前屏幕的起始行号与只读历史行，供跨屏选取文字时定位和复制。读取不会移动视口。
 - `src/parser.rs` 更新了对应的尺寸变更说明。
 
 升级时核对上述修改。上游提供等价行为后可以移除补丁并重新锁定依赖。验证使用 `cargo test -p rtermx-terminal --test reflow`、`cargo test -p rtermx-app --lib terminal_` 和 `cargo test -p rtermx-app --test file_workspace`。

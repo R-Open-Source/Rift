@@ -588,6 +588,9 @@ impl RtermxApp {
                 }
                 if !window.is_window_active() {
                     app.hide_credential();
+                    if app.terminal_view_state.borrow().is_selecting() {
+                        app.cancel_terminal_gesture();
+                    }
                     app.ui.tool_peek = None;
                     app.cancel_file_resize();
                     app.cancel_marquee(false);

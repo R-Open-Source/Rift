@@ -271,6 +271,19 @@ impl Grid {
         self.scrollback.as_ref().map_or(0, |s| s.rows.len())
     }
 
+    pub fn live_row_start(&self) -> usize {
+        self.scrollback.as_ref().map_or(0, |s| s.unbounded_len)
+    }
+
+    pub fn buffer_row(&self, row: usize) -> Option<&crate::row::Row> {
+        let live = self.live_row_start();
+        if row >= live {
+            return self.rows.get(row - live);
+        }
+        let history = &self.scrollback.as_ref()?.rows;
+        history.get(history.len().checked_sub(live - row)?)
+    }
+
     pub fn scrollback(&self) -> usize {
         self.scrollback.as_ref().map_or(0, |s| s.offset)
     }

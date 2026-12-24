@@ -35,6 +35,8 @@ pub trait TerminalEmulator: Send {
     fn scroll_to_bottom(&mut self);
     fn size(&self) -> TerminalSize;
     fn snapshot(&self, alive: bool, exit_status: Option<String>) -> TerminalSnapshot;
+    /// Copy a half-open range of columns between two absolute buffer rows.
+    fn selection_text(&self, start: (usize, usize), end: (usize, usize)) -> Option<String>;
     fn live_frame(&mut self) -> rtermx_core::TerminalFrame;
     fn tail(&mut self, rows: Option<usize>) -> String;
 }
@@ -238,6 +240,45 @@ impl TerminalEmulator for Vt100Emulator {
         result
     }
 
+    fn selection_text(&self, start: (usize, usize), end: (usize, usize)) -> Option<String> {
+        if start >= end {
+            return None;
+        }
+        let screen = self.parser.screen();
+        let mut result = String::new();
+        for row in start.0..=end.0 {
+            let (cells, wrap) = screen.buffer_row(row)?;
+            let from = if row == start.0 { start.1 } else { 0 };
+            let to = if row == end.0 {
+                end.1
+            } else {
+                self.size.cols as usize
+            };
+            let mut printed = result.len();
+            for (col, cell) in cells.iter().take(to).enumerate() {
+                if cell.is_wide_continuation() || col + 1 + usize::from(cell.is_wide()) <= from {
+                    continue;
+                }
+                if cell.has_contents() {
+                    result.push_str(cell.contents());
+                    printed = result.len();
+                } else {
+                    result.push(' ');
+                }
+            }
+            if wrap && row < end.0 {
+                result.truncate(printed);
+            } else {
+                let n = result.trim_end_matches([' ', '\t']).len();
+                result.truncate(n);
+                if row < end.0 {
+                    result.push('\n');
+                }
+            }
+        }
+        Some(result)
+    }
+
     fn snapshot(&self, alive: bool, exit_status: Option<String>) -> TerminalSnapshot {
         let screen = self.parser.screen();
         let (rows_nz, cols_nz) = screen.size();
@@ -282,6 +323,10 @@ impl TerminalEmulator for Vt100Emulator {
             bracketed_paste: screen.bracketed_paste(),
             mouse_tracking: screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None,
             scrollback_offset: screen.scrollback(),
+            first_row: screen.live_row_start().saturating_sub(screen.scrollback()),
+            oldest_row: screen
+                .live_row_start()
+                .saturating_sub(screen.scrollback_len()),
             reported_directory: self.parser.callbacks().directory.clone(),
             alternate_screen: screen.alternate_screen(),
             wrapped_rows: (0..rows).map(|row| screen.row_wrapped(row)).collect(),
@@ -423,6 +468,28 @@ mod tests {
         assert!(active.application_cursor && active.bracketed_paste);
         emu.feed(b"\x1b[?25h\x1b[?1l\x1b[?2004l");
         assert_eq!(emu.snapshot(true, None), initial);
+    }
+
+    #[test]
+    fn history_selection_preserves_soft_wraps_and_fixed_row_numbers() {
+        let mut emu = Vt100Emulator::with_scrollback(TerminalSize { cols: 10, rows: 4 }, 8);
+        emu.feed("中1234567 好\r\ne\u{301}小\r\n\r\nfinal\r\nlast".as_bytes());
+        let before = emu.snapshot(true, None);
+        assert!(before.first_row > 0);
+        let text = "中1234567 好\ne\u{301}小\n\nfin";
+        assert_eq!(emu.selection_text((0, 1), (4, 3)).as_deref(), Some(text));
+        assert_eq!(emu.snapshot(true, None), before);
+        emu.scroll(1);
+        emu.feed(b"\r\nanother");
+        assert_eq!(emu.snapshot(true, None).first_row, before.first_row - 1);
+        assert_eq!(emu.selection_text((0, 1), (4, 3)).as_deref(), Some(text));
+        for _ in 0..12 {
+            emu.feed(b"\r\nrepeated");
+        }
+        assert!(emu.selection_text((0, 1), (4, 3)).is_none());
+        let history = emu.snapshot(true, None);
+        assert!(history.oldest_row > 0);
+        assert_eq!(history.first_row, history.oldest_row);
     }
 
     #[test]

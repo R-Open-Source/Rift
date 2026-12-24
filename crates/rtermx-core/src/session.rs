@@ -251,6 +251,12 @@ pub struct TerminalSnapshot {
     #[serde(default)]
     pub mouse_tracking: bool,
     pub scrollback_offset: usize,
+    /// Absolute row of the first visible cell, independent of the scroll thumb.
+    #[serde(default)]
+    pub first_row: usize,
+    /// The oldest retained row. Earlier rows have left the history buffer.
+    #[serde(default)]
+    pub oldest_row: usize,
     /// Shell-reported path (OSC 7). Never a connection address or authority.
     #[serde(default)]
     pub reported_directory: Option<String>,

@@ -336,6 +336,11 @@ impl LocalPtySession {
         }
     }
 
+    /// Read across the retained history without changing the user's viewport.
+    pub fn selection_text(&self, start: (usize, usize), end: (usize, usize)) -> Option<String> {
+        self.state.lock().ok()?.emulator.selection_text(start, end)
+    }
+
     fn poll_child_exit(&self) {
         if let Ok(mut child) = self.child.lock()
             && let Ok(Some(status)) = child.try_wait()

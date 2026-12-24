@@ -437,3 +437,133 @@ fn check_shell_click(cx: &mut TestAppContext, shell: &str, args: &[&str]) {
     line.insert(insertion + 1, 'Q');
     wait(cx, &format!("❯ {line}"), 1, 4);
 }
+
+#[cfg(unix)]
+#[gpui::test]
+fn mouse_selection_survives_wheel_jumps_and_autoscrolls_until_release(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, MouseButton, ScrollDelta, ScrollEvent, point, px, size};
+    use rtermx_core::ShellSession;
+    use std::time::Duration;
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let app = RtermxApp::new(ProfileStore::new_in_memory(), cx);
+        window.focus(&app.focus_handle(cx), cx);
+        app
+    });
+    cx.simulate_resize(size(px(870.), px(540.)));
+    view.update(cx, |app, cx| {
+        app.open_embedded_local_terminal(
+            "history".into(),
+            rtermx_core::LocalTerminalConfig {
+                shell: Some("/bin/sh".into()),
+                args: vec!["-c".into(), r#"i=0; while [ "$i" -lt 140 ]; do printf 'row%03d\n' "$i"; i=$((i+1)); done; printf READY; exec cat"#.into()],
+                ..Default::default()
+            },
+        );
+        cx.notify()
+    });
+    wait_for_terminal(&view, cx, "READY");
+    let screen = |cx: &mut gpui::VisualTestContext| {
+        view.read_with(cx, |app, _| {
+            let rtermx_app::TabKind::LocalTerminal { session, .. } =
+                &app.active_tab().unwrap().kind
+            else {
+                panic!("missing shell")
+            };
+            session.snapshot()
+        })
+    };
+    let clipboard = |cx: &mut gpui::VisualTestContext| {
+        cx.update(|_, cx| {
+            cx.read_from_clipboard()
+                .and_then(|c| c.text())
+                .unwrap_or_default()
+        })
+    };
+    let wheel = |cx: &mut gpui::VisualTestContext, position, lines: f32| {
+        cx.simulate_event(ScrollEvent {
+            position,
+            delta: ScrollDelta::Lines(point(0., lines)),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+    };
+    let tick = |cx: &mut gpui::VisualTestContext| {
+        cx.executor().advance_clock(Duration::from_millis(50));
+        cx.run_until_parked();
+    };
+    // The page entrance offsets the canvas horizontally for its first frames.
+    // Sample coordinates after the final layout so column six is exact.
+    cx.executor().advance_clock(Duration::from_millis(350));
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    let viewport = cx.debug_bounds("terminal-viewport").unwrap();
+    let first = screen(cx);
+    let cw = (viewport.size.width - px(32.)) / f32::from(first.cols);
+    let lh = px((f32::from(viewport.size.height - px(24.)) / f32::from(first.rows)).floor());
+    let at = |r: f32, c: f32| {
+        point(
+            viewport.left() + px(16.) + cw * c,
+            viewport.top() + px(12.) + lh * (r + 0.5),
+        )
+    };
+    let start = at(8., 6.);
+    let end = at(4., 0.);
+    let expected = |from: usize, to: usize| {
+        (from..=to)
+            .map(|n| format!("row{n:03}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+    wheel(cx, end, 60.);
+    wheel(cx, end, -7.);
+    let moved = screen(cx);
+    assert_eq!(moved.scrollback_offset, 53);
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    let text = expected(moved.first_row + 4, first.first_row + 8);
+    assert_eq!(clipboard(cx), text);
+    wheel(cx, end, 500.);
+    assert_eq!(screen(cx).first_row, 0);
+    cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("other".into())));
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-shift-c"
+    });
+    assert_eq!(clipboard(cx), text);
+    wheel(cx, end, -500.);
+    tick(cx);
+    tick(cx);
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    let edge = point(end.x, viewport.top() - px(5.));
+    cx.simulate_mouse_move(edge, MouseButton::Left, Modifiers::none());
+    for _ in 0..8 {
+        tick(cx)
+    }
+    let up = screen(cx);
+    assert!(up.scrollback_offset >= 8);
+    cx.simulate_mouse_up(edge, MouseButton::Left, Modifiers::none());
+    tick(cx);
+    assert_eq!(screen(cx).first_row, up.first_row);
+    assert_eq!(clipboard(cx), expected(up.first_row, first.first_row + 8));
+    cx.simulate_mouse_down(at(2., 0.), MouseButton::Left, Modifiers::none());
+    let lower = point(start.x, viewport.bottom() - px(1.));
+    cx.simulate_mouse_move(lower, MouseButton::Left, Modifiers::none());
+    for _ in 0..3 {
+        tick(cx)
+    }
+    let back = screen(cx);
+    assert!(back.scrollback_offset < up.scrollback_offset);
+    cx.simulate_mouse_up(lower, MouseButton::Left, Modifiers::none());
+    tick(cx);
+    assert_eq!(
+        clipboard(cx),
+        expected(
+            up.first_row + 2,
+            back.first_row + usize::from(back.rows) - 1
+        )
+    );
+    assert_eq!(screen(cx).first_row, back.first_row);
+}

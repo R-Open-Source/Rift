@@ -157,6 +157,21 @@ impl Screen {
         self.grid().scrollback_len()
     }
 
+    /// Index of the first live row, including previously evicted history.
+    /// Reset or reflow can invalidate earlier indices.
+    #[must_use]
+    pub fn live_row_start(&self) -> usize {
+        self.grid().live_row_start()
+    }
+
+    /// Read an indexed physical row and its soft-wrap flag without moving
+    /// the viewport. Trailing empty cells may be omitted in history.
+    #[must_use]
+    pub fn buffer_row(&self, index: usize) -> Option<(&[crate::Cell], bool)> {
+        let row = self.grid().buffer_row(index)?;
+        Some((&row.cells, row.wrapped()))
+    }
+
     /// Returns the maximum capacity of the scrollback.
     #[must_use]
     pub fn scrollback_capacity(&self) -> usize {

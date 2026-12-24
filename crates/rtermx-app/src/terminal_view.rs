@@ -29,6 +29,7 @@ pub(crate) struct TerminalViewState {
     selection: Option<TextRange>,
     additional: Vec<TextRange>,
     selecting: bool,
+    selection_pointer: Option<Point<Pixels>>,
     scroll_remainder: f32,
 }
 
@@ -73,7 +74,9 @@ impl TerminalViewState {
         focused: bool,
     ) -> motion::Frame {
         let old = self.snapshot.as_deref().filter(|_| self.tab_id == tab_id);
-        self.motion.frame(old, screen, now, enabled, focused)
+        // The pointer must refer to the row under it throughout a sweep.
+        self.motion
+            .frame(old, screen, now, enabled && !self.selecting, focused)
     }
 
     pub(crate) fn reset_motion(&mut self) {
@@ -89,16 +92,54 @@ impl TerminalViewState {
     ) {
         let snapshot = snapshot.into();
         if self.tab_id != tab_id
-            || ((self.selection.is_some() || !self.additional.is_empty())
-                && self.snapshot.as_ref().is_some_and(|old| {
-                    old.scrollback_offset != snapshot.scrollback_offset
-                        || old.cells != snapshot.cells
-                }))
+            || self.snapshot.as_ref().is_some_and(|old| {
+                self.selection.is_some() && self.selection_invalidated(old, &snapshot)
+            })
         {
             self.clear_selection();
         }
         self.tab_id = tab_id;
         self.snapshot = Some(snapshot);
+        if let Some(pointer) = self.selection_pointer {
+            self.extend_selection(pointer);
+        }
+    }
+
+    fn selection_invalidated(&self, old: &TerminalSnapshot, new: &TerminalSnapshot) -> bool {
+        if old.cols != new.cols
+            || old.alternate_screen != new.alternate_screen
+            || new.first_row + new.scrollback_offset < old.first_row + old.scrollback_offset
+        {
+            return true;
+        }
+        // Compare only the selected cells that are present in both frames.
+        // New output below a selection and a moving viewport are harmless.
+        let top = old.first_row.max(new.first_row);
+        let bottom = (old.first_row + old.cells.len()).min(new.first_row + new.cells.len());
+        self.additional
+            .iter()
+            .copied()
+            .chain(self.selection)
+            .any(|(a, b)| {
+                let (start, end) = (a.min(b), a.max(b));
+                if start.0 < new.oldest_row
+                    || end.0 >= new.first_row + new.scrollback_offset + new.cells.len()
+                {
+                    return true;
+                }
+                (top.max(start.0)..bottom.min(end.0 + 1)).any(|row| {
+                    let from = if row == start.0 { start.1 } else { 0 };
+                    let to = if row == end.0 {
+                        end.1
+                    } else {
+                        usize::from(new.cols)
+                    };
+                    let prev = row - old.first_row;
+                    let next = row - new.first_row;
+                    old.cells[prev].get(from..to) != new.cells[next].get(from..to)
+                        || (row < end.0 && old.wrapped_rows.get(prev) != new.wrapped_rows.get(next))
+                })
+            })
     }
 
     pub(crate) fn cancel_scroll(&mut self) {
@@ -126,12 +167,13 @@ impl TerminalViewState {
 
     pub(crate) fn select_listing_items(&mut self, items: &[crate::terminal_listing::ListingItem]) {
         self.clear_selection();
+        let top = self.snapshot.as_ref().map_or(0, |s| s.first_row);
         for item in items {
             if let (Some((first, start)), Some((last, end))) =
                 (item.spans.first(), item.spans.last())
             {
                 self.additional
-                    .push(((*first, start.start), (*last, end.end)));
+                    .push(((top + *first, start.start), (top + *last, end.end)));
             }
         }
         self.selection = self.additional.pop();
@@ -143,11 +185,14 @@ impl TerminalViewState {
         screen: &TerminalSnapshot,
     ) -> Option<crate::terminal_listing::ListingItem> {
         let ((row, start), (end_row, end)) = self.ordered_selection()?;
+        let row = row.checked_sub(screen.first_row)?;
+        let end_row = end_row.checked_sub(screen.first_row)?;
         if self.selecting
             || !self.additional.is_empty()
             || id != self.tab_id
             || screen.alternate_screen
             || !screen.alive
+            || end_row >= screen.cells.len()
             || end_row - row > 32
             || !(row..end_row).all(|r| screen.wrapped_rows.get(r) == Some(&true))
             || self.snapshot.as_ref()?.lines.get(row..=end_row) != screen.lines.get(row..=end_row)
@@ -207,7 +252,7 @@ impl TerminalViewState {
             return Vec::new();
         };
         let mut spans = Vec::new();
-        for ((r0, c0), (r1, c1)) in self.ranges() {
+        for ((r0, c0), (r1, c1)) in self.visible_ranges() {
             for r in r0..=r1 {
                 let start = if r == r0 { c0 } else { 0 };
                 let end = if r == r1 {
@@ -237,15 +282,47 @@ impl TerminalViewState {
         } else if let Some(range) = self.ordered_selection() {
             self.additional.push(range);
         }
-        self.selection = self.position(pos).map(|p| (p, p));
-        self.selecting = true;
+        self.selection = self.buffer_position(pos).map(|p| (p, p));
+        self.selecting = self.selection.is_some();
+        self.selection_pointer = None;
+    }
+
+    fn buffer_position(&self, pos: Point<Pixels>) -> Option<GridPoint> {
+        let (row, col) = self.position(pos)?;
+        Some((self.snapshot.as_ref()?.first_row + row, col))
+    }
+
+    /// Distance from the edge controls speed, with a small slow zone inside
+    /// the viewport. Never scroll the alternate screen of a full-screen app.
+    pub(crate) fn selection_scroll_step(&self) -> i32 {
+        let (Some(pos), Some(bounds), Some(screen)) =
+            (self.selection_pointer, self.bounds, &self.snapshot)
+        else {
+            return 0;
+        };
+        if !self.selecting || screen.alternate_screen {
+            return 0;
+        }
+        let height = self.line_height.max(1.);
+        let y = f32::from(pos.y - bounds.top());
+        let end = f32::from(screen.rows) * height;
+        let edge = (height * 0.7).min(14.);
+        let speed = |over: f32| (1 + (over / height) as i32).min(8);
+        if y < edge && screen.first_row > screen.oldest_row {
+            speed(edge - y)
+        } else if y > end - edge && screen.scrollback_offset > 0 {
+            -speed(y - end + edge)
+        } else {
+            0
+        }
     }
 
     pub(crate) fn extend_selection(&mut self, pos: Point<Pixels>) -> bool {
         if !self.selecting {
             return false;
         }
-        if let Some(p) = self.position(pos)
+        self.selection_pointer = Some(pos);
+        if let Some(p) = self.buffer_position(pos)
             && let Some((_, end)) = self.selection.as_mut()
         {
             *end = p;
@@ -255,12 +332,14 @@ impl TerminalViewState {
     }
 
     pub(crate) fn end_selection(&mut self) -> bool {
+        self.selection_pointer = None;
         std::mem::take(&mut self.selecting) && self.ordered_selection().is_some()
     }
     pub(crate) fn clear_selection(&mut self) {
         self.selection = None;
         self.additional.clear();
         self.selecting = false;
+        self.selection_pointer = None;
     }
 
     fn ordered_selection(&self) -> Option<TextRange> {
@@ -288,7 +367,41 @@ impl TerminalViewState {
         merged
     }
 
-    pub(crate) fn selected_text(&self) -> Option<String> {
+    // Only the painter and filename hit-testing need viewport coordinates.
+    fn visible_ranges(&self) -> Vec<TextRange> {
+        let Some(screen) = self.snapshot.as_ref() else {
+            return Vec::new();
+        };
+        let top = screen.first_row;
+        let bottom = top + screen.cells.len();
+        self.ranges()
+            .into_iter()
+            .filter_map(|(start, end)| {
+                if start.0 >= bottom || end.0 < top || bottom == top {
+                    return None;
+                }
+                let start = start.max((top, 0));
+                let end = end.min((bottom - 1, usize::from(screen.cols)));
+                Some(((start.0 - top, start.1), (end.0 - top, end.1)))
+            })
+            .collect()
+    }
+
+    pub(crate) fn clipboard_text(
+        &self,
+        session: &rtermx_desktop::LocalPtySession,
+    ) -> Option<String> {
+        self.selected_with(|start, end| session.selection_text(start, end))
+    }
+
+    fn selected_text(&self) -> Option<String> {
+        self.selected_with(|_, _| None)
+    }
+
+    fn selected_with(
+        &self,
+        history: impl Fn(GridPoint, GridPoint) -> Option<String>,
+    ) -> Option<String> {
         let ranges = self.ranges();
         if ranges.is_empty() {
             return None;
@@ -296,7 +409,12 @@ impl TerminalViewState {
         let screen = self.snapshot.as_ref()?;
         let mut parts = Vec::with_capacity(ranges.len());
         for (start, end) in ranges {
-            parts.push(Self::range_text(screen, start, end)?);
+            let top = screen.first_row;
+            parts.push(if start.0 >= top && end.0 < top + screen.cells.len() {
+                Self::range_text(screen, (start.0 - top, start.1), (end.0 - top, end.1))?
+            } else {
+                history(start, end)?
+            });
         }
         Some(parts.join("\n"))
     }
@@ -376,7 +494,10 @@ impl TerminalViewState {
                 .iter()
                 .copied()
                 .chain(self.ordered_selection())
-                .any(|(start, end)| end > (row, cols.start) && start < (row, cols.end))
+                .any(|(start, end)| {
+                    end > (screen.first_row + row, cols.start)
+                        && start < (screen.first_row + row, cols.end)
+                })
             {
                 return true;
             }
@@ -527,7 +648,7 @@ pub(crate) fn terminal_canvas(
                 }
                 _ => terminal_color(color, default),
             };
-            let selections = state.borrow().ranges();
+            let selections = state.borrow().visible_ranges();
             let mut selection = selections.iter().peekable();
             if frame.active() {
                 window.request_animation_frame();

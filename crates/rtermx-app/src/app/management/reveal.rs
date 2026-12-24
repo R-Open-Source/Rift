@@ -10,6 +10,7 @@ type Fields = Vec<(&'static str, Zeroizing<String>)>;
 pub(super) struct Revealed {
     key: LoginKey,
     query: String,
+    personal: bool,
     fields: Option<Result<Fields, String>>,
     scroll_into_view: std::cell::Cell<bool>,
     // Dropping the card cancels the pending read/timeout, including when the
@@ -21,6 +22,7 @@ fn read_fields(
     vault: &CredentialVault,
     key: &LoginKey,
     profile: Option<&ConnectionProfile>,
+    kind: ProtocolKind,
 ) -> Result<Fields, String> {
     if let Some(p) = profile
         && LoginKey::for_profile(p).as_ref() != Some(key)
@@ -41,7 +43,7 @@ fn read_fields(
                 }
             }
         }
-        Some(profile) if profile.kind() == ProtocolKind::S3 => {
+        _ if kind == ProtocolKind::S3 => {
             if let Some(auth) = vault.load(key)? {
                 for (label, value) in [
                     ("访问密钥 ID", auth.username),
@@ -81,14 +83,22 @@ impl RtermxApp {
     }
 
     pub(super) fn sync_credential_visibility(&mut self) {
-        if let Some(reveal) = &self.management.revealed
-            && (!self.showing_credentials()
-                || self.show_new_profile_modal
-                || self.ui.menu_open()
-                || self.management.forgetting.is_some()
-                || self.management.remove_identity.is_some()
-                || reveal.query != self.management.credential_query)
-        {
+        let Some(r) = &self.management.revealed else {
+            return;
+        };
+        let visible = if r.personal {
+            self.personal_is_saved(&r.key)
+                && self.host_form.picker.is_none()
+                && !self.host_form.saving
+                && self.management.forgetting.is_none()
+        } else {
+            self.showing_credentials()
+                && !self.show_new_profile_modal
+                && !self.ui.menu_open()
+                && self.management.remove_identity.is_none()
+                && r.query == self.management.credential_query
+        };
+        if !visible {
             self.hide_credential();
         }
     }
@@ -97,11 +107,16 @@ impl RtermxApp {
         &mut self,
         key: LoginKey,
         profile: Option<ConnectionProfile>,
+        kind: ProtocolKind,
         cx: &mut Context<Self>,
     ) {
         let previous = self.management.revealed.take();
         cx.notify();
-        if previous.is_some_and(|r| r.key == key) || !self.showing_credentials() {
+        let personal = profile.is_some();
+        if previous.is_some_and(|r| r.key == key)
+            || (personal && !self.personal_is_saved(&key))
+            || (!personal && (!self.showing_credentials() || self.show_new_profile_modal))
+        {
             return;
         }
         self.management.forgetting = None;
@@ -111,7 +126,7 @@ impl RtermxApp {
         let task = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { read_fields(&vault, &lookup, profile.as_ref()) })
+                .spawn(async move { read_fields(&vault, &lookup, profile.as_ref(), kind) })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 if let Some(reveal) = app.management.revealed.as_mut() {
@@ -127,6 +142,7 @@ impl RtermxApp {
         });
         self.management.revealed = Some(Revealed {
             key,
+            personal,
             query: self.management.credential_query.clone(),
             fields: None,
             scroll_into_view: std::cell::Cell::new(true),
@@ -143,6 +159,7 @@ impl RtermxApp {
         id: String,
         key: &LoginKey,
         profile: Option<&ConnectionProfile>,
+        kind: ProtocolKind,
         p: ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
@@ -154,17 +171,14 @@ impl RtermxApp {
             if visible { Icon::EyeOff } else { Icon::Eye },
             if visible {
                 "隐藏凭据"
-            } else if profile
-                .as_ref()
-                .is_some_and(|p| p.kind() == ProtocolKind::S3)
-            {
+            } else if kind == ProtocolKind::S3 {
                 "查看访问密钥 · 15 秒后隐藏"
             } else {
                 "查看密码 · 15 秒后隐藏"
             },
             p,
             cx.listener(move |app, _, _, cx| {
-                app.toggle_credential(key.clone(), profile.clone(), cx)
+                app.toggle_credential(key.clone(), profile.clone(), kind, cx)
             }),
         )
         .size(px(25.))
@@ -193,7 +207,17 @@ impl RtermxApp {
             })
             .bg(p.bg_surface)
             .child(row);
-        let Some(reveal) = open else {
+        self.with_credential_details(surface, key, p, &self.management.credential_scroll)
+    }
+
+    pub(super) fn with_credential_details(
+        &self,
+        surface: gpui::Div,
+        key: &LoginKey,
+        p: ThemePalette,
+        scroll: &gpui::ScrollHandle,
+    ) -> gpui::Div {
+        let Some(reveal) = self.revealed(key) else {
             return surface;
         };
         let mut details = div()
@@ -201,8 +225,8 @@ impl RtermxApp {
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .mx(px(10.))
-            .mb(px(10.))
+            .when(!reveal.personal, |s| s.mx(px(10.)).mb(px(10.)))
+            .when(reveal.personal, |s| s.mt(px(5.)))
             .p(px(10.))
             .gap(px(8.))
             .rounded(px(6.))
@@ -235,7 +259,7 @@ impl RtermxApp {
         }
         // Move only as far as needed on first disclosure. For a long session
         // token, keep the card header and its hide button in view.
-        let scroll = self.management.credential_scroll.clone();
+        let scroll = scroll.clone();
         surface.on_children_prepainted(move |children, window, _| {
             let [header, body] = children.as_slice() else {
                 return;
@@ -258,7 +282,7 @@ impl RtermxApp {
 mod tests {
     use super::*;
     use gpui::{Modifiers, TestAppContext, VisualTestContext, size};
-    use rtermx_core::{SessionAuth, SshAuth, SshIdentity};
+    use rtermx_core::{LoginIdentity, SessionAuth, SshAuth};
 
     fn click(cx: &mut VisualTestContext, selector: &'static str) {
         let area = cx
@@ -293,14 +317,15 @@ mod tests {
         for (slot, value) in [
             (LoginKey::ssh_password(ssh).unwrap(), "example-password"),
             (LoginKey::ssh_passphrase(ssh).unwrap(), "example-passphrase"),
-            (LoginKey::identity("id"), "example-identity"),
+            (LoginKey::identity("id"), "identity-only-test"),
         ] {
             app.vault.set_password(&slot, value).unwrap();
         }
         app.settings
             .settings_mut()
-            .ssh_identities
-            .push(SshIdentity {
+            .login_identities
+            .push(LoginIdentity {
+                protocol: ProtocolKind::Ssh,
                 id: "id".into(),
                 name: "测试身份".into(),
                 username: "user".into(),
@@ -335,7 +360,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn unified_cards_reveal_one_saved_credential_at_a_time(cx: &mut TestAppContext) {
+    fn connection_secrets_belong_to_their_own_editors(cx: &mut TestAppContext) {
         let (view, cx) = cx.add_window_view(|window, cx| {
             let app = fixture(cx);
             window.focus(&app.focus_handle, cx);
@@ -344,14 +369,31 @@ mod tests {
         cx.simulate_resize(size(px(1260.), px(780.)));
         cx.run_until_parked();
         click(cx, "library-credentials");
-        assert!(cx.debug_bounds("keychain-credentials").is_some());
-        assert!(cx.debug_bounds("keychain-hosts").is_none());
-        assert!(cx.debug_bounds("keychain-storage").is_none());
-        let node = cx.debug_bounds("credential-reveal-node").unwrap();
-        let bucket = cx.debug_bounds("credential-reveal-bucket").unwrap();
-        assert_eq!(node.top(), bucket.top());
-        assert!(cx.debug_bounds("credential-reveal-unsaved").is_none());
+        for id in [
+            "keychain-credentials",
+            "credential-details-node",
+            "credential-reveal-bucket",
+            "identity-key-0",
+        ] {
+            assert!(cx.debug_bounds(id).is_none(), "{id}");
+        }
+        click(cx, "identity-reveal-id");
+        view.read_with(cx, |app, _| {
+            expect_fields(app, &[("登录密码", "identity-only-test")])
+        });
+        click(cx, "identity-reveal-id");
         assert!(cx.debug_bounds("credential-revealed").is_none());
+        click(cx, "identity-reveal-id");
+        click(cx, "credential-search");
+        cx.simulate_input("identity-only-test");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("credential-revealed").is_none());
+        assert!(cx.debug_bounds("identity-reveal-id").is_none());
+        click(cx, "library-connections");
+        click(cx, "profile-more-node");
+        click(cx, "edit-node");
+        assert!(cx.debug_bounds("credential-revealed").is_none());
+        let node = cx.debug_bounds("credential-reveal-node").unwrap();
         click(cx, "credential-reveal-node");
         view.read_with(cx, |app, _| {
             expect_fields(
@@ -363,9 +405,25 @@ mod tests {
             );
         });
         assert!(cx.debug_bounds("credential-revealed").unwrap().top() > node.bottom());
-        cx.executor().advance_clock(Duration::from_secs(10));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("credential-revealed").is_none());
+        assert!(cx.debug_bounds("new-profile-modal-card").is_some());
+        click(cx, "credential-reveal-node");
+        click(cx, "credential-forget-node");
+        assert!(cx.debug_bounds("credential-revealed").is_none());
+        click(cx, "credential-cancel-node");
+        click(cx, "credential-reveal-node");
+        click(cx, "modal-host");
+        cx.simulate_input("other");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("credential-revealed").is_none());
+        assert!(cx.debug_bounds("credential-reveal-node").is_none());
+        click(cx, "modal-cancel");
+        click(cx, "profile-more-bucket");
+        click(cx, "edit-bucket");
         click(cx, "credential-reveal-bucket");
-        cx.executor().advance_clock(Duration::from_secs(6));
+        cx.executor().advance_clock(Duration::from_secs(14));
         cx.run_until_parked();
         view.read_with(cx, |app, _| {
             expect_fields(
@@ -377,34 +435,28 @@ mod tests {
                 ],
             );
         });
-        cx.executor().advance_clock(Duration::from_secs(9));
+        cx.executor().advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
         assert!(cx.debug_bounds("credential-revealed").is_none());
-        click(cx, "identity-reveal-id");
+        click(cx, "credential-forget-bucket");
+        click(cx, "credential-confirm-bucket");
+        assert!(cx.debug_bounds("credential-reveal-bucket").is_none());
         view.read_with(cx, |app, _| {
-            expect_fields(app, &[("登录密码", "example-identity")])
+            assert!(
+                !app.vault
+                    .contains_profile(app.store.get("bucket").unwrap())
+                    .unwrap()
+            );
+            assert!(
+                app.vault
+                    .contains_profile(app.store.get("node").unwrap())
+                    .unwrap()
+            );
         });
-        click(cx, "identity-reveal-id");
-        assert!(cx.debug_bounds("credential-revealed").is_none());
-        click(cx, "credential-reveal-node");
-        cx.simulate_keystrokes("escape");
-        cx.run_until_parked();
-        assert!(cx.debug_bounds("credential-revealed").is_none());
-        assert!(cx.debug_bounds("keychain-page").is_some());
-        click(cx, "credential-reveal-node");
-        click(cx, "credential-forget-node");
-        assert!(cx.debug_bounds("credential-revealed").is_none());
-        click(cx, "credential-cancel-node");
-        click(cx, "credential-reveal-bucket");
-        click(cx, "library-connections");
-        click(cx, "library-credentials");
-        assert!(cx.debug_bounds("credential-revealed").is_none());
-        click(cx, "credential-reveal-bucket");
-        click(cx, "credential-search");
-        cx.simulate_input("example-secret");
-        cx.run_until_parked();
-        assert!(cx.debug_bounds("credential-revealed").is_none());
-        assert!(cx.debug_bounds("credential-details-bucket").is_none());
+        click(cx, "modal-cancel");
+        click(cx, "profile-more-unsaved");
+        click(cx, "edit-unsaved");
+        assert!(cx.debug_bounds("credential-reveal-unsaved").is_none());
     }
 
     #[gpui::test]
@@ -416,20 +468,26 @@ mod tests {
         });
         cx.simulate_resize(size(px(1260.), px(780.)));
         cx.update(|window, _| window.activate_window());
-        view.update(cx, |app, cx| app.open_keychain(cx));
+        view.update(cx, |app, cx| {
+            app.open_edit_profile("node");
+            cx.notify()
+        });
         cx.run_until_parked();
         view.update(cx, |app, cx| {
             let p = app.store.get("node").unwrap().clone();
-            app.toggle_credential(LoginKey::for_profile(&p).unwrap(), Some(p), cx);
-            app.hide_credential();
+            app.toggle_credential(
+                LoginKey::for_profile(&p).unwrap(),
+                Some(p),
+                ProtocolKind::Ssh,
+                cx,
+            );
+            assert!(app.management.revealed.is_some());
+            app.close_new_profile_modal();
+            app.open_edit_profile("bucket");
+            cx.notify();
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("credential-revealed").is_none());
-        click(cx, "credential-reveal-node");
-        click(cx, "credential-edit-node");
-        assert!(cx.debug_bounds("credential-revealed").is_none());
-        cx.simulate_keystrokes("escape");
-        cx.run_until_parked();
         click(cx, "credential-reveal-bucket");
         assert!(cx.debug_bounds("credential-revealed").is_some());
         cx.update(|window, _| assert!(window.is_window_active()));
@@ -440,12 +498,15 @@ mod tests {
     }
 
     #[gpui::test]
-    fn bottom_card_scrolls_just_enough_to_reveal_its_fields(cx: &mut TestAppContext) {
+    fn short_editor_scrolls_to_the_disclosed_fields(cx: &mut TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, cx| fixture(cx));
-        cx.simulate_resize(size(px(500.), px(536.)));
-        view.update(cx, |app, cx| app.open_keychain(cx));
+        cx.simulate_resize(size(px(580.), px(610.)));
+        view.update(cx, |app, cx| {
+            app.open_edit_profile("bucket");
+            cx.notify()
+        });
         cx.run_until_parked();
-        let list = cx.debug_bounds("keychain-list").unwrap();
+        let list = cx.debug_bounds("profile-fields").unwrap();
         let eye = cx.debug_bounds("credential-reveal-bucket").unwrap();
         assert!(list.contains(&eye.center()), "{list:?}, {eye:?}");
         click(cx, "credential-reveal-bucket");
@@ -470,16 +531,16 @@ mod tests {
             let mut p = parse_quick_uri(uri).unwrap();
             let slot = LoginKey::for_profile(&p).unwrap();
             vault.set_password(&slot, "example-value").unwrap();
-            let fields = read_fields(&vault, &slot, Some(&p)).unwrap();
+            let fields = read_fields(&vault, &slot, Some(&p), p.kind()).unwrap();
             assert_eq!(fields.len(), 1);
             assert_eq!(fields[0].0, "登录密码");
             assert!(fields[0].1.as_str() == "example-value");
             p.id = "different".into();
-            assert!(read_fields(&vault, &slot, Some(&p)).is_err());
+            assert!(read_fields(&vault, &slot, Some(&p), p.kind()).is_err());
             let other_slot = LoginKey::for_profile(&p).unwrap();
-            assert!(read_fields(&vault, &other_slot, Some(&p)).is_err());
+            assert!(read_fields(&vault, &other_slot, Some(&p), p.kind()).is_err());
             vault.forget(&slot).unwrap();
-            assert!(read_fields(&vault, &slot, None).is_err());
+            assert!(read_fields(&vault, &slot, None, p.kind()).is_err());
         }
     }
 }

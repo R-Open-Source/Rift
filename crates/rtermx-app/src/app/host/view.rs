@@ -1,5 +1,5 @@
 use super::*;
-use gpui::{Animation, AnimationExt, FontWeight, SharedString};
+use gpui::{Animation, AnimationExt, SharedString};
 
 fn item(id: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
     let id = id.into();
@@ -79,13 +79,21 @@ impl RtermxApp {
     }
 }
 
-pub(in crate::app) fn auth_kind(identity: &SshIdentity) -> &'static str {
-    match (identity.key_path.is_some(), identity.has_password) {
+pub(in crate::app) fn auth_kind(identity: &LoginIdentity) -> String {
+    if identity.protocol == ProtocolKind::S3 {
+        return "S3  ·  访问密钥".into();
+    }
+    let kind = match (identity.key_path.is_some(), identity.has_password) {
         (true, true) => "私钥和密码",
         (true, false) => "私钥",
         (false, true) => "密码",
         (false, false) => "SSH 代理",
-    }
+    };
+    format!(
+        "{}  ·  {}  ·  {kind}",
+        identity.protocol.short_label(),
+        identity.username
+    )
 }
 
 impl RtermxApp {
@@ -202,6 +210,93 @@ impl RtermxApp {
         panel
     }
 
+    pub(in crate::app) fn storage_login_fields(
+        &self,
+        p: ThemePalette,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mut fields = div()
+            .flex()
+            .flex_col()
+            .gap(px(if compact { 6. } else { 10. }))
+            .flex_shrink_0();
+        let identity = self.host_form.identity.as_ref();
+        if identity.is_some() {
+            fields = fields.child(self.render_col_input_box(
+                "modal-profile-name",
+                FocusedTarget::ProfileName,
+                &self.draft.name,
+                "例如 团队共享",
+                p,
+                cx,
+            ));
+        } else {
+            fields = fields.child(self.login_controls(p, cx));
+        }
+        let unchanged = self.has_saved_login() || identity.is_some_and(|e| e.has_password);
+        let selected = self.host_form.selected.is_some();
+        let placeholder = if selected {
+            "使用通用凭据"
+        } else if unchanged {
+            "留空不修改"
+        } else if identity.is_some() {
+            "必填"
+        } else {
+            "可选，连接时填写"
+        };
+        let password = self.render_row_input_box(
+            "modal-storage-password",
+            FocusedTarget::ProfilePassword,
+            &self.host_form.secret,
+            placeholder,
+            p,
+            cx,
+        );
+        let row = div().flex().items_end().gap(px(10.)).flex_shrink_0();
+        if self.draft.protocol == ProtocolKind::S3 {
+            fields = fields
+                .child(
+                    row.child(self.render_row_input_box(
+                        "modal-s3-access-id",
+                        FocusedTarget::ProfileAccessId,
+                        &self.host_form.access_id,
+                        placeholder,
+                        p,
+                        cx,
+                    ))
+                    .child(password),
+                )
+                .child(self.render_col_input_box(
+                    "modal-s3-token",
+                    FocusedTarget::ProfileToken,
+                    &self.host_form.token,
+                    if selected {
+                        "使用通用凭据"
+                    } else {
+                        "可选，临时密钥使用"
+                    },
+                    p,
+                    cx,
+                ));
+        } else if identity.is_some() {
+            fields = fields.child(
+                row.child(self.render_row_input_box(
+                    "modal-username",
+                    FocusedTarget::ProfileUsername,
+                    &self.draft.username,
+                    "用户名",
+                    p,
+                    cx,
+                ))
+                .child(password),
+            );
+        } else {
+            fields = fields.child(row.child(password));
+        }
+        fields
+    }
+
     pub(in crate::app) fn ssh_fields(
         &self,
         p: ThemePalette,
@@ -284,16 +379,8 @@ impl RtermxApp {
                     .into_any_element()
             };
             fields = fields.child(address);
-            if !compact {
-                fields = fields.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .flex_shrink_0()
-                        .justify_between()
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child("登录凭据"))
-                        .child(self.identity_button(p, cx)),
-                );
+            if !compact || self.is_editing_profile() {
+                fields = fields.child(self.login_controls(p, cx));
             }
         }
         let placeholder = if self
@@ -302,8 +389,8 @@ impl RtermxApp {
             .as_ref()
             .is_some_and(|s| s.has_password)
         {
-            "使用所选身份的密码"
-        } else if self.is_editing_profile()
+            "使用通用凭据"
+        } else if self.has_saved_login()
             || self
                 .host_form
                 .identity
@@ -312,7 +399,7 @@ impl RtermxApp {
         {
             "留空不修改"
         } else {
-            "可选，存入系统凭据存储"
+            "可选，连接时填写"
         };
         let password = self.render_row_input_box(
             "modal-ssh-password",
@@ -348,7 +435,9 @@ impl RtermxApp {
                 .child(
                     row()
                         .child(self.gateway_field(true, p, cx).flex_1().min_w(px(0.)))
-                        .child(self.identity_button(p, cx)),
+                        .when(!self.is_editing_profile(), |s| {
+                            s.child(self.identity_button(p, cx))
+                        }),
                 );
         } else {
             fields = fields
@@ -378,7 +467,7 @@ impl RtermxApp {
                 .text_size(px(11.))
                 .text_color(p.text_muted)
                 .child(if identity {
-                    "在新建主机时可选用此身份。密码仅保存在系统凭据存储中。"
+                    "可在多个 SSH 连接中选用。"
                 } else {
                     "通过系统 OpenSSH 连接，密码在终端中输入。"
                 }),

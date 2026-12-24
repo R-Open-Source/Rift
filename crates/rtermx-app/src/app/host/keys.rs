@@ -124,23 +124,12 @@ impl RtermxApp {
         let prefs = self.settings.settings();
         for path in prefs.ssh_keys.iter().chain(
             prefs
-                .ssh_identities
+                .login_identities
                 .iter()
                 .filter_map(|id| id.key_path.as_ref()),
         ) {
             keys.entry(self.local_key_path(path))
                 .or_insert_with(|| "SSH 私钥".into());
-        }
-        for profile in self.store.profiles() {
-            let auth = match &profile.config {
-                ConnectionConfig::Ssh(c) => &c.auth,
-                ConnectionConfig::Sftp(c) => &c.auth,
-                _ => continue,
-            };
-            if let rtermx_core::SshAuth::PrivateKey { key_path, .. } = auth {
-                keys.entry(self.local_key_path(key_path))
-                    .or_insert_with(|| "SSH 私钥".into());
-            }
         }
         keys
     }

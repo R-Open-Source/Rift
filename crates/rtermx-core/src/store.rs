@@ -420,12 +420,20 @@ pub struct FileColumnWidths {
     pub kind: Option<u16>,
 }
 
-/// An explicitly reusable SSH login. Only public metadata is serialized.
+fn default_identity_protocol() -> ProtocolKind {
+    ProtocolKind::Ssh
+}
+
+/// A named login explicitly created for reuse. Only public metadata is serialized.
 /// The password, if present, is held by the operating system credential vault.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SshIdentity {
+pub struct LoginIdentity {
     pub id: String,
     pub name: String,
+    #[serde(default = "default_identity_protocol")]
+    pub protocol: ProtocolKind,
+    // S3 access IDs live alongside their secret and token in the OS vault.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub username: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_path: Option<PathBuf>,
@@ -433,12 +441,31 @@ pub struct SshIdentity {
     pub has_password: bool,
 }
 
-impl SshIdentity {
+impl LoginIdentity {
     pub fn validate(&self) -> Result<(), CoreError> {
         if self.id.trim().is_empty() || self.name.trim().is_empty() {
-            return Err(CoreError::Validation("请输入身份名称".into()));
+            return Err(CoreError::Validation("请输入凭据名称".into()));
         }
-        crate::protocol::validate_ssh_username(&self.username, "SSH")
+        match self.protocol {
+            ProtocolKind::Ssh => crate::protocol::validate_ssh_username(&self.username, "SSH"),
+            ProtocolKind::Smb
+                if self.has_password
+                    && self.key_path.is_none()
+                    && !self.username.trim().is_empty()
+                    && !self.username.contains(':')
+                    && !self.username.chars().any(char::is_control) =>
+            {
+                Ok(())
+            }
+            ProtocolKind::S3
+                if self.has_password && self.key_path.is_none() && self.username.is_empty() =>
+            {
+                Ok(())
+            }
+            ProtocolKind::Smb => Err(CoreError::Validation("请填写 SMB 用户名和密码".into())),
+            ProtocolKind::S3 => Err(CoreError::Validation("请填写访问密钥 ID 和访问密钥".into())),
+            _ => Err(CoreError::Validation("不支持该通用凭据类型".into())),
+        }
     }
 }
 
@@ -503,7 +530,8 @@ pub struct AppSettings {
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub ssh_keys: std::collections::BTreeSet<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub ssh_identities: Vec<SshIdentity>,
+    #[serde(alias = "ssh_identities")]
+    pub login_identities: Vec<LoginIdentity>,
 }
 
 const fn default_sidebar_collapsed() -> bool {
@@ -564,7 +592,7 @@ impl Default for AppSettings {
             custom_terminals: Vec::new(),
             port_forwards: Vec::new(),
             ssh_keys: Default::default(),
-            ssh_identities: Vec::new(),
+            login_identities: Vec::new(),
         }
     }
 }
@@ -573,10 +601,10 @@ impl AppSettings {
     pub fn validate(&self) -> Result<(), CoreError> {
         self.default_terminal.validate()?;
         let mut identity_ids = std::collections::HashSet::new();
-        for identity in &self.ssh_identities {
+        for identity in &self.login_identities {
             identity.validate()?;
             if !identity_ids.insert(&identity.id) {
-                return Err(CoreError::Validation("SSH 身份编号重复".into()));
+                return Err(CoreError::Validation("凭据编号重复".into()));
             }
         }
         let mut ids = std::collections::BTreeSet::new();
@@ -1144,6 +1172,23 @@ protocol = "local_terminal"
             1
         );
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn existing_ssh_identities_keep_their_id_and_protocol() {
+        let original = r#"
+[[ssh_identities]]
+id = "previous-key"
+name = "Existing"
+username = "ops"
+has_password = true
+        "#;
+        let settings: AppSettings = toml::from_str(original).unwrap();
+        settings.validate().unwrap();
+        assert_eq!(settings.login_identities[0].protocol, ProtocolKind::Ssh);
+        assert_eq!(settings.login_identities[0].id, "previous-key");
+        let next = toml::to_string(&settings).unwrap();
+        assert_eq!(toml::from_str::<AppSettings>(&next).unwrap(), settings);
     }
 
     #[test]

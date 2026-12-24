@@ -1,11 +1,11 @@
-//! SSH host and identity editing. The serializable drafts never contain a
+//! Connection and reusable credential editing. The serializable drafts never contain a
 //! password. A saved identity can only fill a host after explicit selection.
 mod choices;
 mod dropdown;
 mod keys;
 pub(super) mod view;
 use super::*;
-use rtermx_core::SshIdentity;
+use rtermx_core::LoginIdentity;
 use rtermx_desktop::LoginKey;
 use zeroize::Zeroizing;
 
@@ -31,13 +31,15 @@ struct ParentForm {
 pub(super) struct HostForm {
     parent: Option<Box<ParentForm>>,
     pub(super) secret: Zeroizing<String>,
+    pub(super) access_id: Zeroizing<String>,
+    pub(super) token: Zeroizing<String>,
     pub(super) confirm: Zeroizing<String>,
     pub(super) creating_key: bool,
     pub(super) search: String,
     pub(super) picker: Option<Picker>,
     pub(super) saving: bool,
-    pub(super) identity: Option<SshIdentity>,
-    selected: Option<SshIdentity>,
+    pub(super) identity: Option<LoginIdentity>,
+    pub(super) selected: Option<LoginIdentity>,
     pub(super) scroll: gpui::ScrollHandle,
     pub(super) cursor: usize,
     pub(super) choices_scroll: gpui::ScrollHandle,
@@ -110,10 +112,11 @@ impl RtermxApp {
             editing: self.editing_profile_id.take(),
             form: std::mem::take(&mut self.host_form),
         });
+        let protocol = parent.draft.protocol;
         match kind {
             Picker::Gateway => self.open_new_profile_modal(Some(ProtocolKind::Ssh)),
             Picker::Key => self.open_key_form(),
-            Picker::Identity => self.open_identity(None),
+            Picker::Identity => self.new_identity(protocol),
             _ => unreachable!("only SSH credentials and gateways use nested forms"),
         }
         self.host_form.parent = Some(parent);
@@ -130,15 +133,24 @@ impl RtermxApp {
         true
     }
 
-    pub(super) fn open_identity(&mut self, existing: Option<SshIdentity>) {
-        self.open_new_profile_modal(Some(ProtocolKind::Ssh));
-        let identity = existing.unwrap_or_else(|| SshIdentity {
+    pub(super) fn new_identity(&mut self, protocol: ProtocolKind) {
+        let username = if protocol == ProtocolKind::S3 {
+            String::new()
+        } else {
+            ConnectionDraft::for_protocol(protocol).username
+        };
+        self.open_identity(LoginIdentity {
+            protocol,
             id: uuid::Uuid::new_v4().to_string(),
             name: String::new(),
-            username: self.draft.username.clone(),
+            username,
             key_path: None,
             has_password: false,
         });
+    }
+
+    pub(super) fn open_identity(&mut self, identity: LoginIdentity) {
+        self.open_new_profile_modal(Some(identity.protocol));
         self.draft.name = identity.name.clone();
         self.draft.username = identity.username.clone();
         self.draft.key_path = identity
@@ -150,7 +162,11 @@ impl RtermxApp {
         self.focused_target = FocusedTarget::ProfileName;
     }
 
-    pub(super) fn fill_identity(&mut self, identity: SshIdentity) {
+    pub(super) fn fill_identity(&mut self, identity: LoginIdentity) {
+        if identity.protocol != self.draft.protocol {
+            return;
+        }
+        self.hide_credential();
         self.draft.username.clone_from(&identity.username);
         self.draft.key_path = identity
             .key_path
@@ -158,6 +174,8 @@ impl RtermxApp {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
         self.host_form.secret = Default::default();
+        self.host_form.access_id = Default::default();
+        self.host_form.token = Default::default();
         self.host_form.selected = Some(identity);
         self.close_host_picker();
     }
@@ -179,32 +197,53 @@ impl RtermxApp {
 
     pub(super) fn set_host_protocol(&mut self, protocol: ProtocolKind) {
         if self.draft.protocol != protocol {
+            self.hide_credential();
+            if let Some(identity) = &self.host_form.identity {
+                if self.host_form.nested()
+                    || !identity.name.is_empty()
+                    || !matches!(
+                        protocol,
+                        ProtocolKind::Ssh | ProtocolKind::Smb | ProtocolKind::S3
+                    )
+                {
+                    return;
+                }
+                let name = std::mem::take(&mut self.draft.name);
+                self.new_identity(protocol);
+                self.draft.name = name;
+                return;
+            }
             self.host_form = Default::default();
             self.draft.set_protocol(protocol);
             self.text_editor.clear_secret();
         }
-        self.focused_target = if protocol == ProtocolKind::Ssh {
+        self.focused_target = if protocol == ProtocolKind::Ssh && self.host_form.identity.is_none()
+        {
             FocusedTarget::ProfileHost
         } else {
             FocusedTarget::ProfileName
         };
     }
 
-    fn identity_draft(&self) -> Result<SshIdentity, String> {
+    fn identity_draft(&self) -> Result<LoginIdentity, String> {
         let mut id = self.host_form.identity.clone().ok_or("未选中身份")?;
-        id.username = self.draft.username.trim().to_owned();
+        id.username = if id.protocol == ProtocolKind::S3 {
+            String::new()
+        } else {
+            self.draft.username.trim().to_owned()
+        };
         id.name = self.draft.name.trim().to_owned();
-        id.key_path = (!self.draft.key_path.trim().is_empty())
+        id.key_path = (id.protocol == ProtocolKind::Ssh && !self.draft.key_path.trim().is_empty())
             .then(|| PathBuf::from(self.draft.key_path.trim()));
         id.has_password |= !self.host_form.secret.is_empty();
         id.validate().map_err(|e| e.to_string())?;
         Ok(id)
     }
 
-    fn store_identity(&mut self, identity: SshIdentity) -> bool {
+    fn store_identity(&mut self, identity: LoginIdentity) -> bool {
         let fill = self.host_form.nested().then(|| identity.clone());
         let mut next = self.settings.clone();
-        let records = &mut next.settings_mut().ssh_identities;
+        let records = &mut next.settings_mut().login_identities;
         if let Some(current) = records.iter_mut().find(|r| r.id == identity.id) {
             *current = identity;
         } else {
@@ -223,7 +262,7 @@ impl RtermxApp {
         true
     }
 
-    fn commit_form(&mut self, identity: Option<SshIdentity>) -> bool {
+    fn commit_form(&mut self, identity: Option<LoginIdentity>) -> bool {
         match identity {
             Some(entry) => self.store_identity(entry),
             None => self.save_new_profile(),
@@ -238,10 +277,7 @@ impl RtermxApp {
             self.create_keypair(cx);
             return;
         }
-        if self.draft.protocol != ProtocolKind::Ssh {
-            self.save_new_profile();
-            return;
-        }
+        self.hide_credential();
         let identity = if self.host_form.identity.is_some() {
             match self.identity_draft() {
                 Ok(record) => Some(record),
@@ -257,17 +293,37 @@ impl RtermxApp {
             .host_form
             .selected
             .as_ref()
-            .filter(|s| s.has_password && s.username == self.draft.username)
-            .map(|s| LoginKey::identity(&s.id));
-        if self.host_form.secret.is_empty() && from.is_none() {
+            .filter(|s| {
+                s.has_password
+                    && s.protocol == self.draft.protocol
+                    && (s.protocol == ProtocolKind::S3 || s.username == self.draft.username)
+            })
+            .map(LoginKey::for_identity);
+        let empty = self.host_form.secret.is_empty()
+            && self.host_form.access_id.is_empty()
+            && self.host_form.token.is_empty();
+        if empty && from.is_none() {
             self.commit_form(identity);
             return;
         }
+        if !empty
+            && self.draft.protocol == ProtocolKind::S3
+            && (self.host_form.access_id.trim().is_empty() || self.host_form.secret.is_empty())
+        {
+            self.draft.error = Some("请同时填写访问密钥 ID 和访问密钥".into());
+            return;
+        }
+        if self.draft.protocol == ProtocolKind::Smb && self.draft.username.trim().is_empty() {
+            self.draft.error = Some("保存 SMB 密码时请填写用户名".into());
+            return;
+        }
         let dest = if let Some(record) = &identity {
-            LoginKey::identity(&record.id)
+            LoginKey::for_identity(record)
         } else {
             let profile = match self.pending_profile().and_then(|p| {
-                self.store.ssh_gateways(&p)?;
+                if p.kind() == ProtocolKind::Ssh {
+                    self.store.ssh_gateways(&p)?;
+                }
                 Ok(p)
             }) {
                 Ok(p) => p,
@@ -276,7 +332,13 @@ impl RtermxApp {
                     return;
                 }
             };
-            let Some(key) = LoginKey::ssh_password(&profile) else {
+            let key = if profile.kind() == ProtocolKind::Ssh {
+                LoginKey::ssh_password(&profile)
+            } else {
+                LoginKey::for_profile(&profile)
+            };
+            let Some(key) = key else {
+                self.draft.error = Some("本地终端无需登录凭据".into());
                 return;
             };
             key
@@ -286,6 +348,8 @@ impl RtermxApp {
         self.focused_target = FocusedTarget::None;
         self.text_editor.clear_secret();
         let password = self.host_form.secret.clone();
+        let access_id = self.host_form.access_id.clone();
+        let token = self.host_form.token.clone();
         let vault = self.vault.clone();
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -294,16 +358,15 @@ impl RtermxApp {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let password = if password.is_empty() {
-                        let key = from.ok_or("请选择登录身份")?;
+                    let login = if let Some(source) = from {
                         storage
-                            .read_password(&key)?
-                            .ok_or("找不到身份密码，请在「连接中心 → 登录凭据」更新该身份")?
+                            .stored_login(&source)?
+                            .ok_or("找不到通用凭据，请在「登录凭据」中更新")?
                     } else {
-                        password
+                        rtermx_desktop::StoredLogin::new(access_id.trim(), &password, &token)?
                     };
-                    let previous = storage.read_password(&target)?;
-                    storage.set_password(&target, &password)?;
+                    let previous = storage.stored_login(&target)?;
+                    storage.save_login(&target, &login)?;
                     Ok::<_, String>(previous)
                 })
                 .await;
@@ -311,7 +374,7 @@ impl RtermxApp {
                 Err(e) => {
                     let _ = this.update(cx, |app, cx| {
                         app.host_form.saving = false;
-                        app.draft.error = Some(format!("密码未保存，{e}"));
+                        app.draft.error = Some(format!("凭据未保存，{e}"));
                         cx.notify();
                     });
                 }
@@ -329,7 +392,7 @@ impl RtermxApp {
                             .background_executor()
                             .spawn(async move {
                                 match previous {
-                                    Some(old) => vault.set_password(&dest, &old),
+                                    Some(old) => vault.save_login(&dest, &old),
                                     None => vault.forget(&dest),
                                 }
                             })
@@ -351,7 +414,7 @@ impl RtermxApp {
 
     fn remove_identity_record(&mut self, id: &str) -> Result<(), String> {
         let mut next = self.settings.clone();
-        next.settings_mut().ssh_identities.retain(|r| r.id != id);
+        next.settings_mut().login_identities.retain(|r| r.id != id);
         next.save().map_err(|e| e.to_string())?;
         self.settings = next;
         Ok(())
@@ -361,7 +424,7 @@ impl RtermxApp {
         let Some(record) = self
             .settings
             .settings()
-            .ssh_identities
+            .login_identities
             .iter()
             .find(|r| r.id == id)
         else {
@@ -380,20 +443,20 @@ impl RtermxApp {
         // Retain the record if the OS store is locked. If writing settings
         // fails, restore the old secret before enabling another edit.
         let vault = self.vault.clone();
-        let key = LoginKey::identity(&id);
+        let key = LoginKey::for_identity(record);
         cx.spawn(async move |this, cx| {
             let storage = vault.clone();
             let original = key.clone();
             let removed = cx
                 .background_executor()
                 .spawn(async move {
-                    let previous = storage.read_password(&original)?;
+                    let previous = storage.stored_login(&original)?;
                     storage.forget(&original)?;
                     Ok::<_, String>(previous)
                 })
                 .await;
             let error = match removed {
-                Err(e) => Some(format!("未能清除身份密码，{e}")),
+                Err(e) => Some(format!("未能清除通用凭据，{e}")),
                 Ok(previous) => {
                     let failure = this
                         .update(cx, |app, _| app.remove_identity_record(&id))
@@ -403,7 +466,7 @@ impl RtermxApp {
                         && let Some(old) = previous
                         && let Err(e) = cx
                             .background_executor()
-                            .spawn(async move { vault.set_password(&key, &old) })
+                            .spawn(async move { vault.save_login(&key, &old) })
                             .await
                     {
                         Some(format!("无法恢复原凭据，请检查系统凭据存储。{e}"))
@@ -465,16 +528,11 @@ mod tests {
         cx.simulate_resize(size(px(1260.), px(780.)));
         cx.run_until_parked();
         click(cx, "library-credentials");
-        for id in [
-            "keychain-identities",
-            "keychain-keys",
-            "keychain-credentials",
-            "credential-details-jump",
-            "credential-details-s3",
-        ] {
+        for id in ["keychain-identities", "keychain-keys"] {
             assert!(cx.debug_bounds(id).is_some());
         }
-        click(cx, "credential-add-identity");
+        assert!(cx.debug_bounds("keychain-credentials").is_none());
+        click(cx, "credential-new");
         assert!(cx.debug_bounds("modal-host").is_none());
         click(cx, "modal-profile-name");
         cx.simulate_input("开发身份");
@@ -492,12 +550,17 @@ mod tests {
         let identity = view.read_with(cx, |app, _| {
             assert!(!app.show_new_profile_modal, "{:?}", app.draft.error);
             assert!(app.host_form.secret.is_empty());
-            app.settings.settings().ssh_identities[0].clone()
+            app.settings.settings().login_identities[0].clone()
         });
         assert_eq!(identity.name, "开发身份");
         assert!(identity.has_password);
         assert_eq!(identity.username, "operator");
-        click(cx, "credential-new");
+        click(cx, "library-connections");
+        view.update(cx, |app, cx| {
+            app.open_new_profile_modal(Some(ProtocolKind::Ssh));
+            cx.notify();
+        });
+        cx.run_until_parked();
         assert_eq!(
             view.read_with(cx, |app, _| app.focused_target),
             FocusedTarget::ProfileHost
@@ -720,13 +783,17 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("settings.toml");
         let mut settings = SettingsStore::load_or_default(&path).unwrap();
-        settings.settings_mut().ssh_identities.push(SshIdentity {
-            id: "one".into(),
-            name: "测试".into(),
-            username: "user".into(),
-            key_path: None,
-            has_password: true,
-        });
+        settings
+            .settings_mut()
+            .login_identities
+            .push(LoginIdentity {
+                protocol: ProtocolKind::Ssh,
+                id: "one".into(),
+                name: "测试".into(),
+                username: "user".into(),
+                key_path: None,
+                has_password: true,
+            });
         fs::create_dir(&path).unwrap();
         let (view, cx) = cx.add_window_view(|_, cx| {
             RtermxApp::with_dependencies(
@@ -743,7 +810,7 @@ mod tests {
         });
         cx.run_until_parked();
         view.read_with(cx, |app, _| {
-            assert_eq!(app.settings.settings().ssh_identities.len(), 1);
+            assert_eq!(app.settings.settings().login_identities.len(), 1);
             assert_eq!(
                 &**app.vault.read_password(&key).unwrap().unwrap(),
                 "disposable"
@@ -754,10 +821,178 @@ mod tests {
         view.update(cx, |app, cx| app.delete_identity("one".into(), cx));
         cx.run_until_parked();
         view.read_with(cx, |app, _| {
-            assert!(app.settings.settings().ssh_identities.is_empty());
+            assert!(app.settings.settings().login_identities.is_empty());
             assert!(app.vault.read_password(&key).unwrap().is_none());
             assert!(app.management.credential_error.is_none());
         });
+    }
+
+    #[gpui::test]
+    fn reusable_storage_logins_are_opt_in_scoped_and_independent(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let prefs = dir.path().join("settings.toml");
+        let path = dir.path().join("connections.toml");
+        ProfileStore::new_in_memory().save_to_path(&path).unwrap();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let app = RtermxApp::with_dependencies(
+                ProfileStore::load_or_default(&path).unwrap(),
+                SettingsStore::load_or_default(&prefs).unwrap(),
+                Arc::new(SystemTerminalLauncher),
+                cx,
+            );
+            window.focus(&app.focus_handle, cx);
+            app
+        });
+        cx.simulate_resize(size(px(1260.), px(820.)));
+        cx.run_until_parked();
+        click(cx, "library-credentials");
+        click(cx, "credential-new");
+        assert!(cx.debug_bounds("modal-proto-local").is_none());
+        click(cx, "modal-proto-s3");
+        assert!(cx.debug_bounds("modal-s3-bucket").is_none());
+        assert!(cx.debug_bounds("modal-host").is_none());
+        for (id, value) in [
+            ("modal-profile-name", "构建凭据"),
+            ("modal-s3-access-id", "test-access-id"),
+            ("modal-storage-password", "test-secret-value"),
+            ("modal-s3-token", "test-session-token"),
+        ] {
+            click(cx, id);
+            cx.simulate_input(value);
+        }
+        click(cx, "modal-save");
+        let saved = SettingsStore::load_or_default(&prefs).unwrap();
+        let first = saved.settings().login_identities.first().unwrap().clone();
+        assert_eq!(first.name, "构建凭据");
+        assert_eq!(first.protocol, ProtocolKind::S3);
+        assert!(first.username.is_empty());
+        let shared = LoginKey::for_identity(&first);
+        let check = |app: &RtermxApp, key: &LoginKey| {
+            let login = app.vault.load(key).unwrap().unwrap();
+            assert!(
+                login.username == "test-access-id"
+                    && login.password == "test-secret-value"
+                    && login.token == "test-session-token"
+            );
+        };
+        view.read_with(cx, |app, _| {
+            assert!(app.store.profiles().is_empty());
+            check(app, &shared);
+        });
+        for bucket in ["demo-one", "demo-two"] {
+            view.update(cx, |app, cx| {
+                app.open_new_profile_modal(Some(ProtocolKind::S3));
+                app.draft.s3_bucket = bucket.into();
+                cx.notify();
+            });
+            cx.run_until_parked();
+            click(cx, "host-identities");
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            view.read_with(cx, |app, _| {
+                assert!(app.host_form.selected.is_some());
+                assert!(
+                    app.host_form.access_id.is_empty()
+                        && app.host_form.secret.is_empty()
+                        && app.host_form.token.is_empty()
+                );
+            });
+            click(cx, "modal-save");
+            assert!(!view.read_with(cx, |app, _| app.show_new_profile_modal));
+        }
+        let store = ProfileStore::load_from_path(&path).unwrap();
+        let [a, b] = store.profiles() else {
+            panic!("two buckets")
+        };
+        let first_key = LoginKey::for_profile(a).unwrap();
+        let second_key = LoginKey::for_profile(b).unwrap();
+        view.update(cx, |app, cx| {
+            check(app, &first_key);
+            check(app, &second_key);
+            app.open_edit_profile(&a.id);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        for (id, value) in [
+            ("modal-s3-access-id", "new-access-id"),
+            ("modal-storage-password", "new-secret-value"),
+        ] {
+            click(cx, id);
+            cx.simulate_input(value);
+        }
+        click(cx, "modal-save");
+        view.update(cx, |app, cx| {
+            assert!(!app.show_new_profile_modal);
+            let login = app.vault.load(&first_key).unwrap().unwrap();
+            assert!(
+                login.username == "new-access-id"
+                    && login.password == "new-secret-value"
+                    && login.token.is_empty()
+            );
+            check(app, &second_key);
+            check(app, &shared);
+            app.open_new_profile_modal(Some(ProtocolKind::Smb));
+            app.draft.host = "files.example.net".into();
+            app.draft.smb_share = "demo".into();
+            assert!(app.choices(Picker::Identity).is_empty());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        click(cx, "host-identities");
+        click(cx, "host-create-option");
+        assert!(cx.debug_bounds("modal-proto-ssh").is_none());
+        click(cx, "modal-profile-name");
+        cx.simulate_input("共享盘");
+        click(cx, "modal-username");
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        });
+        cx.simulate_input("guest");
+        click(cx, "modal-storage-password");
+        cx.simulate_input("test-smb-password");
+        click(cx, "modal-save");
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.draft.host, "files.example.net");
+            assert_eq!(app.draft.username, "guest");
+            assert_eq!(
+                app.host_form.selected.as_ref().unwrap().protocol,
+                ProtocolKind::Smb
+            );
+        });
+        click(cx, "modal-save");
+        view.update(cx, |app, cx| {
+            assert_eq!(app.settings.settings().login_identities.len(), 2);
+            let third_key = LoginKey::for_profile(&app.store.profiles()[2]).unwrap();
+            assert!(
+                app.vault
+                    .read_password(&third_key)
+                    .unwrap()
+                    .unwrap()
+                    .as_str()
+                    == "test-smb-password"
+            );
+            app.delete_identity(first.id.clone(), cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(app.vault.load(&shared).unwrap().is_none());
+            check(app, &second_key);
+        });
+        for file in [&path, &prefs] {
+            let config = fs::read_to_string(file).unwrap();
+            for value in [
+                "test-access-id",
+                "test-secret-value",
+                "test-session-token",
+                "new-access-id",
+                "new-secret-value",
+                "test-smb-password",
+            ] {
+                assert!(!config.contains(value));
+            }
+        }
     }
 
     #[gpui::test]

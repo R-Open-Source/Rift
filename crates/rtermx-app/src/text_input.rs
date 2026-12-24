@@ -22,6 +22,8 @@ pub(super) fn field_label(target: FocusedTarget) -> Option<&'static str> {
         FocusedTarget::ProfileGroup => "分组",
         FocusedTarget::ProfileTags => "标签",
         FocusedTarget::ProfilePassword => "登录密码",
+        FocusedTarget::ProfileAccessId => "访问密钥 ID",
+        FocusedTarget::ProfileToken => "会话令牌",
         FocusedTarget::KeyConfirmation => "确认口令",
         FocusedTarget::ProfileHost => "主机地址",
         FocusedTarget::ProfilePort => "端口",
@@ -45,6 +47,20 @@ pub(super) fn field_label(target: FocusedTarget) -> Option<&'static str> {
         FocusedTarget::CustomTermExecArgs => "执行命令参数",
         _ => return None,
     })
+}
+
+impl FocusedTarget {
+    fn is_secret(self) -> bool {
+        matches!(
+            self,
+            Self::AuthSecret
+                | Self::AuthToken
+                | Self::ProfilePassword
+                | Self::ProfileAccessId
+                | Self::ProfileToken
+                | Self::KeyConfirmation
+        )
+    }
 }
 
 #[derive(Default)]
@@ -84,13 +100,7 @@ impl TextEditor {
     }
 
     pub(super) fn clear_secret(&mut self) {
-        if matches!(
-            self.target,
-            FocusedTarget::AuthSecret
-                | FocusedTarget::AuthToken
-                | FocusedTarget::ProfilePassword
-                | FocusedTarget::KeyConfirmation
-        ) {
+        if self.target.is_secret() {
             zeroize::Zeroize::zeroize(&mut self.content);
             self.marked = None;
             self.selection = 0..0;
@@ -295,7 +305,10 @@ impl RtermxApp {
         }
         if matches!(
             self.focused_target,
-            FocusedTarget::ProfilePassword | FocusedTarget::ProfileUsername
+            FocusedTarget::ProfilePassword
+                | FocusedTarget::ProfileAccessId
+                | FocusedTarget::ProfileToken
+                | FocusedTarget::ProfileUsername
         ) {
             self.host_form.reset_choice();
         }
@@ -319,16 +332,7 @@ impl RtermxApp {
         let editor = &mut self.text_editor;
         match key {
             "a" if shortcut => editor.select_all(),
-            "c" | "x"
-                if shortcut
-                    && matches!(
-                        self.focused_target,
-                        FocusedTarget::AuthSecret
-                            | FocusedTarget::AuthToken
-                            | FocusedTarget::ProfilePassword
-                            | FocusedTarget::KeyConfirmation
-                    ) =>
-            {
+            "c" | "x" if shortcut && self.focused_target.is_secret() => {
                 return true;
             }
             "c" | "x" if shortcut => {
@@ -432,13 +436,7 @@ impl EntityInputHandler for RtermxApp {
         _: &mut Context<Self>,
     ) -> Option<String> {
         self.sync_text_editor();
-        if matches!(
-            self.focused_target,
-            FocusedTarget::AuthSecret
-                | FocusedTarget::AuthToken
-                | FocusedTarget::ProfilePassword
-                | FocusedTarget::KeyConfirmation
-        ) {
+        if self.focused_target.is_secret() {
             return None;
         }
         let range = self.text_editor.utf16_to_bytes(range);
@@ -649,13 +647,7 @@ impl InputText {
             entity,
             target,
             // Retain byte offsets for the native UTF-8 selection and composition APIs.
-            value: if matches!(
-                target,
-                FocusedTarget::AuthSecret
-                    | FocusedTarget::AuthToken
-                    | FocusedTarget::ProfilePassword
-                    | FocusedTarget::KeyConfirmation
-            ) {
+            value: if target.is_secret() {
                 "*".repeat(value.len()).into()
             } else {
                 value.to_owned().into()

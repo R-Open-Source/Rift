@@ -79,6 +79,8 @@ pub enum FocusedTarget {
     ProfileGroup,
     ProfileTags,
     ProfilePassword,
+    ProfileAccessId,
+    ProfileToken,
     KeyConfirmation,
     HostPickerSearch,
     ProfileHost,
@@ -463,6 +465,7 @@ impl RtermxApp {
     }
 
     pub fn close_new_profile_modal(&mut self) {
+        self.hide_credential();
         self.text_editor.clear_secret();
         if self.restore_parent_form() {
             return;
@@ -979,6 +982,17 @@ impl RtermxApp {
                     FocusedTarget::ProfilePassword,
                     FocusedTarget::KeyConfirmation,
                 ],
+                ProtocolKind::S3 if self.host_form.identity.is_some() => &[
+                    FocusedTarget::ProfileName,
+                    FocusedTarget::ProfileAccessId,
+                    FocusedTarget::ProfilePassword,
+                    FocusedTarget::ProfileToken,
+                ],
+                ProtocolKind::Smb if self.host_form.identity.is_some() => &[
+                    FocusedTarget::ProfileName,
+                    FocusedTarget::ProfileUsername,
+                    FocusedTarget::ProfilePassword,
+                ],
                 ProtocolKind::Ssh if self.host_form.identity.is_some() => &[
                     FocusedTarget::ProfileName,
                     FocusedTarget::ProfileUsername,
@@ -1005,6 +1019,7 @@ impl RtermxApp {
                     FocusedTarget::ProfileUsername,
                     FocusedTarget::ProfileRemotePath,
                     FocusedTarget::ProfileKeyPath,
+                    FocusedTarget::ProfilePassword,
                 ],
                 ProtocolKind::Smb => &[
                     FocusedTarget::ProfileName,
@@ -1016,6 +1031,7 @@ impl RtermxApp {
                     FocusedTarget::ProfileSmbShare,
                     FocusedTarget::ProfileSmbDomain,
                     FocusedTarget::ProfileRemotePath,
+                    FocusedTarget::ProfilePassword,
                 ],
                 ProtocolKind::S3 => &[
                     FocusedTarget::ProfileName,
@@ -1025,6 +1041,9 @@ impl RtermxApp {
                     FocusedTarget::ProfileS3Region,
                     FocusedTarget::ProfileS3Endpoint,
                     FocusedTarget::ProfileS3Prefix,
+                    FocusedTarget::ProfileAccessId,
+                    FocusedTarget::ProfilePassword,
+                    FocusedTarget::ProfileToken,
                 ],
             }
         } else {
@@ -1126,7 +1145,9 @@ impl RtermxApp {
         if key == "escape" {
             cx.stop_propagation();
             if self.show_new_profile_modal {
-                self.close_new_profile_modal();
+                if !self.dismiss_personal_action() {
+                    self.close_new_profile_modal();
+                }
                 cx.notify();
                 return;
             }
@@ -1236,6 +1257,8 @@ impl RtermxApp {
                 | FocusedTarget::ProfileGroup
                 | FocusedTarget::ProfileTags
                 | FocusedTarget::ProfilePassword
+                | FocusedTarget::ProfileAccessId
+                | FocusedTarget::ProfileToken
                 | FocusedTarget::KeyConfirmation
                 | FocusedTarget::ProfileHost
                 | FocusedTarget::ProfilePort
@@ -1296,6 +1319,8 @@ impl RtermxApp {
             FocusedTarget::ProfileGroup => Some(&mut self.draft.group),
             FocusedTarget::ProfileTags => Some(&mut self.draft.tags),
             FocusedTarget::ProfilePassword => Some(&mut self.host_form.secret),
+            FocusedTarget::ProfileAccessId => Some(&mut self.host_form.access_id),
+            FocusedTarget::ProfileToken => Some(&mut self.host_form.token),
             FocusedTarget::KeyConfirmation => Some(&mut self.host_form.confirm),
             FocusedTarget::HostPickerSearch => Some(&mut self.host_form.search),
             FocusedTarget::ProfileHost => Some(&mut self.draft.host),
@@ -1375,7 +1400,16 @@ impl RtermxApp {
                 _ => text_input::field_label(target),
             }
         } else if self.host_form.identity.is_some() && target == FocusedTarget::ProfileName {
-            Some("身份名称")
+            Some("凭据名称")
+        } else if self.draft.protocol == ProtocolKind::S3
+            && target == FocusedTarget::ProfilePassword
+        {
+            Some("访问密钥")
+        } else if self.draft.protocol == ProtocolKind::Sftp
+            && target == FocusedTarget::ProfilePassword
+            && !self.draft.key_path.trim().is_empty()
+        {
+            Some("私钥口令")
         } else {
             text_input::field_label(target)
         };
@@ -2028,7 +2062,16 @@ impl RtermxApp {
                 6.,
                 self.motion_enabled(cx),
             ));
+        let new_identity = self
+            .host_form
+            .identity
+            .as_ref()
+            .is_some_and(|i| i.name.is_empty())
+            && !self.host_form.nested();
         for &kind in ProtocolKind::ALL {
+            if identity && matches!(kind, ProtocolKind::LocalTerminal | ProtocolKind::Sftp) {
+                continue;
+            }
             if kind == ProtocolKind::Sftp
                 && !self
                     .editing_profile_id
@@ -2130,6 +2173,7 @@ impl RtermxApp {
                 .flex_shrink_0()
                 .gap(px(if compact { 6. } else { 12. }));
         match self.draft.protocol {
+            ProtocolKind::S3 | ProtocolKind::Smb if identity => {}
             ProtocolKind::LocalTerminal => {
                 fields = fields
                     .child(self.render_col_input_box(
@@ -2292,6 +2336,10 @@ impl RtermxApp {
             }
         }
 
+        if self.draft.protocol.supports_filesystem() {
+            fields = fields.child(self.storage_login_fields(palette, compact, cx));
+        }
+
         let header = div()
             .flex()
             .items_center()
@@ -2310,9 +2358,9 @@ impl RtermxApp {
                             .as_ref()
                             .is_some_and(|s| !s.name.is_empty())
                         {
-                            "编辑 SSH 身份"
+                            "编辑通用凭据"
                         } else {
-                            "新建 SSH 身份"
+                            "新建通用凭据"
                         }
                     } else if gateway {
                         "新建跳板机"
@@ -2355,7 +2403,7 @@ impl RtermxApp {
                 } else if creating_key {
                     "生成密钥对"
                 } else if identity {
-                    "保存身份"
+                    "保存凭据"
                 } else if gateway {
                     "保存并使用"
                 } else if self.is_editing_profile() {
@@ -2391,12 +2439,14 @@ impl RtermxApp {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(header)
             .children(common)
-            .when(!identity && !creating_key && !gateway, |s| {
-                s.child(proto_row)
-            })
-            .when(identity || creating_key || gateway, |s| {
-                s.child(div().h(px(15.)).flex_shrink_0())
-            })
+            .when(
+                (!identity || new_identity) && !creating_key && !gateway,
+                |s| s.child(proto_row),
+            )
+            .when(
+                (identity && !new_identity) || creating_key || gateway,
+                |s| s.child(div().h(px(15.)).flex_shrink_0()),
+            )
             .child(
                 div()
                     .id("profile-fields")

@@ -1924,14 +1924,16 @@ fn credentials_share_the_center_and_never_activate_a_hidden_connection(cx: &mut 
     assert!(cx.debug_bounds("connection-search").is_none());
     assert!(cx.debug_bounds("keychain-page").is_some());
     assert!(cx.debug_bounds("btn-keychain").is_none());
-    assert!(cx.debug_bounds("credential-details-node").is_some());
-    assert!(cx.debug_bounds("credential-details-bucket").is_some());
+    assert!(cx.debug_bounds("keychain-credentials").is_none());
+    assert!(cx.debug_bounds("credential-new").is_some());
+    assert!(cx.debug_bounds("credential-details-node").is_none());
+    assert!(cx.debug_bounds("credential-details-bucket").is_none());
     assert!(cx.debug_bounds("workspace-tabs").is_none());
     click(cx, "credential-search");
     cx.simulate_input("dev-bucket");
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
-    assert!(cx.debug_bounds("credential-details-bucket").is_some());
+    assert!(cx.debug_bounds("credential-details-bucket").is_none());
     assert!(cx.debug_bounds("credential-details-node").is_none());
     assert!(view.read_with(cx, |app, _| app.tabs().is_empty()));
     click(cx, "library-connections");
@@ -1940,7 +1942,7 @@ fn credentials_share_the_center_and_never_activate_a_hidden_connection(cx: &mut 
     assert!(cx.debug_bounds("credential-details-node").is_none());
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
-    assert!(cx.debug_bounds("credential-details-node").is_some());
+    assert!(cx.debug_bounds("credential-details-node").is_none());
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
     assert!(cx.debug_bounds("connection-library").is_some());

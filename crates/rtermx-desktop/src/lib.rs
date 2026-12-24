@@ -13,7 +13,7 @@ mod recycle;
 pub use recycle::{TRASH_LABEL, move_to_trash};
 pub mod remote_edit;
 mod ssh;
-pub use credentials::{CredentialVault, LoginKey, STORE_NAME};
+pub use credentials::{CredentialVault, LoginKey, STORE_NAME, StoredLogin};
 pub use ssh::keys::{generate_key, public_companion, read_public_key};
 pub use ssh::{SshLink, SshOptions, SshPrompt, change_forward, handle_askpass};
 mod external_terminal;

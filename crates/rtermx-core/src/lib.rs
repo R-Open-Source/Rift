@@ -29,7 +29,7 @@ pub use session::{
     ShellSession, TerminalCell, TerminalColor, TerminalSize, TerminalSnapshot,
 };
 pub use store::{
-    AppSettings, FileColumnWidths, ProfileStore, SettingsStore, ShortcutBinding, SshIdentity,
+    AppSettings, FileColumnWidths, LoginIdentity, ProfileStore, SettingsStore, ShortcutBinding,
     TerminalCursorStyle, WindowMaterial,
 };
 pub use terminal::{

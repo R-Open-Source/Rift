@@ -738,11 +738,18 @@ fn server_to_server_with_builtin_auth_and_drag(cx: &mut TestAppContext) {
     click(cx, "files-saved-1-bucket");
     assert!(cx.debug_bounds("file-overlay-card").is_none());
     click(cx, "show-connections");
-    click(cx, "library-credentials");
+    click(cx, "profile-more-bucket");
+    click(cx, "edit-bucket");
+    click(cx, "credential-reveal-bucket");
+    assert!(cx.debug_bounds("credential-revealed").is_some());
     click(cx, "credential-forget-bucket");
     click(cx, "credential-confirm-bucket");
     assert!(cx.debug_bounds("credential-forget-bucket").is_none());
+    click(cx, "modal-cancel");
+    click(cx, "profile-more-share");
+    click(cx, "edit-share");
     assert!(cx.debug_bounds("credential-forget-share").is_some());
+    click(cx, "modal-cancel");
     click(cx, "show-transfers");
     click(cx, "files-location-1");
     click(cx, "files-saved-1-bucket");
@@ -1542,10 +1549,12 @@ fn file_picker_never_starts_a_shell_and_explicit_ssh_still_shares_one_login(
         "login\nlogin\nlogin\n"
     );
     click(cx, "show-connections");
-    click(cx, "library-credentials");
+    click(cx, "profile-more-gateway");
+    click(cx, "edit-gateway");
     click(cx, "credential-forget-gateway");
     click(cx, "credential-confirm-gateway");
     assert!(cx.debug_bounds("credential-forget-gateway").is_none());
+    click(cx, "modal-cancel");
     click(cx, "tab-close-5");
     assert!(!view.read_with(cx, |app, _| app.forwarding_active(1)));
     view.update(cx, |app, cx| app.open_profile_async(profile, cx));

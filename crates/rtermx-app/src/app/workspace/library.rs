@@ -602,7 +602,7 @@ impl RtermxApp {
                 if compact {
                     "搜索"
                 } else if credentials {
-                    "搜索密钥、身份或连接"
+                    "搜索凭据、用户名或密钥"
                 } else if narrow {
                     "搜索连接"
                 } else {
@@ -657,11 +657,13 @@ impl RtermxApp {
                 .child(icon_button(
                     "credential-refresh",
                     Icon::Restart,
-                    "刷新密钥和保存状态",
+                    "刷新密钥",
                     p,
                     cx.listener(|app, _, _, cx| {
+                        app.hide_credential();
+                        app.management.credential_error = None;
                         app.refresh_local_keys(cx);
-                        app.refresh_credentials(cx);
+                        cx.notify();
                     }),
                 ))
                 .child(
@@ -679,11 +681,11 @@ impl RtermxApp {
                         .text_color(p.text_on_accent)
                         .button_motion()
                         .hover(move |s| s.bg(p.accent.blend(p.text_primary.opacity(0.13))))
-                        .tooltip(hint("新建连接", p))
+                        .tooltip(hint("新建凭据", p))
                         .child(Icon::Plus.draw(16., p.text_on_accent))
-                        .when(!compact, |s| s.child("新建连接"))
+                        .when(!compact, |s| s.child("新建凭据"))
                         .on_click(cx.listener(|app, _, _, cx| {
-                            app.open_new_profile_modal(Some(ProtocolKind::Ssh));
+                            app.new_identity(ProtocolKind::Ssh);
                             cx.notify();
                         })),
                 );

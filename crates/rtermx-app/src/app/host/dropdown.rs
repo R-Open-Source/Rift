@@ -302,7 +302,7 @@ impl RtermxApp {
             }))
     }
 
-    pub(super) fn identity_button(
+    pub(in crate::app) fn identity_button(
         &self,
         p: ThemePalette,
         cx: &mut Context<Self>,
@@ -311,7 +311,7 @@ impl RtermxApp {
             .host_form
             .selected
             .as_ref()
-            .map_or("选择身份", |s| s.name.as_str());
+            .map_or("选择通用凭据", |s| s.name.as_str());
         control("host-identities")
             .relative()
             .h(px(31.))
@@ -329,7 +329,7 @@ impl RtermxApp {
             .child(Icon::Identity.draw(15., p.accent))
             .child(div().min_w(px(0.)).truncate().child(selected.to_owned()))
             .child(Icon::Down.draw(13., p.accent))
-            .tooltip(hint("填入登录身份", p))
+            .tooltip(hint("填入通用凭据", p))
             .on_click(
                 cx.listener(|app, _, window, cx| app.toggle_picker(Picker::Identity, window, cx)),
             )
@@ -365,7 +365,7 @@ impl RtermxApp {
         let (icon, empty, create) = match kind {
             Picker::Gateway => (Icon::Server, "暂无可用的 SSH 主机", "新建跳板机"),
             Picker::Key => (Icon::Key, "暂无密钥", "新建密钥"),
-            Picker::Identity => (Icon::Identity, "暂无登录身份", "新建身份"),
+            Picker::Identity => (Icon::Identity, "暂无通用凭据", "新建凭据"),
             Picker::Group => (Icon::Folder, "输入名称可新建分组", ""),
             Picker::Tags => (Icon::Tag, "输入标签，用逗号分隔", ""),
             Picker::Value(_) => (Icon::Check, "没有匹配项", ""),
@@ -469,7 +469,7 @@ impl RtermxApp {
         if rich {
             let placeholder = match kind {
                 Picker::Key => "搜索密钥或路径",
-                Picker::Identity => "搜索身份或用户名",
+                Picker::Identity => "搜索凭据或用户名",
                 _ => "搜索名称或地址",
             };
             panel = panel.child(self.render_col_input_box(

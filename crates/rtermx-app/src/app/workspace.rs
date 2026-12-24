@@ -404,6 +404,7 @@ impl RtermxApp {
     }
 
     pub(super) fn begin_profile_form(&mut self) {
+        self.hide_credential();
         self.ui.menu = None;
         self.ui.previous_focus.get_or_insert(self.focused_target);
         self.show_new_profile_modal = true;

@@ -66,6 +66,19 @@ impl LoginKey {
             .flatten()
     }
 
+    pub fn for_identity(identity: &rtermx_core::LoginIdentity) -> Self {
+        // Preserve all existing SSH identity keys. Never interpret an object
+        // storage key as a password after a metadata change.
+        match identity.protocol {
+            rtermx_core::ProtocolKind::Ssh => Self::identity(&identity.id),
+            kind => Self(format!(
+                "{}-{}",
+                kind.scheme(),
+                Self::identity(&identity.id).0
+            )),
+        }
+    }
+
     pub fn identity(id: &str) -> Self {
         Self(format!("identity-{:x}", Sha256::digest(id.as_bytes())))
     }
@@ -82,6 +95,27 @@ impl LoginKey {
         }
         key.0.push_str(kind);
         Some(key)
+    }
+}
+
+/// An opaque credential for explicit copies and transactional rollback.
+/// Only the vault can decode or persist its contents.
+pub struct StoredLogin(Login);
+
+impl StoredLogin {
+    pub fn new(username: &str, password: &str, token: &str) -> Result<Self, String> {
+        if password.is_empty()
+            || [username, password, token]
+                .iter()
+                .any(|s| s.contains(['\0', '\n', '\r']))
+        {
+            return Err("凭据不能为空或包含换行".into());
+        }
+        Ok(Self(Login {
+            username: username.to_owned(),
+            password: password.to_owned(),
+            token: token.to_owned(),
+        }))
     }
 }
 
@@ -115,15 +149,22 @@ impl CredentialVault {
     pub fn in_memory() -> Self {
         Self(Arc::new(Mutex::new(Backend::Memory(HashMap::new()))))
     }
-    pub fn load(&self, key: &LoginKey) -> Result<Option<SessionAuth>, String> {
+    pub fn stored_login(&self, key: &LoginKey) -> Result<Option<StoredLogin>, String> {
         let guard = self.0.lock().map_err(|_| "凭据存储不可用".to_owned())?;
         let value = match &*guard {
             Backend::Memory(map) => map.get(&key.0).cloned(),
             Backend::System => os::read(key)?,
         };
         let Some(bytes) = value else { return Ok(None) };
-        let mut login: Login =
-            serde_json::from_slice(&bytes).map_err(|_| "无法解析保存的登录信息".to_owned())?;
+        serde_json::from_slice(&bytes)
+            .map(|login| Some(StoredLogin(login)))
+            .map_err(|_| "无法解析保存的登录信息".to_owned())
+    }
+
+    pub fn load(&self, key: &LoginKey) -> Result<Option<SessionAuth>, String> {
+        let Some(StoredLogin(mut login)) = self.stored_login(key)? else {
+            return Ok(None);
+        };
         Ok(Some(SessionAuth {
             username: std::mem::take(&mut login.username),
             password: std::mem::take(&mut login.password),
@@ -136,13 +177,19 @@ impl CredentialVault {
         if auth.password.is_empty() {
             return Err("无法保存空凭据".into());
         }
-        let bytes = Zeroizing::new(
-            serde_json::to_vec(&Login {
+        self.save_login(
+            key,
+            &StoredLogin(Login {
                 username: auth.username.clone(),
                 password: auth.password.clone(),
                 token: auth.token.clone(),
-            })
-            .map_err(|_| "无法编码认证信息".to_owned())?,
+            }),
+        )
+    }
+
+    pub fn save_login(&self, key: &LoginKey, login: &StoredLogin) -> Result<(), String> {
+        let bytes = Zeroizing::new(
+            serde_json::to_vec(&login.0).map_err(|_| "无法编码认证信息".to_owned())?,
         );
         let mut guard = self.0.lock().map_err(|_| "凭据存储不可用".to_owned())?;
         match &mut *guard {
@@ -158,21 +205,15 @@ impl CredentialVault {
     /// secrets to the text controls or the serializable form.
     pub fn read_password(&self, key: &LoginKey) -> Result<Option<Zeroizing<String>>, String> {
         Ok(self
-            .load(key)?
-            .map(|mut auth| Zeroizing::new(std::mem::take(&mut auth.password))))
+            .stored_login(key)?
+            .map(|mut record| Zeroizing::new(std::mem::take(&mut record.0.password))))
     }
 
     pub fn set_password(&self, key: &LoginKey, password: &str) -> Result<(), String> {
         if password.is_empty() || password.contains(['\0', '\n', '\r']) {
             return Err("登录密码不能为空或包含换行".into());
         }
-        let mut auth = SessionAuth {
-            password: password.to_owned(),
-            ..Default::default()
-        };
-        let result = self.save(key, &auth);
-        auth.password.zeroize();
-        result
+        self.save_login(key, &StoredLogin::new("", password, "")?)
     }
 
     pub fn forget(&self, key: &LoginKey) -> Result<(), String> {

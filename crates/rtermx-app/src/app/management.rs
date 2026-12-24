@@ -2,13 +2,14 @@
 //! is persisted. A socket or an "active" status never survives an app restart.
 mod forward_view;
 mod keychain;
+mod personal;
 mod reveal;
 
 use super::*;
 use gpui::FontWeight;
 use rtermx_core::{ForwardKind, ForwardRule};
 use rtermx_desktop::LoginKey;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 pub(super) struct Management {
@@ -20,11 +21,9 @@ pub(super) struct Management {
     error: Option<String>,
     deleting: Option<u64>,
     pub(super) credential_query: String,
-    credentials: HashMap<LoginKey, bool>,
+    personal: Option<personal::PersonalLogin>,
     credential_scroll: gpui::ScrollHandle,
     revealed: Option<reveal::Revealed>,
-    checking: bool,
-    check_generation: u64,
     forgetting: Option<LoginKey>,
     pub(super) key_filter: Option<PathBuf>,
     pub(super) credential_error: Option<String>,
@@ -423,6 +422,7 @@ impl RtermxApp {
         cx.notify();
     }
     pub(super) fn sync_management(&mut self, cx: &mut Context<Self>) {
+        self.sync_personal_login(cx);
         self.sync_credential_visibility();
         // A terminal owns its forwards, not the entire transport. Cancel
         // each rule on the exact original socket before releasing the link.

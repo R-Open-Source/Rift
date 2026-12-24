@@ -1517,7 +1517,7 @@ fn check_font_library(cx: &mut HeadlessAppContext, has_renderer: bool) {
 
 /// In-memory review fixtures. No keys are read and no network request is made.
 fn capture_host_library(cx: &mut HeadlessAppContext) {
-    use rtermx_core::{SettingsStore, SshAuth, SshIdentity};
+    use rtermx_core::{LoginIdentity, SettingsStore, SshAuth};
     let mut store = ProfileStore::with_starter_profiles();
     let mut settings = SettingsStore::new_in_memory();
     store.create_group("生产环境").unwrap();
@@ -1526,13 +1526,17 @@ fn capture_host_library(cx: &mut HeadlessAppContext) {
         ("ops", "运维", "ops", "id_ed25519"),
         ("build", "持续集成", "builder", "build_rsa"),
     ] {
-        settings.settings_mut().ssh_identities.push(SshIdentity {
-            id: id.into(),
-            name: name.into(),
-            username: user.into(),
-            key_path: Some(format!("~/.ssh/{key}").into()),
-            has_password: false,
-        });
+        settings
+            .settings_mut()
+            .login_identities
+            .push(LoginIdentity {
+                protocol: rtermx_core::ProtocolKind::Ssh,
+                id: id.into(),
+                name: name.into(),
+                username: user.into(),
+                key_path: Some(format!("~/.ssh/{key}").into()),
+                has_password: false,
+            });
     }
     for (id, name, uri) in [
         (
@@ -1637,9 +1641,56 @@ fn capture_host_library(cx: &mut HeadlessAppContext) {
         app.open_keychain(cx);
     });
     shot(cx, "ssh-keys.png");
-    click_at(cx, win, 460., 415.);
+    click_at(cx, win, 94., 72.);
+    cx.update_entity(&view, |app, cx| {
+        app.open_edit_profile("gateway");
+        cx.notify();
+    });
+    shot(cx, "credential-saved.png");
+    click_at(cx, win, 884., 387.);
     shot(cx, "credential-reveal.png");
-    click_at(cx, win, 460., 415.);
+    cx.update_entity(&view, |app, cx| {
+        app.close_new_profile_modal();
+        app.open_edit_profile("bucket");
+        cx.notify();
+    });
+    shot(cx, "credential-bucket.png");
+    cx.update_entity(&view, |app, cx| {
+        app.close_new_profile_modal();
+        app.open_keychain(cx);
+    });
+    shot(cx, "credential-library.png");
+    click_at(cx, win, 1180., 72.);
+    shot(cx, "credential-new.png");
+    click_at(cx, win, 1156., 263.);
+    shot(cx, "credential-new-s3.png");
+    cx.update_window(win.into(), |_, w, cx| {
+        use gpui::EntityInputHandler;
+        use rtermx_app::FocusedTarget;
+        view.update(cx, |app, cx| {
+            for (field, value) in [
+                (FocusedTarget::ProfileName, "构建服务"),
+                (FocusedTarget::ProfileAccessId, "demo-only-id"),
+                (FocusedTarget::ProfilePassword, "demo-only-secret"),
+            ] {
+                app.set_focused_target(field);
+                app.replace_text_in_range(None, value, w, cx);
+            }
+        });
+        w.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.read_entity(&view, |app, _| {
+        assert!(
+            app.settings()
+                .settings()
+                .login_identities
+                .iter()
+                .any(|id| id.protocol == rtermx_core::ProtocolKind::S3)
+        );
+    });
+    shot(cx, "credential-shared.png");
     if let Some(path) = std::env::var_os("RTERMX_CAPTURE_SETTINGS") {
         use gpui::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
         use std::io::Write;
@@ -1702,7 +1753,7 @@ fn capture_host_library(cx: &mut HeadlessAppContext) {
         cx.update_entity(&view, |app, cx| app.open_keychain(cx));
         shot(cx, "credentials-return.png");
     }
-    click_at(cx, win, 118., 67.);
+    click_at(cx, win, 306., 232.);
     shot(cx, "ssh-new-key.png");
     cx.update_window(win.into(), |_, w, _| w.remove_window())
         .unwrap();

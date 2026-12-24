@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) enum Choice {
     Gateway(String),
     PrivateKey(PathBuf),
-    Identity(SshIdentity),
+    Identity(LoginIdentity),
     Group(String),
     Tag(String),
     Field(FocusedTarget, String),
@@ -128,8 +128,9 @@ impl RtermxApp {
                 values.extend(
                     self.settings
                         .settings()
-                        .ssh_identities
+                        .login_identities
                         .iter()
+                        .filter(|id| id.protocol == ProtocolKind::Ssh)
                         .map(|id| id.username.clone()),
                 );
             }
@@ -238,12 +239,15 @@ impl RtermxApp {
             Picker::Identity => self
                 .settings
                 .settings()
-                .ssh_identities
+                .login_identities
                 .iter()
-                .filter(|s| !self.management.removing_identities.contains(&s.id))
+                .filter(|s| {
+                    s.protocol == self.draft.protocol
+                        && !self.management.removing_identities.contains(&s.id)
+                })
                 .map(|s| Row {
                     title: s.name.clone(),
-                    detail: format!("{}  ·  {}", s.username, auth_kind(s)),
+                    detail: auth_kind(s),
                     id: format!("host-identity-{}", s.id),
                     choice: Choice::Identity(s.clone()),
                 })

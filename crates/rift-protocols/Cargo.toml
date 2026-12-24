@@ -20,12 +20,13 @@ smb = { version = "0.12.1", default-features = false, features = ["async", "sign
 rust-s3 = { version = "0.39.0", default-features = false, features = ["tokio-rustls-tls-ring", "fail-on-err"] }
 futures-util = "0.3"
 zeroize = "1.9"
+# All SFTP transports use the packet codec for checked edits.
+bytes = "1"
+russh-sftp = { version = "4", features = ["raw-string"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }
 libc = "0.2"
-bytes = "1"
-russh-sftp = { version = "4", features = ["raw-string"] }
 tokio = { workspace = true, features = ["process", "io-util"] }
 
 [lints]

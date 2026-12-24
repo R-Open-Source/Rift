@@ -15,10 +15,13 @@ const SIDEBAR: f32 = 212.;
 const BAR: f32 = 46.;
 const STATUS_HEIGHT: f32 = 28.;
 const TERMINAL_FOOTER: f32 = 29.;
+pub(super) const TERMINAL_PAD_X: f32 = 16.;
+pub(super) const TERMINAL_PAD_Y: f32 = 12.;
 
 #[derive(Default)]
 pub(super) struct Workspace {
     pub(super) unified_titlebar: bool,
+    viewport: Option<(gpui::Size<Pixels>, Arc<gpui::TextSystem>)>,
     pub(super) motion: motion::Motion,
     blurred: Option<bool>,
     activation: Option<gpui::Subscription>,
@@ -528,11 +531,33 @@ impl RtermxApp {
         true
     }
 
+    // A shell can read TIOCGWINSZ and draw a prompt before the first canvas
+    // is painted. Give it the new tab's grid, independent of the previous
+    // tab's file panel, and let the canvas handle subsequent resizes.
+    pub(super) fn initial_terminal_size(&self) -> rtermx_core::TerminalSize {
+        let Some((viewport, system)) = &self.ui.viewport else {
+            return rtermx_core::TerminalSize::DEFAULT;
+        };
+        let width = f32::from(viewport.width);
+        let (cell_width, line_height) = crate::terminal_view::cell_metrics(
+            system,
+            &gpui::font(self.resolved_terminal_font.clone()),
+            px(self.settings.settings().embedded_font_size.clamp(8., 36.)),
+        );
+        crate::terminal_view::grid_size(
+            (width - sidebar_size(width, self.sidebar_collapsed()) - 2. * TERMINAL_PAD_X).round(),
+            f32::from(viewport.height) - BAR - TERMINAL_FOOTER - 2. * TERMINAL_PAD_Y,
+            cell_width,
+            line_height,
+        )
+    }
+
     pub(super) fn render_workspace(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        self.ui.viewport = Some((window.viewport_size(), cx.text_system().clone()));
         let blurred = self.settings.settings().window_material != WindowMaterial::Solid;
         if self.ui.blurred.replace(blurred) != Some(blurred) {
             window.set_background_appearance(if blurred {

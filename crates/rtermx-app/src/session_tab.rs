@@ -125,7 +125,7 @@ impl WorkspaceTab {
         config: LocalTerminalConfig,
         wake: Option<WakeCallback>,
     ) -> Result<Self, String> {
-        Self::open_shell(id, title, config, wake, None)
+        Self::open_shell(id, title, config, wake, None, TerminalSize::DEFAULT)
     }
     pub(crate) fn open_shell(
         id: u64,
@@ -133,14 +133,11 @@ impl WorkspaceTab {
         config: LocalTerminalConfig,
         wake: Option<WakeCallback>,
         ssh: Option<Arc<SshLink>>,
+        size: TerminalSize,
     ) -> Result<Self, String> {
         let command = ssh.as_ref().map(|s| s.command(&config));
-        let session = LocalPtySession::spawn(
-            command.as_ref().unwrap_or(&config),
-            TerminalSize::DEFAULT,
-            wake,
-        )
-        .map_err(|err| err.to_string())?;
+        let session = LocalPtySession::spawn(command.as_ref().unwrap_or(&config), size, wake)
+            .map_err(|err| err.to_string())?;
         Ok(Self {
             id,
             title,
@@ -420,9 +417,10 @@ impl WorkspaceTab {
                 })
                 .transpose()?;
             let command = next.as_ref().map(|s| s.command(config));
+            let current = session.snapshot();
             let new_session = LocalPtySession::spawn(
                 command.as_ref().unwrap_or(config),
-                TerminalSize::DEFAULT,
+                TerminalSize::clamped(current.cols, current.rows),
                 wake,
             )
             .map_err(|err| err.to_string())?;

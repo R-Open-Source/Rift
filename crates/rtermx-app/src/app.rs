@@ -678,6 +678,7 @@ impl RtermxApp {
             config,
             Some(self.make_wake()),
             ssh,
+            self.initial_terminal_size(),
         ) {
             Ok(mut tab) => {
                 self.remember_profile(&profile);
@@ -694,7 +695,14 @@ impl RtermxApp {
     /// Always opens a local terminal inside an embedded GPUI tab (regardless of external default).
     pub fn open_embedded_local_terminal(&mut self, title: String, cfg: LocalTerminalConfig) {
         let id = self.alloc_tab_id();
-        match WorkspaceTab::open_local_terminal(id, title.clone(), cfg, Some(self.make_wake())) {
+        match WorkspaceTab::open_shell(
+            id,
+            title.clone(),
+            cfg,
+            Some(self.make_wake()),
+            None,
+            self.initial_terminal_size(),
+        ) {
             Ok(tab) => {
                 self.tabs.push(tab);
                 self.active_tab = Some(self.tabs.len() - 1);
@@ -1554,8 +1562,8 @@ impl RtermxApp {
             .min_h(px(0.0))
             .min_w(px(0.0))
             .overflow_hidden()
-            .px(px(16.))
-            .py(px(12.))
+            .px(px(workspace::TERMINAL_PAD_X))
+            .py(px(workspace::TERMINAL_PAD_Y))
             .bg(surface.background)
             .cursor_text()
             .on_mouse_down(MouseButton::Right, cx.listener(Self::terminal_context_menu))

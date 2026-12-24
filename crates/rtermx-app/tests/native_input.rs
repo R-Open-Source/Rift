@@ -262,6 +262,59 @@ fn native_return_executes_ls_in_zsh_with_and_without_the_file_panel(cx: &mut Tes
     panic!("ls -l did not render an interactive file row");
 }
 
+#[cfg(unix)]
+#[gpui::test]
+fn shell_starts_at_the_painted_grid_size_before_the_first_resize(cx: &mut TestAppContext) {
+    use gpui::{px, size};
+    use rtermx_core::ShellSession;
+    let (view, cx) = cx.add_window_view(|_, cx| RtermxApp::new(ProfileStore::new_in_memory(), cx));
+    cx.update(|window, cx| window.focus(&view.read(cx).focus_handle(cx), cx));
+    for (width, height, sidebar) in [
+        (870., 540., false),
+        (1260., 780., false),
+        (699., 510., true),
+    ] {
+        if sidebar {
+            cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+                "cmd-b"
+            } else {
+                "ctrl-shift-b"
+            });
+        }
+        cx.simulate_resize(size(px(width), px(height)));
+        assert_eq!(
+            view.read_with(cx, |app, _| !app.sidebar_collapsed()),
+            sidebar
+        );
+        cx.run_until_parked();
+        let grid = |app: &RtermxApp| {
+            let rtermx_app::TabKind::LocalTerminal { session, .. } =
+                &app.active_tab().unwrap().kind
+            else {
+                panic!("missing shell")
+            };
+            let snapshot = session.snapshot();
+            (snapshot.cols, snapshot.rows)
+        };
+        let at_spawn = view.update(cx, |app, cx| {
+            app.open_embedded_local_terminal(
+                "first frame".into(),
+                rtermx_core::LocalTerminalConfig {
+                    shell: Some("/bin/sh".into()),
+                    args: vec!["-c".into(), "stty size; echo READY".into()],
+                    ..Default::default()
+                },
+            );
+            cx.notify();
+            grid(app)
+        });
+        wait_for_terminal(&view, cx, "READY");
+        let painted = view.read_with(cx, |app, _| grid(app));
+        assert_eq!(at_spawn, painted);
+        wait_for_terminal(&view, cx, &format!("{} {}", painted.1, painted.0));
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[gpui::test]
 fn plain_click_edits_a_wrapped_zsh_command_even_on_a_file_link(cx: &mut TestAppContext) {

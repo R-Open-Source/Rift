@@ -96,9 +96,8 @@ pub(super) fn path(raw: &str, kind: Option<FileKind>, base: &str, cd: bool) -> O
 
 // Offset into the displayed line, independent of ANSI colors. Only accept
 // actual prompt separators, not an arbitrary "ls" token in a log message.
-fn prompt(line: &str) -> Option<usize> {
-    let mut start = None;
-    for (i, c) in line.char_indices() {
+fn prompt_ends(line: &str) -> impl Iterator<Item = usize> + '_ {
+    line.char_indices().filter_map(|(i, c)| {
         if matches!(
             c,
             '$' | '#' | '%' | '>' | '❯' | '➜' | '➤' | '›' | '»' | 'λ' | '❱' | '➝' | '➞' | '→'
@@ -110,11 +109,27 @@ fn prompt(line: &str) -> Option<usize> {
                     || !line[..i].contains("  ")
                     || line[..i].trim_end().ends_with(['$', '#', '>']))
             {
-                start = Some(line.len() - line[end..].trim_start().len());
+                return Some(end);
             }
         }
-    }
-    start
+        None
+    })
+}
+
+fn prompt(line: &str) -> Option<usize> {
+    let end = prompt_ends(line).last()?;
+    Some(line.len() - line[end..].trim_start().len())
+}
+
+/// Keep leading spaces typed by the user. A later " > " may be a redirection.
+pub(crate) fn input_start(line: &str) -> Option<usize> {
+    let end = prompt_ends(line).next().or_else(|| {
+        let (i, c) = line
+            .char_indices()
+            .rfind(|(_, c)| matches!(c, '\u{e0b0}' | '\u{e0b2}' | '\u{e0b4}'))?;
+        Some(i + c.len_utf8())
+    })?;
+    Some(end + usize::from(line[end..].starts_with(' ')))
 }
 
 fn end_of_word(text: &str) -> usize {

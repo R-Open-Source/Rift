@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use rtermx_core::{DirectCopy, FileEntry, FileKind, ProtocolError, ProtocolKind, RemoteFs};
 use uuid::Uuid;
@@ -42,6 +43,8 @@ pub struct Progress {
     /// One-based top-level item, independent of recursive file count.
     pub item: usize,
     pub items: usize,
+    /// Overall throughput since the transfer started, in bytes per second.
+    pub bytes_per_second: u64,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -126,6 +129,7 @@ pub fn copy_many(
         cancel,
         notify: &mut notify,
         summary: Summary::default(),
+        started: Instant::now(),
     };
     if entries.len() > 1 {
         let mut targets = HashSet::with_capacity(entries.len());
@@ -166,6 +170,7 @@ struct Job<'a> {
     cancel: &'a AtomicBool,
     notify: &'a mut dyn FnMut(Progress),
     summary: Summary,
+    started: Instant,
 }
 
 impl Job<'_> {
@@ -183,6 +188,10 @@ impl Job<'_> {
             total: self.total,
             item: self.item,
             items: self.items,
+            bytes_per_second: (self.summary.bytes.saturating_add(pending_bytes))
+                .saturating_mul(1000)
+                .checked_div(self.started.elapsed().as_millis().max(1) as u64)
+                .unwrap_or(0),
         });
     }
 

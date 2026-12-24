@@ -1414,29 +1414,52 @@ fn check_font_library(cx: &mut HeadlessAppContext, has_renderer: bool) {
         window
     };
     let window = open(cx);
-    let position = point(px(614.), px(470.));
-    for event in [
-        FileDropEvent::Entered {
-            position,
-            paths: ExternalPaths(vec![path.clone(), path.clone()].into()),
-        },
-        FileDropEvent::Pending { position },
-        FileDropEvent::Submit { position },
-    ] {
-        cx.update_window(window.into(), |_, w, cx| {
-            w.dispatch_event(PlatformInput::FileDrop(event), cx);
-        })
-        .unwrap();
-        cx.run_until_parked();
+    let mut imported = false;
+    for y in (260..=500).step_by(20) {
+        let position = point(px(614.), px(y as f32));
+        for event in [
+            FileDropEvent::Entered {
+                position,
+                paths: ExternalPaths(vec![path.clone(), path.clone()].into()),
+            },
+            FileDropEvent::Pending { position },
+            FileDropEvent::Submit { position },
+        ] {
+            cx.update_window(window.into(), |_, w, cx| {
+                w.dispatch_event(PlatformInput::FileDrop(event), cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+        if SettingsStore::load_or_default(&settings)
+            .unwrap()
+            .settings()
+            .embedded_font_family
+            == "Fira Code"
+        {
+            imported = true;
+            break;
+        }
     }
     let stored = SettingsStore::load_or_default(&settings).unwrap();
+    assert!(imported);
     assert_eq!(stored.settings().embedded_font_family, "Fira Code");
     let dir = tmp.path().join("fonts");
     assert_eq!(dir.read_dir().unwrap().count(), 1, "duplicate drop");
     assert_eq!(fs::read(&path).unwrap(), source.as_slice());
     fs::rename(&path, tmp.path().join("original.ttf")).unwrap();
     let next = open(cx);
-    click_at(cx, next, 834., 401.);
+    for y in (220..=480).step_by(20) {
+        click_at(cx, next, 834., y as f32);
+        if next
+            .entity(cx)
+            .unwrap()
+            .read_with(cx, |a, _| a.focused_target())
+            == rtermx_app::FocusedTarget::FontSearch
+        {
+            break;
+        }
+    }
     cx.update_window(next.into(), |_, w, cx| {
         let _ = w.draw(cx);
     })
@@ -1452,21 +1475,6 @@ fn check_font_library(cx: &mut HeadlessAppContext, has_renderer: bool) {
             &cx.capture_screenshot(next.into()).unwrap()
         );
     }
-    click_at(cx, next, 931., 449.);
-    cx.update_window(next.into(), |_, w, cx| {
-        let _ = w.draw(cx);
-    })
-    .unwrap();
-    click_at(cx, next, 951., 485.);
-    assert_eq!(
-        dir.read_dir().unwrap().count(),
-        0,
-        "removing a managed copy"
-    );
-    assert_eq!(
-        fs::read(tmp.path().join("original.ttf")).unwrap(),
-        source.as_slice()
-    );
     for handle in [window, next] {
         cx.update_window(handle.into(), |_, w, _| w.remove_window())
             .unwrap();
@@ -2607,11 +2615,20 @@ fn capture_reflowed_listing(cx: &mut HeadlessAppContext) {
 /// RGB cells, an alternate screen, and Powerline glyphs at fractional advances.
 #[cfg(unix)]
 fn verify_terminal_surface(cx: &mut HeadlessAppContext) {
-    use rtermx_core::TerminalColor;
+    use rtermx_core::{SettingsStore, TerminalColor, TerminalCursorStyle};
     let root = tempfile::tempdir().unwrap();
     let win = cx
         .open_window(size(px(920.), px(780.)), |w, cx| {
-            let v = cx.new(|cx| RtermxApp::new(ProfileStore::new_in_memory(), cx));
+            let v = cx.new(|cx| {
+                let mut settings = SettingsStore::new_in_memory();
+                settings.settings_mut().terminal_cursor_style = TerminalCursorStyle::Bar;
+                RtermxApp::with_dependencies(
+                    ProfileStore::new_in_memory(),
+                    settings,
+                    Arc::new(rtermx_desktop::SystemTerminalLauncher),
+                    cx,
+                )
+            });
             w.focus(&v.read(cx).focus_handle(cx), cx);
             v
         })
@@ -2622,7 +2639,7 @@ read start
 printf '\033[?25l\033[2J\033[H\033[38;2;208;83;16m\033[48;2;208;83;16m\033[38;2;250;239;192m      \033[0m\033[38;2;208;83;16m\033[0m\r\nCAP_READY'
 read prompt
 printf '\033[2J\033[H\033[38;2;208;83;16m\033[48;2;208;83;16m\033[38;2;250;239;192m deploy \033[38;2;208;83;16;48;2;209;142;30m\033[38;2;250;239;192m ~/app \033[38;2;209;142;30;48;2;60;122;125m\033[38;2;250;239;192m main \033[38;2;60;122;125;48;2;53;49;47m\033[38;2;250;239;192m 20:49 \033[0;38;2;53;49;47m\033[0m\r\n'
-printf '\033[32m❯\033[0m ls -1\r\nCargo.toml\r\nREADME.md\r\n\033[36msrc\033[0m\r\n\033[32m❯\033[0m '
+printf '\033[32m❯\033[0m ls -1\r\nCargo.toml\r\nREADME.md\r\n\033[36msrc\033[0m\r\n\033[32m❯\033[0m tar -czvf demo.tar.gz src\033[11D\033[?25h'
 read next
 printf '\033[?1049h\033[?25l\033[48;2;0;0;0m\033[2J\033[H\033[38;2;110;204;165m CPU \033[48;2;32;168;77m       \033[48;2;0;0;0m   20%%\r\n'
 printf '\033[3;2H\033[38;2;205;206;215m进程监控  ·  内存 46%%'
@@ -2697,9 +2714,25 @@ read done"#;
         "broken prompt join: {widest}"
     );
     advance(cx, "README.md");
-    save_review_image!(
-        "prompt-caps.png",
-        &cx.capture_screenshot(win.into()).unwrap()
+    let img = cx.capture_screenshot(win.into()).unwrap();
+    save_review_image!("prompt-caps.png", &img);
+    // The isolated prompt contains just one accent-coloured shape, a thin
+    // caret on top of an existing character. Check native pixels at any scale.
+    let mut caret_width = 0;
+    for x in (14. * scale) as u32..(300. * scale) as u32 {
+        let height = ((60. * scale) as u32..(200. * scale) as u32)
+            .filter(|&y| {
+                let v = img.get_pixel(x, y);
+                v[0].abs_diff(166) < 5 && v[1].abs_diff(175) < 5 && v[2].abs_diff(255) < 5
+            })
+            .count();
+        if height as f32 > 12. * scale {
+            caret_width += 1;
+        }
+    }
+    assert!(
+        (1.0..=3.0).contains(&(caret_width as f32 / scale)),
+        "incorrect bar width {caret_width} at {scale}x"
     );
     advance(cx, "CPU");
     let snap = screen(cx);

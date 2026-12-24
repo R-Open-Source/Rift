@@ -7,6 +7,8 @@ use rtermx_core::{TerminalCell, TerminalSnapshot};
 
 const SCROLL_MS: f32 = 90.;
 const TRAIL_MS: f32 = 135.;
+const CURSOR_BLINK_MS: u128 = 1_060;
+const CURSOR_ON_MS: u128 = 530;
 const MAX_SCROLL_ROWS: f32 = 3.;
 
 fn remaining(now: Instant, start: Instant, ms: f32) -> f32 {
@@ -71,14 +73,29 @@ pub(super) struct Motion {
     pub(super) wheel: bool,
     scroll: Option<Scroll>,
     trail: Option<Trail>,
+    cursor_blink_start: Option<Instant>,
 }
 
-#[derive(Default)]
 pub(crate) struct Frame {
     pub(crate) offset_rows: f32,
     pub(super) edge: EdgeRows,
     tail: f32,
     strength: f32,
+    pub(super) cursor_visible: bool,
+    pub(super) cursor_blinking: bool,
+}
+
+impl Default for Frame {
+    fn default() -> Self {
+        Self {
+            offset_rows: 0.,
+            edge: Rc::new(Vec::new()),
+            tail: 0.,
+            strength: 0.,
+            cursor_visible: true,
+            cursor_blinking: false,
+        }
+    }
 }
 
 impl Motion {
@@ -99,8 +116,19 @@ impl Motion {
                 && (prev.rows, prev.cols) == (screen.rows, screen.cols)
         }) else {
             *self = Self::default();
-            return Frame::default();
+            self.cursor_blink_start = Some(now);
+            return Frame {
+                cursor_blinking: focused && enabled && screen.cursor_visible,
+                ..Frame::default()
+            };
         };
+        if self.cursor_blink_start.is_none()
+            || old.cursor_visible != screen.cursor_visible
+            || (old.cursor_row, old.cursor_col) != (screen.cursor_row, screen.cursor_col)
+            || old.scrollback_offset != screen.scrollback_offset
+        {
+            self.cursor_blink_start = Some(now);
+        }
         let wheel = std::mem::take(&mut self.wheel);
         if screen.scrollback_offset != old.scrollback_offset {
             let delta = screen.scrollback_offset as i32 - old.scrollback_offset as i32;
@@ -108,6 +136,11 @@ impl Motion {
                 .then(|| Scroll::retarget(self.scroll.as_ref(), old, delta, now));
         }
         let mut frame = Frame::default();
+        frame.cursor_blinking = focused && enabled && screen.cursor_visible;
+        frame.cursor_visible = !frame.cursor_blinking
+            || self.cursor_blink_start.is_none_or(|start| {
+                now.saturating_duration_since(start).as_millis() % CURSOR_BLINK_MS < CURSOR_ON_MS
+            });
         if let Some(scroll) = &self.scroll {
             let shift = scroll.offset(now);
             if shift.abs() > 0.01 {
@@ -154,15 +187,23 @@ impl Frame {
         self.strength > 0. || self.offset_rows != 0.
     }
 
-    /// Draw behind glyphs. The solid block at the VT cursor is still painted
-    /// normally, including reverse video and double-width characters.
-    pub(super) fn paint_trail(&self, cursor: Bounds<Pixels>, accent: Rgba, window: &mut Window) {
+    pub(super) fn needs_cursor_frame(&self) -> bool {
+        self.cursor_blinking
+    }
+
+    /// Movement is measured in columns even when the caret is a thin bar.
+    pub(super) fn paint_trail(
+        &self,
+        cursor: Bounds<Pixels>,
+        cell_width: f32,
+        accent: Rgba,
+        window: &mut Window,
+    ) {
         if self.strength <= 0. {
             return;
         }
-        let w = f32::from(cursor.size.width);
         let h = f32::from(cursor.size.height);
-        let distance = self.tail.abs() * w;
+        let distance = self.tail.abs() * cell_width;
         let steps = (distance / 2.).ceil() as usize;
         for i in 0..steps {
             let t = i as f32 / steps as f32;
@@ -341,5 +382,36 @@ mod tests {
                 )
                 .active()
         );
+    }
+
+    #[test]
+    fn cursor_blinks_and_restarts_bright_after_movement() {
+        let mut term = terminal();
+        let mut motion = Motion::default();
+        let start = Instant::now();
+        let initial = term.snapshot(true, None);
+        let first = motion.frame(None, &initial, start, true, true);
+        assert!(first.cursor_visible);
+        assert!(first.needs_cursor_frame());
+
+        let dark = motion.frame(
+            Some(&initial),
+            &initial,
+            start + Duration::from_millis(700),
+            true,
+            true,
+        );
+        assert!(!dark.cursor_visible);
+
+        term.feed(b"x");
+        let moved = term.snapshot(true, None);
+        let bright = motion.frame(
+            Some(&initial),
+            &moved,
+            start + Duration::from_millis(710),
+            true,
+            true,
+        );
+        assert!(bright.cursor_visible);
     }
 }

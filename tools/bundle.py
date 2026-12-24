@@ -17,6 +17,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = re.search(r'(?m)^version = "([^"]+)"', (ROOT / "Cargo.toml").read_text()).group(1)
 BUNDLE_ID = "io.ayasukaran.rtermx.local"
+APP_ICON = ROOT / "assets/rtermx-icon.png"
 LICENSES = {
     "vt100.txt": ROOT / "vendor/vt100/LICENSE",
     "JetBrainsMono.txt": ROOT / "vendor/fonts/JetBrainsMono/OFL.txt",
@@ -113,6 +114,9 @@ def package_mac(build, *, stage_update=False, release_asset=False):
             CFBundlePackageType="APPL", CFBundleShortVersionString=VERSION,
             CFBundleVersion="1", NSHighResolutionCapable=True,
         )
+        if APP_ICON.is_file():
+            install(APP_ICON, app / "Resources/rtermx-icon.png")
+            info["CFBundleIconFile"] = "rtermx-icon.png"
         build_id = time.time_ns() // 1000
         if not release_asset:
             info.update(RtermxBuildRoot=build_root_id(build), RtermxBuild=build_id)

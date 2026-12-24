@@ -181,6 +181,7 @@ impl RtermxApp {
             .flex()
             .flex_col()
             .flex_shrink_0()
+            .on_scroll(cx.listener(|_, _, _, cx| cx.stop_propagation()))
             .child(search);
         if count == 0 {
             return base.child(

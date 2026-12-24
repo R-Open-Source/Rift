@@ -280,6 +280,7 @@ impl TerminalEmulator for Vt100Emulator {
             cursor_visible: !screen.hide_cursor() && screen.scrollback() == 0,
             application_cursor: screen.application_cursor(),
             bracketed_paste: screen.bracketed_paste(),
+            mouse_tracking: screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None,
             scrollback_offset: screen.scrollback(),
             reported_directory: self.parser.callbacks().directory.clone(),
             alternate_screen: screen.alternate_screen(),

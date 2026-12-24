@@ -31,7 +31,10 @@ impl TerminalIntent {
 }
 
 pub(super) enum SelectionDrag {
-    Text(Option<Box<ListingItem>>),
+    Text {
+        file: Option<Box<ListingItem>>,
+        caret: Option<crate::terminal_view::CaretMove>,
+    },
     Files,
 }
 
@@ -259,7 +262,18 @@ impl RtermxApp {
         self.file_ui.selection_drag = Some(if selecting_files {
             SelectionDrag::Files
         } else {
-            SelectionDrag::Text(click.map(Box::new))
+            let plain = e.click_count == 1
+                && !e.first_mouse
+                && e.modifiers == gpui::Modifiers::none()
+                && !self.composing_text();
+            SelectionDrag::Text {
+                file: click.map(Box::new),
+                caret: if plain {
+                    self.terminal_view_state.borrow().caret_move(e.position)
+                } else {
+                    None
+                },
+            }
         });
         self.terminal_view_state
             .borrow_mut()
@@ -268,7 +282,11 @@ impl RtermxApp {
         cx.notify();
     }
 
-    pub(in crate::app) fn finish_terminal_selection(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::app) fn finish_terminal_selection(
+        &mut self,
+        plain_release: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(drag) = self.file_ui.selection_drag.take() else {
             return;
         };
@@ -278,7 +296,23 @@ impl RtermxApp {
         }
         let selected = view.end_selection();
         match drag {
-            SelectionDrag::Text(file) => {
+            SelectionDrag::Text {
+                caret: Some(caret), ..
+            } if !selected => {
+                // File overlays on the current command must not steal a click
+                // or replace the clipboard. A drag still selects ordinary text.
+                drop(view);
+                if plain_release
+                    && !self.composing_text()
+                    && self.focused_target == FocusedTarget::TerminalViewport
+                    && let Some(tab) = self.active_tab()
+                    && let TabKind::LocalTerminal { session, .. } = &tab.kind
+                    && let Some(keys) = caret.keys(tab.id, &session.snapshot())
+                {
+                    self.write_terminal_input(&keys);
+                }
+            }
+            SelectionDrag::Text { file, .. } => {
                 if !selected && let Some(file) = file {
                     view.select_listing_items(std::slice::from_ref(&file));
                 }

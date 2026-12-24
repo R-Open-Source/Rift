@@ -318,7 +318,11 @@ impl RtermxApp {
         let terminal = self
             .active_tab()
             .is_some_and(|t| matches!(t.kind, TabKind::LocalTerminal { .. }));
-        if browser.transfer.is_none() && (terminal || self.file_ui.detached.is_empty()) {
+        let show_history = self.active_tab().is_some_and(WorkspaceTab::is_transfer)
+            && !self.file_ui.history.is_empty();
+        if browser.transfer.is_none()
+            && (terminal || (self.file_ui.detached.is_empty() && !show_history))
+        {
             return workspace;
         }
         let floor = if terminal { 43. } else { 14. };
@@ -338,6 +342,11 @@ impl RtermxApp {
             bars = bars.max_h(relative(0.45)).overflow_y_scroll();
             for (&tab, job) in &self.file_ui.detached {
                 bars = bars.child(self.render_transfer(job, Some(tab), p, cx));
+            }
+        }
+        if self.active_tab().is_some_and(WorkspaceTab::is_transfer) {
+            for (index, job) in self.file_ui.history.iter().enumerate().rev() {
+                bars = bars.child(self.render_transfer(job, Some(10_000 + index as u64), p, cx));
             }
         }
         div()
@@ -1503,19 +1512,6 @@ impl RtermxApp {
                     app.drop_file(f, side, Some(path.clone()), cx);
                 }))
             })
-            .tooltip(hint(
-                format!(
-                    "{}   {}   {}",
-                    entry.name,
-                    date_string(entry, false),
-                    if entry.kind.is_container() {
-                        "文件夹".into()
-                    } else {
-                        format_bytes(entry.size)
-                    }
-                ),
-                p,
-            ))
             .child(
                 div()
                     .debug_selector(move || format!("file-name-cell-{side}-{cell_name}"))
@@ -1613,6 +1609,7 @@ impl RtermxApp {
             total: 0,
             item: 1,
             items: 1,
+            bytes_per_second: 0,
         });
         let (label, detail, color, icon) = match &job.result {
             Some(Ok(done)) => {
@@ -1621,9 +1618,19 @@ impl RtermxApp {
                 } else {
                     done.last_route.map_or("复制", Route::label).to_owned()
                 };
+                let speed = if progress.bytes_per_second > 0 {
+                    format!(" · {}/s", format_bytes(progress.bytes_per_second))
+                } else {
+                    String::new()
+                };
                 (
                     format!("{route}完成"),
-                    format!("{} 个文件 · {}", done.files, format_bytes(done.bytes)),
+                    format!(
+                        "{} 个文件 · {}{}",
+                        done.files,
+                        format_bytes(done.bytes),
+                        speed
+                    ),
                     p.success,
                     Icon::Check,
                 )
@@ -1640,12 +1647,25 @@ impl RtermxApp {
                 if progress.route == Route::Negotiating {
                     "正在协商传输方式…".into()
                 } else if progress.total == 0 {
-                    format!("已传输 {}", format_bytes(progress.bytes))
+                    format!(
+                        "已传输 {}{}",
+                        format_bytes(progress.bytes),
+                        if progress.bytes_per_second > 0 {
+                            format!(" · {}/s", format_bytes(progress.bytes_per_second))
+                        } else {
+                            String::new()
+                        }
+                    )
                 } else {
                     format!(
-                        "{} / {}",
+                        "{} / {}{}",
                         format_bytes(progress.bytes),
-                        format_bytes(progress.total)
+                        format_bytes(progress.total),
+                        if progress.bytes_per_second > 0 {
+                            format!(" · {}/s", format_bytes(progress.bytes_per_second))
+                        } else {
+                            String::new()
+                        }
                     )
                 },
                 p.accent,
@@ -1746,12 +1766,22 @@ impl RtermxApp {
                     p,
                     cx.listener(move |app, _, _, cx| {
                         if let Some(tab) = detached {
-                            if stop {
-                                if let Some(job) = app.file_ui.detached.get(&tab) {
-                                    job.cancel.store(true, Ordering::Release);
+                            if tab >= 10_000 {
+                                let index = (tab - 10_000) as usize;
+                                if !stop && index < app.file_ui.history.len() {
+                                    app.file_ui.history.remove(index);
                                 }
                             } else {
-                                app.file_ui.detached.remove(&tab);
+                                if stop {
+                                    if let Some(job) = app.file_ui.detached.get(&tab) {
+                                        job.cancel.store(true, Ordering::Release);
+                                    }
+                                } else if let Some(job) = app.file_ui.detached.remove(&tab) {
+                                    app.file_ui.history.push(job);
+                                    if app.file_ui.history.len() > 32 {
+                                        app.file_ui.history.remove(0);
+                                    }
+                                }
                             }
                         } else if let Some(b) =
                             app.active_tab_mut().and_then(WorkspaceTab::files_mut)
@@ -1761,7 +1791,12 @@ impl RtermxApp {
                                     j.cancel.store(true, Ordering::Release);
                                 }
                             } else {
-                                b.transfer = None;
+                                if let Some(job) = b.transfer.take() {
+                                    app.file_ui.history.push(job);
+                                    if app.file_ui.history.len() > 32 {
+                                        app.file_ui.history.remove(0);
+                                    }
+                                }
                             }
                         }
                         cx.notify();

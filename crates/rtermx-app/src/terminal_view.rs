@@ -1,4 +1,6 @@
 //! Cell-based terminal painting. Geometry comes from the laid-out viewport and actual font metrics.
+mod caret;
+pub(crate) use caret::CaretMove;
 mod decoration;
 mod motion;
 pub(crate) use decoration::Surface;
@@ -9,7 +11,7 @@ use gpui::{
     AnyElement, App, Bounds, ContentMask, IntoElement, Pixels, Point, Rgba, Styled, TextAlign,
     TextRun, UnderlineStyle, canvas, fill, font, point, px, rgb, size,
 };
-use rtermx_core::{TerminalColor, TerminalSize, TerminalSnapshot};
+use rtermx_core::{TerminalColor, TerminalCursorStyle, TerminalSize, TerminalSnapshot};
 
 type GridPoint = (usize, usize);
 type TextRange = (GridPoint, GridPoint);
@@ -473,12 +475,20 @@ pub(crate) fn cell_metrics(
     (cell_width, line_height)
 }
 
+pub(crate) fn cursor_width(style: TerminalCursorStyle, cell_width: f32) -> f32 {
+    match style {
+        TerminalCursorStyle::Block => cell_width,
+        TerminalCursorStyle::Bar => (cell_width * 0.2).round().clamp(1.5, 3.),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn terminal_canvas(
     snapshot: Rc<TerminalSnapshot>,
     frame: motion::Frame,
     family: String,
     font_size: f32,
+    cursor_style: TerminalCursorStyle,
     focused: bool,
     preedit: String,
     surface: Surface,
@@ -523,9 +533,31 @@ pub(crate) fn terminal_canvas(
                 window.request_animation_frame();
             }
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                if let Some(cursor) = state.borrow().cursor_bounds() {
-                    frame.paint_trail(cursor, palette.accent, window);
+                let visible = focused && snapshot.alive && snapshot.cursor_visible;
+                let cursor = state
+                    .borrow()
+                    .cursor_bounds()
+                    .filter(|_| visible && frame.cursor_visible)
+                    .map(|mut rect| {
+                        rect.origin.y += px(offset_rows * line_height);
+                        if cursor_style == TerminalCursorStyle::Bar {
+                            let height = (line_height * 0.72).max(8.);
+                            rect.origin.y += px((line_height - height) * 0.5);
+                            rect.size.height = px(height);
+                        }
+                        rect.size.width = px(cursor_width(cursor_style, cell_width));
+                        // A delayed wrap leaves the VT insertion point just beyond the last cell.
+                        rect.origin.x = rect.origin.x.min(bounds.right() - rect.size.width);
+                        rect
+                    });
+                if frame.needs_cursor_frame() {
+                    window.request_animation_frame();
                 }
+                if let Some(cursor) = cursor {
+                    frame.paint_trail(cursor, cell_width, palette.accent, window);
+                }
+                let block_col =
+                    usize::from(snapshot.cursor_col.min(snapshot.cols.saturating_sub(1)));
                 let current = snapshot
                     .cells
                     .iter()
@@ -577,13 +609,11 @@ pub(crate) fn terminal_canvas(
                             foreground = palette.text_primary;
                             background = palette.accent_soft;
                         }
-                        let is_cursor = focused
-                            && snapshot.alive
-                            && snapshot.cursor_visible
+                        let is_cursor = visible
+                            && cursor_style == TerminalCursorStyle::Block
                             && row_idx == snapshot.cursor_row as usize
-                            && col_idx <= snapshot.cursor_col as usize
-                            && (snapshot.cursor_col as usize)
-                                < col_idx + cell.width.max(1) as usize;
+                            && col_idx <= block_col
+                            && block_col < col_idx + cell.width.max(1) as usize;
                         if is_cursor {
                             background = palette.accent;
                             foreground = palette.bg_terminal;
@@ -668,6 +698,12 @@ pub(crate) fn terminal_canvas(
                             cx,
                         );
                     }
+                }
+                // Keep the glyph and its ANSI background intact under a narrow caret.
+                if cursor_style == TerminalCursorStyle::Bar
+                    && let Some(bar) = cursor
+                {
+                    window.paint_quad(fill(bar, palette.accent));
                 }
                 if focused
                     && !preedit.is_empty()
@@ -905,6 +941,14 @@ mod tests {
     }
 }
 
+fn cursor_key(final_byte: u8, application_cursor: bool) -> [u8; 3] {
+    [
+        0x1b,
+        if application_cursor { b'O' } else { b'[' },
+        final_byte,
+    ]
+}
+
 /// xterm keyboard encoding, including application cursor and modifier parameters.
 pub(crate) fn key_bytes(event: &gpui::KeyDownEvent, application_cursor: bool) -> Option<Vec<u8>> {
     let key = event.keystroke.key.as_str();
@@ -923,16 +967,11 @@ pub(crate) fn key_bytes(event: &gpui::KeyDownEvent, application_cursor: bool) ->
         _ => None,
     };
     if let Some(final_byte) = cursor_final {
-        return Some(
-            if modifier > 1 {
-                format!("\x1b[1;{modifier}{final_byte}")
-            } else if application_cursor {
-                format!("\x1bO{final_byte}")
-            } else {
-                format!("\x1b[{final_byte}")
-            }
-            .into_bytes(),
-        );
+        return Some(if modifier > 1 {
+            format!("\x1b[1;{modifier}{final_byte}").into_bytes()
+        } else {
+            cursor_key(final_byte as u8, application_cursor).to_vec()
+        });
     }
     let function_final = match key {
         "f1" => Some('P'),

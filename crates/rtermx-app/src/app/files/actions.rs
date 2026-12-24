@@ -1,4 +1,5 @@
 use super::*;
+use crate::file_browser::TransferCleanup;
 
 impl RtermxApp {
     pub fn toggle_files_panel(&mut self, cx: &mut Context<Self>) {
@@ -542,6 +543,61 @@ impl RtermxApp {
         }
     }
 
+    pub(super) fn set_file_clipboard(&mut self, side: Side, cut: bool, cx: &mut Context<Self>) {
+        let Some(pane) = self.file_pane(side) else {
+            return;
+        };
+        let entries = pane.selected_entries();
+        if entries.is_empty() {
+            return;
+        }
+        let text = entries
+            .iter()
+            .map(|e| e.path.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        self.file_ui.clipboard = Some(FileClipboard {
+            fs: pane.fs.clone(),
+            file_link: pane.file_link.clone(),
+            entries,
+            cut,
+        });
+        self.dismiss_file_popup();
+        cx.notify();
+    }
+
+    pub(super) fn paste_file_clipboard(&mut self, cx: &mut Context<Self>) {
+        let Some(clipboard) = self.file_ui.clipboard.clone() else {
+            return;
+        };
+        let Some(tab) = self.active_tab() else { return };
+        let Some(browser) = tab.files() else { return };
+        let to = browser.active;
+        let pane = &browser.panes[to];
+        if pane.choose_server || pane.loading.is_some() || clipboard.entries.is_empty() {
+            return;
+        }
+        let source = clipboard.fs.clone();
+        let entries = clipboard.entries.clone();
+        let names = entries.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        let cleanup = clipboard.cut.then(|| TransferCleanup {
+            fs: source.clone(),
+            entries: entries.clone(),
+        });
+        self.start_transfer(
+            to,
+            pane.current_path.clone(),
+            names,
+            clipboard.file_link.clone(),
+            cleanup,
+            move |_| Ok((source, entries)),
+            cx,
+        );
+        self.file_ui.clipboard = None;
+        cx.notify();
+    }
+
     pub(super) fn drop_file(
         &mut self,
         drag: &DragFile,
@@ -584,6 +640,7 @@ impl RtermxApp {
             directory,
             names,
             source_link,
+            None,
             move |_| Ok((source, entries)),
             cx,
         );
@@ -591,12 +648,14 @@ impl RtermxApp {
 
     /// A terminal selection resolves against the real filesystem on this same
     /// worker before entering the usual no-clobber, cancellable transfer path.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn start_transfer(
         &mut self,
         to: Side,
         directory: String,
         names: Vec<String>,
         source_link: Option<Arc<rtermx_desktop::SshLink>>,
+        cleanup: Option<TransferCleanup>,
         resolve: impl FnOnce(&AtomicBool) -> Result<TransferSource, ProtocolError> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
@@ -638,6 +697,7 @@ impl RtermxApp {
             total: 0,
             item: 1,
             items: names.len(),
+            bytes_per_second: 0,
         }));
         let cancel = Arc::new(AtomicBool::new(false));
         browser.panes[to].last_error = None;
@@ -660,7 +720,7 @@ impl RtermxApp {
                         return Err("传输已取消".to_owned());
                     }
                     let (source, entries) = resolve(&cancel).map_err(|e| e.to_string())?;
-                    transfer::copy_many(
+                    let copied = transfer::copy_many(
                         &*source,
                         &entries,
                         &*destination,
@@ -673,7 +733,18 @@ impl RtermxApp {
                             dirty.store(true, Ordering::Release);
                         },
                     )
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| e.to_string());
+                    if copied.is_ok()
+                        && let Some(cleanup) = cleanup
+                    {
+                        for entry in cleanup.entries.iter() {
+                            cleanup
+                                .fs
+                                .remove_item(&entry.path)
+                                .map_err(|e| e.to_string())?;
+                        }
+                    }
+                    copied
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
@@ -941,7 +1012,15 @@ impl RtermxApp {
                     return true;
                 }
                 "c" => {
-                    self.copy_file_paths(side, cx);
+                    self.set_file_clipboard(side, false, cx);
+                    return true;
+                }
+                "x" => {
+                    self.set_file_clipboard(side, true, cx);
+                    return true;
+                }
+                "v" => {
+                    self.paste_file_clipboard(cx);
                     return true;
                 }
                 _ => (),

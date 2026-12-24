@@ -1,6 +1,7 @@
 //! Map path candidates in the rendered terminal to their exact grid cells.
 //! Detection does no filesystem or network I/O and never evaluates shell text.
 mod parse;
+pub(crate) use parse::input_start;
 
 use std::{collections::HashMap, ops::Range, sync::LazyLock};
 

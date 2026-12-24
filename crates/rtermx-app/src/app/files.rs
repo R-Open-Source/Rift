@@ -79,6 +79,9 @@ pub(super) struct FileUi {
     // Transfers started in a closing SSH companion pane keep their own
     // cancellation and progress state, without replacing either pinned pane.
     detached: BTreeMap<u64, TransferJob>,
+    /// Completed transfers remain available from the dedicated transfer
+    /// workspace as a short in-memory history.
+    pub(super) history: Vec<TransferJob>,
     pending_send: Option<send::PendingSend>,
     pub(super) picked: Option<(TerminalPick, bool)>,
     selection_drag: Option<terminal_gestures::SelectionDrag>,
@@ -91,6 +94,9 @@ pub(super) struct FileUi {
     // File panes still accept Ctrl-click for toggling on macOS. GPUI
     // translates these presses to right clicks. Terminal links ignore them.
     pub(super) control_down: bool,
+    /// App-local file clipboard. The OS clipboard receives path text for
+    /// interoperability while this retains the provider and selected entries.
+    pub(super) clipboard: Option<FileClipboard>,
     // Pending mounts also participate in bookmark reuse before the first
     // response or authentication dialog arrives.
     mounting: BTreeMap<(u64, Side), (u64, ConnectionProfile)>,
@@ -111,6 +117,14 @@ pub(super) struct FileUi {
     shell_names: crate::terminal_listing::Names,
     panel_width: Option<f32>,
     reveal: Option<layout::Reveal>,
+}
+
+#[derive(Clone)]
+pub(super) struct FileClipboard {
+    pub fs: Arc<dyn RemoteFs>,
+    pub file_link: Option<Arc<rtermx_desktop::SshLink>>,
+    pub entries: Arc<[FileEntry]>,
+    pub cut: bool,
 }
 
 impl FileUi {

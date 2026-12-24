@@ -824,6 +824,7 @@ impl RtermxApp {
             directory,
             pick.items.iter().map(|e| e.name.clone()).collect(),
             source_link,
+            None,
             move |cancel| source.resolve(pick, cancel),
             cx,
         );

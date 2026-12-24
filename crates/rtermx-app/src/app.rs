@@ -27,8 +27,8 @@ use gpui::{
 };
 use rtermx_core::{
     ConnectionConfig, ConnectionProfile, LocalTerminalConfig, ProfileStore, ProtocolError,
-    ProtocolKind, RemoteFs, SettingsStore, ShellSession, TerminalTarget, WindowMaterial,
-    parse_quick_uri,
+    ProtocolKind, RemoteFs, SettingsStore, ShellSession, TerminalCursorStyle, TerminalTarget,
+    WindowMaterial, parse_quick_uri,
 };
 use rtermx_desktop::{
     DetectedTerminal, SystemTerminalLauncher, TerminalLauncher, build_desktop_registry,
@@ -151,6 +151,7 @@ pub struct RtermxApp {
     _repaint_task: gpui::Task<()>,
     resolved_terminal_font: String,
     terminal_view_state: std::rc::Rc<std::cell::RefCell<crate::terminal_view::TerminalViewState>>,
+    shortcut_capture: Option<String>,
     status_message: String,
 }
 
@@ -227,6 +228,7 @@ impl RtermxApp {
             terminal_view_state: std::rc::Rc::new(std::cell::RefCell::new(
                 crate::terminal_view::TerminalViewState::with_fonts(&available_fonts),
             )),
+            shortcut_capture: None,
             status_message: "就绪".to_string(),
             fonts: fonts::Fonts::new(available_fonts),
         };
@@ -843,16 +845,22 @@ impl RtermxApp {
         } else {
             None
         };
+        let return_tab = (!picker.is_some()).then_some(self.ui.return_tab).flatten();
         self.active_tab = match self.active_tab {
             _ if self.tabs.is_empty() => None,
             Some(active) if active == idx && picker.is_some() => self
                 .tabs
                 .iter()
                 .position(|t| Some(t.id) == picker.flatten()),
-            Some(active) if active == idx => Some(idx.min(self.tabs.len() - 1)),
+            Some(active) if active == idx => return_tab
+                .and_then(|id| self.tabs.iter().position(|tab| tab.id == id))
+                .or_else(|| Some(idx.min(self.tabs.len() - 1))),
             Some(active) if active > idx => Some(active - 1),
             active => active,
         };
+        if return_tab.is_some() {
+            self.ui.return_tab = None;
+        }
         self.reconcile_focus_for_active_tab();
         if picker.is_some() {
             if let Some(id) = self.ui.resume_command.take()
@@ -1037,6 +1045,25 @@ impl RtermxApp {
     ) {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
+
+        if let Some(action) = self.shortcut_capture.take() {
+            if key != "escape" {
+                let binding = workspace::binding_from_event(event);
+                self.settings.settings_mut().shortcuts.insert(
+                    action,
+                    rtermx_core::ShortcutBinding {
+                        enabled: true,
+                        binding,
+                    },
+                );
+                self.persist_settings();
+                self.status_message = "快捷键已更新".into();
+            } else {
+                self.status_message = "已取消快捷键设置".into();
+            }
+            cx.notify();
+            return;
+        }
 
         if (self.show_new_profile_modal
             || matches!(
@@ -1505,6 +1532,7 @@ impl RtermxApp {
             frame,
             self.resolved_terminal_font.clone(),
             self.settings.settings().embedded_font_size,
+            self.settings.settings().terminal_cursor_style,
             focused,
             self.terminal_preedit().to_string(),
             surface,
@@ -1551,11 +1579,13 @@ impl RtermxApp {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.finish_terminal_selection(cx)),
+                cx.listener(|this, event: &gpui::MouseUpEvent, _, cx| {
+                    this.finish_terminal_selection(event.modifiers == gpui::Modifiers::none(), cx)
+                }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.finish_terminal_selection(cx)),
+                cx.listener(|this, _, _, cx| this.finish_terminal_selection(false, cx)),
             )
             .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
                 let lines = this
@@ -1610,15 +1640,16 @@ impl RtermxApp {
         }
     }
 
-    fn render_terminals_manager_tab(
+    fn setting_choices<T: Copy + PartialEq + 'static>(
         &self,
-        width: f32,
+        options: &[(&'static str, &'static str, T)],
+        current: T,
+        indicator: &workspace::motion::Indicator,
+        apply: fn(&mut Self, T, &'static str),
         p: ThemePalette,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        const CONTENT_WIDTH: f32 = 680.;
-        let font_size = self.settings.settings().embedded_font_size;
-        let mut materials = div()
+    ) -> gpui::Div {
+        let mut choices = div()
             .flex()
             .flex_wrap()
             .gap(px(3.))
@@ -1626,23 +1657,10 @@ impl RtermxApp {
             .bg(p.bg_surface_alt)
             .p(px(3.))
             .relative()
-            .child(
-                self.ui
-                    .motion
-                    .material
-                    .underlay(p.accent_soft, 6., self.motion_enabled(cx)),
-            );
-        for (id, label, material) in [
-            ("material-solid", "实色", WindowMaterial::Solid),
-            (
-                "material-chrome",
-                "局部毛玻璃",
-                WindowMaterial::FrostedChrome,
-            ),
-            ("material-full", "全窗毛玻璃", WindowMaterial::FrostedWindow),
-        ] {
-            let active = material == self.settings.settings().window_material;
-            materials = materials.child(
+            .child(indicator.underlay(p.accent_soft, 6., self.motion_enabled(cx)));
+        for (index, &(id, label, value)) in options.iter().enumerate() {
+            let active = value == current;
+            choices = choices.child(
                 div()
                     .id(id)
                     .debug_selector(move || id.into())
@@ -1655,19 +1673,61 @@ impl RtermxApp {
                     .whitespace_nowrap()
                     .text_color(if active { p.accent } else { p.text_secondary })
                     .relative()
-                    .when(active, |s| {
-                        s.child(self.ui.motion.material.marker(material as u64))
-                    })
+                    .when(active, |s| s.child(indicator.marker(index as u64)))
                     .when(!active, |s| s.hover(move |h| h.bg(p.bg_elevated)))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.settings.settings_mut().window_material = material;
-                        this.status_message = format!("窗口材质已切换为{label}");
+                        apply(this, value, label);
                         this.persist_settings();
                         cx.notify();
                     }))
                     .child(label),
             );
         }
+        choices
+    }
+
+    fn render_terminals_manager_tab(
+        &self,
+        width: f32,
+        p: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        const CONTENT_WIDTH: f32 = 680.;
+        let font_size = self.settings.settings().embedded_font_size;
+        let materials = self.setting_choices(
+            &[
+                ("material-solid", "实色", WindowMaterial::Solid),
+                (
+                    "material-chrome",
+                    "局部毛玻璃",
+                    WindowMaterial::FrostedChrome,
+                ),
+                ("material-full", "全窗毛玻璃", WindowMaterial::FrostedWindow),
+            ],
+            self.settings.settings().window_material,
+            &self.ui.motion.material,
+            |this, material, label| {
+                this.settings.settings_mut().window_material = material;
+                this.status_message = format!("窗口材质已切换为{label}");
+            },
+            p,
+            cx,
+        );
+        let cursor_style = self.settings.settings().terminal_cursor_style;
+        let cursor_choices = self.setting_choices(
+            &[
+                ("cursor-block", "方块", TerminalCursorStyle::Block),
+                ("cursor-bar", "竖线", TerminalCursorStyle::Bar),
+            ],
+            cursor_style,
+            &self.ui.motion.cursor_style,
+            |this, style, label| {
+                this.settings.settings_mut().terminal_cursor_style = style;
+                this.status_message = format!("终端光标已切换为{label}");
+            },
+            p,
+            cx,
+        );
         let size_buttons = div()
             .flex()
             .items_center()
@@ -1754,7 +1814,10 @@ impl RtermxApp {
                     .child(div().text_color(p.accent).child("$"))
                     .child(
                         div()
-                            .w(px(font_size * 0.6))
+                            .w(px(crate::terminal_view::cursor_width(
+                                cursor_style,
+                                font_size * 0.6,
+                            )))
                             .h(px(font_size * 1.1))
                             .bg(p.accent),
                     ),
@@ -1768,17 +1831,86 @@ impl RtermxApp {
                 .child(name)
         };
         let mut shortcuts = div().flex().flex_col().flex_shrink_0();
-        for (action, key) in [
-            ("连接中心", "P"),
-            ("搜索连接或会话", "K"),
-            ("新建会话", "T"),
-            ("新建连接", "N"),
-            ("文件传输", "O"),
-            ("切换命令栏", "L"),
-            ("收起或展开侧栏", "B"),
-            ("切换标签", "1–9"),
-            ("关闭当前标签", "W"),
+        for (id, action, key) in [
+            ("shortcut-library", "连接中心", "p"),
+            ("shortcut-search", "搜索连接或会话", "k"),
+            ("shortcut-new-session", "新建会话", "t"),
+            ("shortcut-new-connection", "新建连接", "n"),
+            ("shortcut-transfers", "文件传输", "o"),
+            ("shortcut-command", "切换命令栏", "l"),
+            ("shortcut-sidebar", "收起或展开侧栏", "b"),
+            ("shortcut-tabs", "切换标签", "1"),
+            ("shortcut-close", "关闭当前标签", "w"),
         ] {
+            let action_id = id.strip_prefix("shortcut-").unwrap();
+            let enabled = self.shortcut_enabled(action_id);
+            let label = self.shortcut_label(action_id, key);
+            let capturing = self.shortcut_capture.as_deref() == Some(action_id);
+            let toggle_id = SharedString::from(format!("{id}-toggle"));
+            let key_id = SharedString::from(format!("{id}-key"));
+            let action_name = action_id.to_owned();
+            let toggle_action = action_name.clone();
+            let capture_action = action_name.clone();
+            let display: SharedString = if capturing {
+                "按下组合键…".into()
+            } else {
+                label.into()
+            };
+            let toggle = div()
+                .id(toggle_id)
+                .w(px(31.))
+                .h(px(18.))
+                .rounded(px(9.))
+                .p(px(2.))
+                .flex()
+                .items_center()
+                .justify_start()
+                .bg(if enabled { p.accent } else { p.bg_elevated })
+                .child(
+                    div()
+                        .size(px(14.))
+                        .rounded(px(7.))
+                        .bg(if enabled {
+                            p.text_on_accent
+                        } else {
+                            p.text_muted
+                        })
+                        .when(enabled, |s| s.ml(px(13.))),
+                )
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    let entry = app
+                        .settings
+                        .settings_mut()
+                        .shortcuts
+                        .entry(toggle_action.clone())
+                        .or_insert_with(|| rtermx_core::ShortcutBinding {
+                            enabled: true,
+                            binding: String::new(),
+                        });
+                    entry.enabled = !entry.enabled;
+                    app.persist_settings();
+                    cx.notify();
+                }));
+            let key_button = div()
+                .id(key_id)
+                .min_w(px(56.))
+                .h(px(24.))
+                .px(px(7.))
+                .rounded(px(5.))
+                .border_1()
+                .border_color(if capturing { p.border_focus } else { p.border })
+                .text_size(px(11.))
+                .text_color(if capturing { p.accent } else { p.text_muted })
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(display)
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.shortcut_capture = Some(capture_action.clone());
+                    app.status_message =
+                        format!("正在设置「{capture_action}」，按下新的组合键，Esc 取消");
+                    cx.notify();
+                }));
             shortcuts = shortcuts.child(
                 div()
                     .h(px(34.))
@@ -1787,7 +1919,14 @@ impl RtermxApp {
                     .justify_between()
                     .text_color(p.text_secondary)
                     .child(action)
-                    .child(workspace::keycap(workspace::shortcut(key), p)),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(key_button)
+                            .child(toggle),
+                    ),
             );
         }
         let setting = |label: &'static str| {
@@ -1821,11 +1960,6 @@ impl RtermxApp {
                     }
                 },
             ))
-            .map(|body| {
-                #[cfg(unix)]
-                let body = body.child(self.control_settings(p, cx));
-                body
-            })
             .child(
                 setting("会话导航").child(
                     div()
@@ -1841,12 +1975,22 @@ impl RtermxApp {
                         .button_motion()
                         .rounded(px(6.))
                         .hover(move |s| s.bg(p.bg_surface_alt))
-                        .child(Icon::Sidebar.draw(15., p.text_muted))
-                        .child(if self.sidebar_collapsed() {
-                            "改用侧栏"
-                        } else {
-                            "改用顶部标签"
-                        })
+                        .tooltip(hint(
+                            if self.sidebar_collapsed() {
+                                "切换到侧栏"
+                            } else {
+                                "切换到顶部标签"
+                            },
+                            p,
+                        ))
+                        .child(
+                            if self.sidebar_collapsed() {
+                                Icon::Sidebar
+                            } else {
+                                Icon::TopTabs
+                            }
+                            .draw(15., p.text_muted),
+                        )
                         .child(workspace::keycap(workspace::shortcut("B"), p))
                         .on_click(cx.listener(|app, _, _, cx| {
                             app.toggle_sidebar();
@@ -1854,37 +1998,17 @@ impl RtermxApp {
                         })),
                 ),
             )
-            .child(setting("界面动画").child({
-                let enabled = self.settings.settings().terminal_animations;
+            .child(self.render_font_picker(preview, p, cx))
+            .child(
                 div()
-                    .id("terminal-animations")
-                    .debug_selector(|| "terminal-animations".into())
                     .flex()
                     .items_center()
-                    .gap(px(9.))
-                    .button_motion()
-                    .text_size(px(12.))
-                    .text_color(p.text_secondary)
-                    .child(if enabled && cx.reduce_motion() {
-                        "已跟随系统减弱动态效果"
-                    } else if enabled {
-                        "页面切换、光标和滚动"
-                    } else {
-                        "已关闭"
-                    })
-                    .child(workspace::motion::switch(
-                        self.ui.motion.frame.animations,
-                        p,
-                    ))
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        app.settings.settings_mut().terminal_animations = !enabled;
-                        app.sync_motion_preference(cx);
-                        app.persist_settings();
-                        cx.notify();
-                    }))
-            }))
-            .child(self.render_font_picker(preview, p, cx))
-            .child(setting("字号").child(size_buttons))
+                    .justify_between()
+                    .flex_wrap()
+                    .gap(px(14.))
+                    .child(setting("字号").child(size_buttons))
+                    .child(setting("终端光标").child(cursor_choices)),
+            )
             .child(div().mt(px(8.)).h(px(1.)).bg(p.border))
             .child(section("快捷键"))
             .child(shortcuts);

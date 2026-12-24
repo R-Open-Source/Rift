@@ -99,7 +99,6 @@ pub(in crate::app) struct Frame {
     pub(in crate::app) panel: f32,
     pub(in crate::app) command: f32,
     pub(in crate::app) automatic: f32,
-    pub(in crate::app) animations: f32,
     pub(super) extra_position: f32,
     pub(in crate::app) results: f32,
     pub(in crate::app) fields: f32,
@@ -186,7 +185,6 @@ pub(in crate::app) struct Motion {
     unfold: Option<unfold::Unfold>,
     theme: Track,
     automatic: Track,
-    animations: Track,
     sidebar: Track,
     panel: Track,
     command: Track,
@@ -200,6 +198,7 @@ pub(in crate::app) struct Motion {
     pub(in crate::app) section: Indicator,
     pub(in crate::app) protocol: Indicator,
     pub(in crate::app) material: Indicator,
+    pub(in crate::app) cursor_style: Indicator,
 }
 
 impl Motion {
@@ -281,7 +280,6 @@ impl RtermxApp {
         let extra_position = self.can_add_position();
         let light = !self.is_dark_mode();
         let auto = self.settings.settings().auto_check_updates;
-        let animations = self.settings.settings().terminal_animations;
         let motion = &mut self.ui.motion;
         let origin = motion.next_origin.take();
         if changed {
@@ -319,7 +317,6 @@ impl RtermxApp {
         motion.frame = Frame {
             unfold,
             automatic: motion.automatic.set(auto, now, snap || changed),
-            animations: motion.animations.set(animations, now, snap || changed),
             // The sheet reveals the whole window. Don't slide the live
             // controls a second time underneath it.
             page: motion
@@ -352,7 +349,6 @@ impl RtermxApp {
             || motion.theme.flight.is_some()
             || motion.unfold.is_some()
             || motion.automatic.flight.is_some()
-            || motion.animations.flight.is_some()
         {
             window.request_animation_frame();
         }
@@ -593,9 +589,10 @@ mod tests {
         assert!(!moving(cx));
         cx.update(|_, cx| cx.set_reduce_motion(false));
         switch(cx, "btn-terminals");
-        switch(cx, "terminal-animations");
         switch(cx, "show-connections");
+        cx.executor().advance_clock(Duration::from_millis(300));
+        draw(cx);
         assert!(!moving(cx));
-        assert!(!view.read_with(cx, |app, _| app.settings().settings().terminal_animations));
+        assert!(view.read_with(cx, |app, _| app.settings().settings().terminal_animations));
     }
 }

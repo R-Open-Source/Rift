@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,6 +13,18 @@ use crate::{
 
 const CONFIG_SCHEMA_VERSION: u32 = 1;
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortcutBinding {
+    #[serde(default = "default_shortcut_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub binding: String,
+}
+
+const fn default_shortcut_enabled() -> bool {
+    true
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct PersistedConfig {
@@ -390,6 +402,15 @@ impl Default for WindowMaterial {
     }
 }
 
+/// Shape of the live cursor in both local and SSH terminals.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalCursorStyle {
+    #[default]
+    Block,
+    Bar,
+}
+
 /// Optional logical-pixel widths. Name fills the space left by visible columns.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -464,6 +485,10 @@ pub struct AppSettings {
     /// Finite cursor, selection and history-scroll transitions.
     #[serde(default = "default_terminal_animations")]
     pub terminal_animations: bool,
+    #[serde(default)]
+    pub terminal_cursor_style: TerminalCursorStyle,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shortcuts: BTreeMap<String, ShortcutBinding>,
     /// Embedded terminal font family.
     #[serde(default = "default_font_family")]
     pub embedded_font_family: String,
@@ -532,6 +557,8 @@ impl Default for AppSettings {
             terminal_control: crate::ControlAccess::Disabled,
             auto_check_updates: default_auto_check_updates(),
             terminal_animations: default_terminal_animations(),
+            terminal_cursor_style: TerminalCursorStyle::default(),
+            shortcuts: BTreeMap::new(),
             embedded_font_family: default_font_family(),
             embedded_font_size: default_font_size(),
             custom_terminals: Vec::new(),
@@ -1179,6 +1206,8 @@ protocol = "local_terminal"
         settings.auto_check_updates = false;
         assert!(settings.terminal_animations);
         settings.terminal_animations = false;
+        assert_eq!(settings.terminal_cursor_style, TerminalCursorStyle::Block);
+        settings.terminal_cursor_style = TerminalCursorStyle::Bar;
         settings.sidebar_collapsed = false;
         assert_eq!(settings.file_columns, [FileColumnWidths::default(); 2]);
         settings.file_columns[1].modified = Some(108);

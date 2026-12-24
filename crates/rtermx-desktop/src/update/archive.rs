@@ -17,6 +17,7 @@ const FILES: &[&str] = &[
     "rtermx.app/Contents/Resources/Licenses/vt100.txt",
     "rtermx.app/Contents/Resources/Licenses/JetBrainsMono.txt",
     "rtermx.app/Contents/Resources/Licenses/FiraCode.txt",
+    "rtermx.app/Contents/Resources/rtermx-icon.png",
     "rtermx.app/Contents/_CodeSignature/CodeResources",
 ];
 #[cfg(windows)]

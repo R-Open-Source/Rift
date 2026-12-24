@@ -90,6 +90,7 @@ impl RtermxApp {
 
     pub(super) fn new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let previous = self.active_tab().map(|t| t.id);
+        self.ui.return_tab = previous;
         if !self.showing_picker() {
             self.ui.resume_command =
                 previous.filter(|_| self.focused_target == FocusedTarget::TerminalCommand);

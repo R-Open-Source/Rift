@@ -53,6 +53,7 @@ class MacBundleTests(unittest.TestCase):
         app = bundle.package_mac(self.build)
         files = {str(p.relative_to(app)) for p in app.rglob("*") if p.is_file()}
         self.assertEqual(files, {"Contents/MacOS/rtermx", "Contents/Info.plist",
+                                 "Contents/Resources/rtermx-icon.png",
                                  *(f"Contents/Resources/Licenses/{name}" for name in bundle.LICENSES)})
 
     @patch("tools.bundle.subprocess.run")

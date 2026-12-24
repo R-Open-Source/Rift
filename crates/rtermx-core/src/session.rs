@@ -241,6 +241,9 @@ pub struct TerminalSnapshot {
     pub cursor_visible: bool,
     pub application_cursor: bool,
     pub bracketed_paste: bool,
+    /// The foreground program requested mouse events. Do not emulate shell edits.
+    #[serde(default)]
+    pub mouse_tracking: bool,
     pub scrollback_offset: usize,
     /// Shell-reported path (OSC 7). Never a connection address or authority.
     #[serde(default)]

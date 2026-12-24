@@ -417,6 +417,15 @@ pub struct TransferJob {
     pub result: Option<Result<Summary, String>>,
 }
 
+/// Source items held by the file workspace clipboard for a later paste.
+/// Keeping the provider handle means paste works across local, SFTP, SMB and
+/// S3 panes without serializing credentials or routing through the OS clipboard.
+#[derive(Clone)]
+pub struct TransferCleanup {
+    pub fs: Arc<dyn RemoteFs>,
+    pub entries: Arc<[FileEntry]>,
+}
+
 pub struct FileBrowser {
     pub panes: [FilePane; 2],
     pub active: usize,

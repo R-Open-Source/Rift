@@ -3,7 +3,7 @@
 #![cfg(unix)]
 #[cfg(unix)]
 mod common;
-use gpui::{Modifiers, TestAppContext, VisualTestContext, px, size};
+use gpui::{TestAppContext, VisualTestContext, px, size};
 use rtermx_app::{RtermxApp, TabKind};
 use rtermx_core::{ControlAccess, LocalTerminalConfig, ProfileStore, ShellSession};
 use std::{
@@ -45,11 +45,6 @@ fn collect(cx: &mut VisualTestContext, mut child: Child) -> Output {
     }
     child.wait_with_output().unwrap()
 }
-fn click(cx: &mut VisualTestContext, id: &'static str) {
-    let rect = cx.debug_bounds(id).unwrap();
-    cx.simulate_click(rect.center(), Modifiers::none());
-    cx.run_until_parked();
-}
 #[gpui::test]
 fn cli_respects_access_reads_and_targets_the_requested_background_pty(cx: &mut TestAppContext) {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
@@ -83,7 +78,9 @@ fn cli_respects_access_reads_and_targets_the_requested_background_pty(cx: &mut T
             .status
             .success()
     );
-    click(cx, "control-read");
+    view.update(cx, |app, cx| {
+        app.set_terminal_control(ControlAccess::ReadOnly, cx)
+    });
     assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
     assert_eq!(
         socket.metadata().unwrap().permissions().mode() & 0o777,
@@ -116,7 +113,9 @@ fn cli_respects_access_reads_and_targets_the_requested_background_pty(cx: &mut T
     for _ in 0..16 {
         pump(cx);
     }
-    click(cx, "control-write");
+    view.update(cx, |app, cx| {
+        app.set_terminal_control(ControlAccess::ReadWrite, cx)
+    });
     let response = collect(cx, feed);
     assert!(response.status.success());
     let initial: serde_json::Value =
@@ -144,7 +143,9 @@ fn cli_respects_access_reads_and_targets_the_requested_background_pty(cx: &mut T
         app.active_tab().unwrap().kind,
         TabKind::TerminalsManager
     )));
-    click(cx, "control-off");
+    view.update(cx, |app, cx| {
+        app.set_terminal_control(ControlAccess::Disabled, cx)
+    });
     assert!(!socket.exists());
     let raw = collect(cx, follow).stdout;
     assert!(raw.windows(10).any(|w| w == b"\x1b[32mgreen"));
@@ -164,7 +165,9 @@ fn cli_respects_access_reads_and_targets_the_requested_background_pty(cx: &mut T
         view.read_with(cx, |app, _| app.settings().settings().terminal_control
             == ControlAccess::Disabled)
     );
-    click(cx, "control-write");
+    view.update(cx, |app, cx| {
+        app.set_terminal_control(ControlAccess::ReadWrite, cx)
+    });
     let new = run(cx, &["new", temp.path().to_str().unwrap()], true);
     assert_ne!(new.trim(), id);
     view.read_with(cx, |app, _| {

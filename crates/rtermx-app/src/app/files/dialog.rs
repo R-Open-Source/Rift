@@ -351,6 +351,12 @@ impl RtermxApp {
             .overflow_y_scroll()
             .flex()
             .flex_col();
+        if self.file_ui.clipboard.is_some() {
+            menu = menu.child(
+                item("file-paste", Icon::Return, "粘贴到此处", p)
+                    .on_click(cx.listener(|app, _, _, cx| app.paste_file_clipboard(cx))),
+            );
+        }
         if let Some(selected) = pane.selected_entry() {
             let entry = selected.clone();
             let edit = entry.kind == FileKind::File && pane.fs.protocol() == ProtocolKind::Sftp;
@@ -419,6 +425,13 @@ impl RtermxApp {
                     cx.notify();
                 }),
             ));
+            menu = menu
+                .child(item("file-copy", Icon::Copy, "复制文件", p).on_click(
+                    cx.listener(move |app, _, _, cx| app.set_file_clipboard(side, false, cx)),
+                ))
+                .child(item("file-cut", Icon::Transfer, "剪切文件", p).on_click(
+                    cx.listener(move |app, _, _, cx| app.set_file_clipboard(side, true, cx)),
+                ));
             if pane.selected_count() == 1 {
                 for (action, name, icon, title) in [
                     (Action::Rename, "file-rename", Icon::Edit, "重命名"),

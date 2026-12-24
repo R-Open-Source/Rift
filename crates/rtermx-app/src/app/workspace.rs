@@ -31,6 +31,8 @@ pub(super) struct Workspace {
     menu: Option<(Menu, Point<Pixels>)>,
     previous_focus: Option<FocusedTarget>,
     pub(super) resume_command: Option<u64>,
+    /// Session to return to after a connection opened from the new-session picker closes.
+    pub(super) return_tab: Option<u64>,
     last_session: Option<u64>,
     session_scroll: ScrollHandle,
     tab_scroll: ScrollHandle,
@@ -77,6 +79,123 @@ pub(super) fn shortcut(letter: &str) -> String {
         format!("⌘{letter}")
     } else {
         format!("Ctrl+Shift+{letter}")
+    }
+}
+
+pub(super) fn binding_from_event(event: &KeyDownEvent) -> String {
+    let mods = event.keystroke.modifiers;
+    let mut parts: Vec<String> = Vec::new();
+    if mods.platform {
+        parts.push("cmd".into());
+    }
+    if mods.control {
+        parts.push("ctrl".into());
+    }
+    if mods.shift {
+        parts.push("shift".into());
+    }
+    if mods.alt {
+        parts.push("alt".into());
+    }
+    parts.push(event.keystroke.key.to_ascii_lowercase());
+    parts.join("+")
+}
+
+fn default_binding(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("cmd+{}", key.to_ascii_lowercase())
+    } else {
+        format!("ctrl+shift+{}", key.to_ascii_lowercase())
+    }
+}
+
+fn binding_parts(binding: &str) -> (bool, bool, bool, bool, &str) {
+    let mut platform = false;
+    let mut control = false;
+    let mut shift = false;
+    let mut alt = false;
+    let mut key = "";
+    for part in binding.split('+') {
+        match part {
+            "cmd" => platform = true,
+            "ctrl" => control = true,
+            "shift" => shift = true,
+            "alt" | "option" => alt = true,
+            value if !value.is_empty() => key = value,
+            _ => {}
+        }
+    }
+    (platform, control, shift, alt, key)
+}
+
+impl RtermxApp {
+    pub(super) fn shortcut_enabled(&self, action: &str) -> bool {
+        self.settings
+            .settings()
+            .shortcuts
+            .get(action)
+            .is_none_or(|shortcut| shortcut.enabled)
+    }
+
+    pub(super) fn shortcut_binding(&self, action: &str, key: &str) -> String {
+        self.settings
+            .settings()
+            .shortcuts
+            .get(action)
+            .map(|shortcut| shortcut.binding.clone())
+            .filter(|binding| !binding.is_empty())
+            .unwrap_or_else(|| default_binding(key))
+    }
+
+    pub(super) fn shortcut_label(&self, action: &str, key: &str) -> String {
+        let binding = self.shortcut_binding(action, key);
+        let (platform, control, shift, alt, key) = binding_parts(&binding);
+        let mut label = String::new();
+        if platform {
+            label.push('⌘');
+        }
+        if control {
+            label.push_str(if cfg!(target_os = "macos") {
+                "⌃"
+            } else {
+                "Ctrl+"
+            });
+        }
+        if shift {
+            label.push_str(if cfg!(target_os = "macos") {
+                "⇧"
+            } else {
+                "Shift+"
+            });
+        }
+        if alt {
+            label.push_str(if cfg!(target_os = "macos") {
+                "⌥"
+            } else {
+                "Alt+"
+            });
+        }
+        label.push_str(&key.to_ascii_uppercase());
+        label
+    }
+
+    pub(super) fn shortcut_matches(&self, action: &str, key: &str, event: &KeyDownEvent) -> bool {
+        if !self.shortcut_enabled(action) {
+            return false;
+        }
+        let binding = self.shortcut_binding(action, key);
+        let (platform, control, shift, alt, expected_key) = binding_parts(&binding);
+        let mods = event.keystroke.modifiers;
+        let actual_key = if event.keystroke.key == "," {
+            "comma"
+        } else {
+            event.keystroke.key.as_str()
+        };
+        mods.platform == platform
+            && mods.control == control
+            && mods.shift == shift
+            && mods.alt == alt
+            && actual_key.eq_ignore_ascii_case(expected_key)
     }
 }
 
@@ -267,7 +386,6 @@ impl RtermxApp {
         cx: &mut Context<Self>,
     ) -> bool {
         let key = event.keystroke.key.as_str();
-        let mods = event.keystroke.modifiers;
         if self.show_new_profile_modal {
             return false;
         }
@@ -292,42 +410,44 @@ impl RtermxApp {
             self.restore_workspace_focus();
             return true;
         }
-        let app_key = if cfg!(target_os = "macos") {
-            mods.platform && !mods.control && !mods.alt && !mods.shift
-        } else {
-            mods.control && mods.shift && !mods.alt
-        };
-        if !app_key {
-            return false;
-        }
-        match key.to_ascii_lowercase().as_str() {
-            "p" => self.show_library(window, cx),
-            "t" | "k" => self.new_session(window, cx),
-            "n" => self.open_new_profile_modal(None),
-            "b" => self.toggle_sidebar(),
-            "," | "comma" => self.open_terminals_manager_tab(),
-            "o" => self.show_transfers(window, cx),
-            "w" if self.active_tab.is_some() => self.close_tab_async(self.active_tab.unwrap(), cx),
-            "l" if matches!(
+        if self.shortcut_matches("library", "p", event) {
+            self.show_library(window, cx);
+        } else if self.shortcut_matches("new_session", "t", event)
+            || self.shortcut_matches("new_session", "k", event)
+        {
+            self.new_session(window, cx);
+        } else if self.shortcut_matches("new_connection", "n", event) {
+            self.open_new_profile_modal(None);
+        } else if self.shortcut_matches("toggle_sidebar", "b", event) {
+            self.toggle_sidebar();
+        } else if self.shortcut_matches("terminal_settings", "comma", event) {
+            self.open_terminals_manager_tab();
+        } else if self.shortcut_matches("transfers", "o", event) {
+            self.show_transfers(window, cx);
+        } else if self.shortcut_matches("close_tab", "w", event) && self.active_tab.is_some() {
+            self.close_tab_async(self.active_tab.unwrap(), cx);
+        } else if self.shortcut_matches("command_bar", "l", event)
+            && matches!(
                 self.active_tab().map(|tab| &tab.kind),
                 Some(TabKind::LocalTerminal { .. })
-            ) =>
+            )
+        {
+            self.toggle_command_input(window, cx);
+        } else if (1..=9).contains(&key.parse::<usize>().unwrap_or(0))
+            && self.shortcut_matches("switch_tab", key, event)
+        {
+            let n = key.parse::<usize>().unwrap() - 1;
+            if let Some((idx, _)) = self
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|(_, tab)| self.listed_session(tab))
+                .nth(n)
             {
-                self.toggle_command_input(window, cx)
+                self.select_tab(idx);
             }
-            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
-                let n = (key.as_bytes()[0] - b'1') as usize;
-                if let Some((idx, _)) = self
-                    .tabs
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, tab)| self.listed_session(tab))
-                    .nth(n)
-                {
-                    self.select_tab(idx);
-                }
-            }
-            _ => return false,
+        } else {
+            return false;
         }
         true
     }
@@ -966,8 +1086,13 @@ impl RtermxApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        // The connection center is a directory-like workspace. Keep its
+        // navigation in the sidebar so a long list of groups and hosts never
+        // competes with the window title bar.
+        let library = self.active_tab.is_none();
         let horizontal = self.sidebar_collapsed();
         let compact = window.viewport_size().width < px(850.);
+        let viewport = f32::from(window.viewport_size().width);
         let native_strip = self.ui.unified_titlebar && !window.is_fullscreen();
         let inset = if native_strip && horizontal { 84. } else { 8. };
         // Keep even a long active label's close button reachable next to
@@ -980,8 +1105,6 @@ impl RtermxApp {
         } else {
             108.
         };
-        let library = self.active_tab.is_none();
-        let viewport = f32::from(window.viewport_size().width);
         let right = if library && viewport >= 850. {
             26.
         } else {
@@ -1046,10 +1169,12 @@ impl RtermxApp {
                     self.motion_enabled(cx),
                 ))
                 .child(self.navigation_controls(narrow_nav, p, cx))
-                .when(self.tabs.iter().any(|tab| !tab.is_transfer()), |s| {
-                    s.child(self.sessions(Some(tab_width), p, cx))
+                .when(!library, |s| {
+                    s.when(self.tabs.iter().any(|tab| !tab.is_transfer()), |s| {
+                        s.child(self.sessions(Some(tab_width), p, cx))
+                    })
+                    .child(self.new_session_button(p, cx))
                 })
-                .child(self.new_session_button(p, cx))
             })
             .when(!horizontal, |s| {
                 let Some(tab) = self.active_tab() else {

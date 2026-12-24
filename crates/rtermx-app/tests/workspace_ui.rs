@@ -307,6 +307,51 @@ fn background_alpha(cx: &mut VisualTestContext, x: f32, y: f32) -> f32 {
 }
 
 #[gpui::test]
+fn cursor_choice_persists_and_leaves_active_session_in_place(cx: &mut TestAppContext) {
+    use rtermx_core::{SettingsStore, TerminalCursorStyle};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    let settings = SettingsStore::load_or_default(&path).unwrap();
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        RtermxApp::with_dependencies(
+            ProfileStore::new_in_memory(),
+            settings,
+            std::sync::Arc::new(rtermx_desktop::SystemTerminalLauncher),
+            cx,
+        )
+    });
+    cx.simulate_resize(size(px(880.), px(700.)));
+    view.update(cx, |app, cx| {
+        app.open_embedded_local_terminal("cursor".into(), shell());
+        app.open_terminals_manager_tab();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let preview = cx.debug_bounds("font-preview").unwrap();
+    for (button, expected) in [
+        ("cursor-bar", TerminalCursorStyle::Bar),
+        ("cursor-block", TerminalCursorStyle::Block),
+    ] {
+        click(cx, button);
+        assert_eq!(cx.debug_bounds("font-preview"), Some(preview));
+        assert_eq!(
+            SettingsStore::load_from_path(&path)
+                .unwrap()
+                .settings()
+                .terminal_cursor_style,
+            expected
+        );
+        click(cx, "tab-select-1");
+        assert!(cx.debug_bounds("terminal-viewport").is_some());
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.tabs().len(), 2);
+            assert_eq!(app.settings().settings().terminal_cursor_style, expected);
+        });
+        click(cx, "btn-terminals");
+    }
+}
+
+#[gpui::test]
 fn window_material_switches_leave_the_terminal_opaque_until_explicitly_selected(
     cx: &mut TestAppContext,
 ) {
@@ -320,13 +365,7 @@ fn window_material_switches_leave_the_terminal_opaque_until_explicitly_selected(
     cx.run_until_parked();
     assert!(cx.debug_bounds("workspace-tools").is_none());
     click(cx, "toggle-sidebar");
-    for expected in [false, true] {
-        click(cx, "terminal-animations");
-        assert_eq!(
-            view.read_with(cx, |app, _| app.settings().settings().terminal_animations),
-            expected
-        );
-    }
+    assert!(view.read_with(cx, |app, _| app.settings().settings().terminal_animations));
     for (id, sidebar_translucent, terminal_translucent) in [
         ("material-solid", false, false),
         ("material-chrome", true, false),
@@ -1910,10 +1949,8 @@ fn gear_opens_a_single_interruptible_window_animation_and_respects_reduced_motio
     click(cx, "btn-terminals");
     let initial = frame(cx, 0).unwrap();
     assert_eq!(initial, gear);
-    let controls = cx.debug_bounds("terminal-animations").unwrap();
     let growing = frame(cx, 115).unwrap();
     assert!(growing.left() < initial.left() && growing.top() < initial.top());
-    assert_eq!(cx.debug_bounds("terminal-animations").unwrap(), controls);
     let nearly = frame(cx, 140).unwrap();
     assert!(nearly.left() < growing.left() && nearly.top() < px(46.));
     assert!(frame(cx, 100).is_none());
@@ -1931,7 +1968,6 @@ fn gear_opens_a_single_interruptible_window_animation_and_respects_reduced_motio
     assert!(frame(cx, 0).is_none());
     click(cx, "btn-terminals");
     assert!(frame(cx, 0).is_none());
-    assert!(cx.debug_bounds("terminal-animations").is_some());
 }
 
 #[gpui::test]

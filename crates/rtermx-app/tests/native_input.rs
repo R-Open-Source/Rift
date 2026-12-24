@@ -261,3 +261,126 @@ fn native_return_executes_ls_in_zsh_with_and_without_the_file_panel(cx: &mut Tes
     }
     panic!("ls -l did not render an interactive file row");
 }
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn plain_click_edits_a_wrapped_zsh_command_even_on_a_file_link(cx: &mut TestAppContext) {
+    check_shell_click(cx, "/bin/zsh", &["-dfi"]);
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn plain_click_edits_a_wrapped_bash_command_even_on_a_file_link(cx: &mut TestAppContext) {
+    check_shell_click(cx, "/bin/bash", &["--noprofile", "--norc", "-i"]);
+}
+
+#[cfg(target_os = "macos")]
+fn check_shell_click(cx: &mut TestAppContext, shell: &str, args: &[&str]) {
+    use gpui::{Modifiers, MouseButton, point, px, size};
+    use rtermx_core::ShellSession;
+    use std::time::{Duration, Instant};
+
+    let root = tempfile::tempdir().unwrap();
+    let (view, cx) = cx.add_window_view(|_, cx| RtermxApp::new(ProfileStore::new_in_memory(), cx));
+    cx.simulate_resize(size(px(870.), px(540.)));
+    view.update_in(cx, |app, window, cx| {
+        app.open_embedded_local_terminal(
+            shell.into(),
+            rtermx_core::LocalTerminalConfig {
+                shell: Some(shell.into()),
+                args: args.iter().map(|arg| arg.to_string()).collect(),
+                working_dir: Some(root.path().to_owned()),
+                env: [
+                    ("PS1".into(), "❯ ".into()),
+                    ("BASH_SILENCE_DEPRECATION_WARNING".into(), "1".into()),
+                    ("HOME".into(), root.path().display().to_string()),
+                    ("LC_ALL".into(), "en_US.UTF-8".into()),
+                    ("ZDOTDIR".into(), root.path().display().to_string()),
+                ]
+                .into(),
+                ..Default::default()
+            },
+        );
+        window.focus(&app.focus_handle(cx), cx);
+        cx.notify();
+    });
+    wait_for_terminal(&view, cx, "❯");
+    let wait = |cx: &mut gpui::VisualTestContext, expected: &str, row, col| {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            cx.executor().advance_clock(Duration::from_millis(32));
+            cx.run_until_parked();
+            let s = view.read_with(cx, |app, _| {
+                let rtermx_app::TabKind::LocalTerminal { session, .. } =
+                    &app.active_tab().unwrap().kind
+                else {
+                    unreachable!()
+                };
+                session.snapshot()
+            });
+            if s.lines.concat() == expected && (s.cursor_row, s.cursor_col) == (row, col) {
+                view.update(cx, |_, cx| cx.notify());
+                cx.run_until_parked();
+                return s;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected {expected:?} at {row},{col}, got {:?} at {},{} wraps {:?}",
+                s.lines,
+                s.cursor_row,
+                s.cursor_col,
+                s.wrapped_rows
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let cols = wait(cx, "❯ ", 0, 2).cols;
+    let prefix = "tar -czvf demo-";
+    let mut line = format!(
+        "{prefix}数据.tar.gz {}.txt",
+        "x".repeat(usize::from(cols) - 18)
+    );
+    cx.simulate_input(&line);
+    let end = (unicode_width::UnicodeWidthStr::width(line.as_str()) as u16 + 2) - cols;
+    wait(cx, &format!("❯ {line}"), 1, end);
+    let viewport = cx.debug_bounds("terminal-viewport").unwrap();
+    let cw = f32::from(viewport.size.width - px(32.)) / f32::from(cols);
+    let link = cx
+        .debug_bounds("terminal-file-0")
+        .expect("command filename overlay");
+    let at = |row: usize, col: usize| {
+        point(
+            viewport.left() + px(16. + cw * col as f32),
+            link.center().y + link.size.height * row as f32,
+        )
+    };
+    let col = prefix.len() + 2;
+    assert!(link.contains(&at(0, col)));
+    cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("keep".into())));
+    cx.simulate_click(at(0, col), Modifiers::none());
+    wait(cx, &format!("❯ {line}"), 0, col as u16);
+    assert_eq!(
+        cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap()),
+        "keep"
+    );
+    cx.simulate_input("new-");
+    line.insert_str(prefix.len(), "new-");
+    wait(cx, &format!("❯ {line}"), 0, col as u16 + 4);
+    // Moving forward also has to cross two wide characters and the soft wrap.
+    cx.simulate_click(at(1, 2), Modifiers::none());
+    wait(cx, &format!("❯ {line}"), 1, 2);
+    cx.simulate_input("Z");
+    let insertion = line.len() - usize::from(end + 4 - 2);
+    line.insert(insertion, 'Z');
+    wait(cx, &format!("❯ {line}"), 1, 3);
+    cx.simulate_mouse_down(at(0, 2), MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(at(0, 5), Some(MouseButton::Left), Modifiers::none());
+    cx.simulate_mouse_up(at(0, 5), MouseButton::Left, Modifiers::none());
+    assert_eq!(
+        cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap()),
+        "tar"
+    );
+    cx.simulate_input("Q");
+    line.insert(insertion + 1, 'Q');
+    wait(cx, &format!("❯ {line}"), 1, 4);
+}

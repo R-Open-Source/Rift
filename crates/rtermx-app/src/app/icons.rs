@@ -62,6 +62,7 @@ pub(super) enum Icon {
     ArrowLeft,
     ArrowRight,
     Eye,
+    EyeOff,
     FolderAdd,
     Tag,
 }
@@ -160,6 +161,9 @@ impl Icon {
             Self::ArrowLeft => path!("M19 12H5l5-5m-5 5 5 5"),
             Self::Swap => path!("M5 12h14m-5-5 5 5-5 5"),
             Self::Eye => path!("M2 12q10-16 20 0-10 16-20 0ZM9 12a3 3 0 1 1 6 0 3 3 0 1 1-6 0"),
+            Self::EyeOff => path!(
+                "m3 3 18 18M9.6 5.4Q16 3.8 22 12q-1.2 2-3.2 3.7M6.1 6.8Q3.8 8.7 2 12q6.6 10.3 14.9 5.2M10 10a3 3 0 0 0 4 4"
+            ),
             Self::FolderAdd => {
                 path!("M3 7q0-2 2-2h5l2 2h7q2 0 2 2v8q0 2-2 2H5q-2 0-2-2ZM9 13h6m-3-3v6")
             }

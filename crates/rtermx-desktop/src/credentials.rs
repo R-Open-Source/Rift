@@ -60,6 +60,12 @@ impl LoginKey {
             .flatten()
     }
 
+    pub fn ssh_passphrase(p: &ConnectionProfile) -> Option<Self> {
+        matches!(p.config, ConnectionConfig::Ssh(_))
+            .then(|| Self::for_ssh_prompt(p, "key"))
+            .flatten()
+    }
+
     pub fn identity(id: &str) -> Self {
         Self(format!("identity-{:x}", Sha256::digest(id.as_bytes())))
     }
@@ -180,13 +186,10 @@ impl CredentialVault {
         }
     }
 
-    /// Only expose an availability flag to the credential manager.
+    /// Listing cards needs only an availability flag, even for a password plus a key.
     pub fn contains_profile(&self, p: &ConnectionProfile) -> Result<bool, String> {
         let keys = if p.kind() == rtermx_core::ProtocolKind::Ssh {
-            vec![
-                LoginKey::for_ssh_prompt(p, "password"),
-                LoginKey::for_ssh_prompt(p, "key"),
-            ]
+            vec![LoginKey::ssh_password(p), LoginKey::ssh_passphrase(p)]
         } else {
             vec![LoginKey::for_profile(p)]
         };
@@ -194,7 +197,7 @@ impl CredentialVault {
         for key in keys.into_iter().flatten() {
             let found = match &*guard {
                 Backend::Memory(map) => map.contains_key(&key.0),
-                Backend::System => os::read(&key)?.is_some(),
+                Backend::System => os::contains(&key)?,
             };
             if found {
                 return Ok(true);
@@ -260,6 +263,41 @@ mod os {
     fn item(key: &LoginKey) -> Result<Entry, String> {
         Entry::new(SERVICE, &key.0).map_err(problem)
     }
+
+    // The macOS keyring backend implements get_attributes by reading the
+    // secret. Query only metadata in the same user keychain instead. A list
+    // refresh must not request password access for every connection.
+    #[cfg(target_os = "macos")]
+    pub(super) fn contains(key: &LoginKey) -> Result<bool, String> {
+        use security_framework::item::{ItemClass, ItemSearchOptions};
+        use security_framework::os::macos::keychain::{SecKeychain, SecPreferencesDomain};
+        let user = SecKeychain::default_for_domain(SecPreferencesDomain::User)
+            .map_err(|e| problem(keyring::macos::decode_error(e)))?;
+        match ItemSearchOptions::new()
+            .keychains(&[user])
+            .class(ItemClass::generic_password())
+            .service(SERVICE)
+            .account(&key.0)
+            .load_attributes(true)
+            .load_data(false)
+            .search()
+            .map_err(keyring::macos::decode_error)
+        {
+            Ok(items) => Ok(!items.is_empty()),
+            Err(Error::NoEntry) => Ok(false),
+            Err(e) => Err(problem(e)),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    pub(super) fn contains(key: &LoginKey) -> Result<bool, String> {
+        match item(key)?.get_attributes() {
+            Ok(_) => Ok(true),
+            Err(Error::NoEntry) => Ok(false),
+            Err(e) => Err(problem(e)),
+        }
+    }
+
     pub(super) fn read(key: &LoginKey) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
         match item(key)?.get_secret() {
             Ok(data) => Ok(Some(Zeroizing::new(data))),
@@ -280,6 +318,9 @@ mod os {
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 mod os {
     use super::*;
+    pub(super) fn contains(_: &LoginKey) -> Result<bool, String> {
+        Err("平台暂不支持系统凭据存储".into())
+    }
     pub(super) fn read(_: &LoginKey) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
         Err("平台暂不支持系统凭据存储".into())
     }
@@ -354,6 +395,7 @@ fn disposable_system_vault_roundtrip() {
     );
     let key = LoginKey::for_profile(&p).unwrap();
     let first = CredentialVault::system();
+    assert!(!first.contains_profile(&p).unwrap());
     assert!(first.load(&key).unwrap().is_none());
     let _cleanup = Cleanup(key.clone());
     let auth = SessionAuth {
@@ -373,5 +415,6 @@ fn disposable_system_vault_roundtrip() {
     );
     assert!(other.contains_profile(&p).unwrap());
     other.forget_profile(&p).unwrap();
+    assert!(!other.contains_profile(&p).unwrap());
     assert!(other.load(&key).unwrap().is_none());
 }

@@ -885,6 +885,7 @@ impl RtermxApp {
 
     pub fn select_tab(&mut self, idx: usize) {
         if idx < self.tabs.len() {
+            self.hide_credential();
             if self.active_tab != Some(idx) {
                 self.status_message.clear();
             }

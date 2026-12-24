@@ -126,6 +126,7 @@ impl RtermxApp {
     }
 
     pub(in crate::app) fn enter_library(&mut self, credentials: bool) {
+        self.hide_credential();
         if let Some(tab) = self.active_tab().filter(|t| !is_utility(t)) {
             self.ui.last_session = Some(tab.id);
         }
@@ -601,7 +602,7 @@ impl RtermxApp {
                 if compact {
                     "搜索"
                 } else if credentials {
-                    "搜索密钥、身份或主机"
+                    "搜索密钥、身份或连接"
                 } else if narrow {
                     "搜索连接"
                 } else {
@@ -678,9 +679,9 @@ impl RtermxApp {
                         .text_color(p.text_on_accent)
                         .button_motion()
                         .hover(move |s| s.bg(p.accent.blend(p.text_primary.opacity(0.13))))
-                        .tooltip(hint("添加 SSH 主机", p))
+                        .tooltip(hint("新建连接", p))
                         .child(Icon::Plus.draw(16., p.text_on_accent))
-                        .when(!compact, |s| s.child("添加主机"))
+                        .when(!compact, |s| s.child("新建连接"))
                         .on_click(cx.listener(|app, _, _, cx| {
                             app.open_new_profile_modal(Some(ProtocolKind::Ssh));
                             cx.notify();

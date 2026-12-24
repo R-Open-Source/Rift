@@ -562,6 +562,7 @@ impl RtermxApp {
                     app.sync_motion_preference(cx);
                 }
                 if !window.is_window_active() {
+                    app.hide_credential();
                     app.ui.tool_peek = None;
                     app.cancel_file_resize();
                     app.cancel_marquee(false);

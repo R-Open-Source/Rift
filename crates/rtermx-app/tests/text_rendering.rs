@@ -1619,11 +1619,27 @@ fn capture_host_library(cx: &mut HeadlessAppContext) {
     shot(cx, "s3-metadata.png");
     click_at(cx, win, 1210., 342.);
     shot(cx, "s3-region.png");
+    // Exercise the same SSH password form and in-memory vault as the UI tests.
+    cx.update_window(win.into(), |_, w, cx| {
+        use gpui::EntityInputHandler;
+        view.update(cx, |app, cx| {
+            app.close_new_profile_modal();
+            app.open_edit_profile("gateway");
+            app.set_focused_target(rtermx_app::FocusedTarget::ProfilePassword);
+            app.replace_text_in_range(None, "Demo-Only_8vB#2", w, cx);
+        });
+        w.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
     cx.update_entity(&view, |app, cx| {
-        app.close_new_profile_modal();
+        assert!(!app.is_new_profile_modal_open());
         app.open_keychain(cx);
     });
     shot(cx, "ssh-keys.png");
+    click_at(cx, win, 460., 415.);
+    shot(cx, "credential-reveal.png");
+    click_at(cx, win, 460., 415.);
     if let Some(path) = std::env::var_os("RTERMX_CAPTURE_SETTINGS") {
         use gpui::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
         use std::io::Write;

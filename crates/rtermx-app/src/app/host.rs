@@ -468,8 +468,9 @@ mod tests {
         for id in [
             "keychain-identities",
             "keychain-keys",
-            "keychain-storage",
-            "keychain-hosts",
+            "keychain-credentials",
+            "credential-details-jump",
+            "credential-details-s3",
         ] {
             assert!(cx.debug_bounds(id).is_some());
         }

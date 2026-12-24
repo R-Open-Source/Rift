@@ -18,6 +18,7 @@ fn heading(label: &'static str, count: usize, p: ThemePalette) -> gpui::Div {
 fn tile(icon: Icon, p: ThemePalette) -> gpui::Div {
     let (background, ink) = match icon {
         Icon::Server => p.protocol_badge(ProtocolKind::Ssh),
+        Icon::Archive => p.protocol_badge(ProtocolKind::Sftp),
         Icon::Cloud => p.protocol_badge(ProtocolKind::S3),
         Icon::Drive => p.protocol_badge(ProtocolKind::Smb),
         _ => (p.accent_soft, p.accent),
@@ -54,7 +55,24 @@ fn caption(title: String, subtitle: String, p: ThemePalette) -> gpui::Div {
         )
 }
 fn grid() -> gpui::Div {
-    div().flex().flex_wrap().flex_shrink_0().gap(px(10.))
+    div()
+        .flex()
+        .flex_wrap()
+        .items_start()
+        .flex_shrink_0()
+        .gap(px(10.))
+}
+fn credential_row() -> gpui::Div {
+    div()
+        .h(px(66.))
+        .px(px(10.))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .flex_shrink_0()
+}
+fn actions() -> gpui::Div {
+    div().flex().flex_shrink_0().items_center().gap(px(1.))
 }
 fn card(width: f32, p: ThemePalette) -> gpui::Div {
     div()
@@ -117,12 +135,16 @@ impl RtermxApp {
     pub fn open_keychain(&mut self, cx: &mut Context<Self>) {
         self.enter_library(true);
         self.management.key_filter = None;
+        self.management
+            .credential_scroll
+            .set_offset(Default::default());
         self.management.remove_identity = None;
         self.refresh_local_keys(cx);
         self.refresh_credentials(cx);
     }
     pub(in crate::app) fn cancel_credential_action(&mut self) -> bool {
-        self.management.forgetting.take().is_some()
+        self.hide_credential()
+            || self.management.forgetting.take().is_some()
             || self.management.remove_identity.take().is_some()
             || self.management.key_filter.take().is_some()
     }
@@ -141,9 +163,11 @@ impl RtermxApp {
             });
             d.choosing = false;
         }
+        self.hide_credential();
         self.management.credentials.clear();
     }
     pub(in crate::app) fn refresh_credentials(&mut self, cx: &mut Context<Self>) {
+        self.hide_credential();
         self.management.credential_error = None;
         self.management.forgetting = None;
         self.management.checking = true;
@@ -246,6 +270,8 @@ impl RtermxApp {
         let item_width = ((available + 10.) / cols - 10.).floor();
         let mut list = div()
             .id("keychain-list")
+            .debug_selector(|| "keychain-list".into())
+            .track_scroll(&self.management.credential_scroll)
             .flex()
             .flex_col()
             .flex_1()
@@ -377,6 +403,7 @@ impl RtermxApp {
                             .child(caption(name, kind, p))
                             .when(on, |s| s.child(Icon::Check.draw(15., p.accent)))
                             .on_click(cx.listener(move |app, _, _, cx| {
+                                app.hide_credential();
                                 app.management.key_filter = (!on).then(|| choice.clone());
                                 app.management.forgetting = None;
                                 cx.notify();
@@ -478,7 +505,8 @@ impl RtermxApp {
             for identity in identities {
                 let id = identity.id.clone();
                 let record = identity.clone();
-                let mut row = card(item_width, p).child(tile(Icon::Identity, p));
+                let key = LoginKey::identity(&id);
+                let mut row = credential_row().child(tile(Icon::Identity, p));
                 if self.management.removing_identities.contains(&id) {
                     row = row.child(caption(identity.name.clone(), "正在删除…".into(), p));
                 } else if self.management.remove_identity.as_ref() == Some(&id) {
@@ -521,64 +549,73 @@ impl RtermxApp {
                             ),
                             p,
                         ))
-                        .child(icon_button(
-                            format!("identity-use-{id}"),
-                            Icon::Plus,
-                            "使用身份添加 SSH 主机",
-                            p,
-                            cx.listener(move |app, _, _, cx| {
-                                app.open_new_profile_modal(Some(ProtocolKind::Ssh));
-                                app.fill_identity(use_identity.clone());
-                                app.focused_target = FocusedTarget::ProfileHost;
-                                cx.notify();
-                            }),
-                        ))
-                        .child(icon_button(
-                            format!("identity-edit-{id}"),
-                            Icon::Edit,
-                            "编辑身份",
-                            p,
-                            cx.listener(move |app, _, _, cx| {
-                                app.open_identity(Some(edit_identity.clone()));
-                                cx.notify();
-                            }),
-                        ))
-                        .child(icon_button(
-                            format!("identity-remove-{id}"),
-                            Icon::Trash,
-                            "删除身份",
-                            p,
-                            cx.listener(move |app, _, _, cx| {
-                                app.management.remove_identity = Some(id.clone());
-                                cx.notify();
-                            }),
-                        ));
+                        .child(
+                            actions()
+                                .when(identity.has_password, |s| {
+                                    s.child(self.credential_eye(
+                                        format!("identity-reveal-{id}"),
+                                        &key,
+                                        None,
+                                        p,
+                                        cx,
+                                    ))
+                                })
+                                .child(
+                                    icon_button(
+                                        format!("identity-use-{id}"),
+                                        Icon::Plus,
+                                        "使用身份添加 SSH 主机",
+                                        p,
+                                        cx.listener(move |app, _, _, cx| {
+                                            app.open_new_profile_modal(Some(ProtocolKind::Ssh));
+                                            app.fill_identity(use_identity.clone());
+                                            app.focused_target = FocusedTarget::ProfileHost;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .size(px(25.)),
+                                )
+                                .child(
+                                    icon_button(
+                                        format!("identity-edit-{id}"),
+                                        Icon::Edit,
+                                        "编辑身份",
+                                        p,
+                                        cx.listener(move |app, _, _, cx| {
+                                            app.open_identity(Some(edit_identity.clone()));
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .size(px(25.)),
+                                )
+                                .child(
+                                    icon_button(
+                                        format!("identity-remove-{id}"),
+                                        Icon::Trash,
+                                        "删除身份",
+                                        p,
+                                        cx.listener(move |app, _, _, cx| {
+                                            app.management.remove_identity = Some(id.clone());
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .size(px(25.)),
+                                ),
+                        );
                 }
-                cards = cards.child(row);
+                cards = cards.child(self.credential_card(row, &key, item_width, p));
             }
             list = list.child(cards);
         }
 
-        for (group, label) in [(true, "SSH 主机"), (false, "存储凭据")] {
-            let records = profiles
-                .iter()
-                .filter(|p| (p.kind() == ProtocolKind::Ssh) == group)
-                .cloned()
-                .collect::<Vec<_>>();
-            if records.is_empty() {
-                continue;
-            }
-            list = list.child(heading(label, records.len(), p).mt(px(10.)).debug_selector(
-                move || {
-                    if group {
-                        "keychain-hosts".into()
-                    } else {
-                        "keychain-storage".into()
-                    }
-                },
-            ));
+        if !profiles.is_empty() {
+            list = list.child(
+                heading("连接凭据", profiles.len(), p)
+                    .mt(px(10.))
+                    .debug_selector(|| "keychain-credentials".into()),
+            );
             let mut cards = grid();
-            for profile in records {
+            for profile in profiles {
                 let Some(key) = LoginKey::for_profile(&profile) else {
                     continue;
                 };
@@ -591,11 +628,9 @@ impl RtermxApp {
                     None if self.management.checking => "正在读取…",
                     None => "无法读取",
                 };
-                let label = match &profile.config {
-                    ConnectionConfig::Ssh(c) => format!("{}  ·  {state}", c.username),
-                    _ => format!("{}  ·  {state}", profile.kind().short_label()),
-                };
-                let mut row = card(item_width, p).child(tile(Icon::protocol(profile.kind()), p));
+                let protocol = profile.kind().short_label();
+                let label = format!("{protocol}  ·  {state}");
+                let mut row = credential_row().child(tile(Icon::protocol(profile.kind()), p));
                 if self.management.forgetting.as_ref() == Some(&key) {
                     row = row
                         .child(caption(
@@ -639,32 +674,51 @@ impl RtermxApp {
                             })
                             .tooltip(hint(format!("{detail}  ·  {state}"), p)),
                     );
+                    let mut buttons = actions();
                     if stored == Some(true) {
-                        row = row.child(dot(p.success)).child(icon_button(
-                            format!("credential-forget-{id}"),
-                            Icon::Trash,
-                            "清除登录凭据，下次连接时重新输入",
+                        buttons = buttons.child(self.credential_eye(
+                            format!("credential-reveal-{id}"),
+                            &key,
+                            Some(&profile),
                             p,
-                            cx.listener(move |app, _, _, cx| {
-                                app.management.forgetting = Some(key.clone());
-                                cx.notify();
-                            }),
+                            cx,
                         ));
                     }
                     if self.store.get(&id).is_some() {
-                        row = row.child(icon_button(
-                            format!("credential-edit-{id}"),
-                            Icon::Edit,
-                            "编辑连接",
-                            p,
-                            cx.listener(move |app, _, _, cx| {
-                                app.open_edit_profile(&id);
-                                cx.notify();
-                            }),
-                        ));
+                        let edit = id.clone();
+                        buttons = buttons.child(
+                            icon_button(
+                                format!("credential-edit-{id}"),
+                                Icon::Edit,
+                                "编辑连接",
+                                p,
+                                cx.listener(move |app, _, _, cx| {
+                                    app.open_edit_profile(&edit);
+                                    cx.notify();
+                                }),
+                            )
+                            .size(px(25.)),
+                        );
                     }
+                    if stored == Some(true) {
+                        let forget = key.clone();
+                        buttons = buttons.child(
+                            icon_button(
+                                format!("credential-forget-{id}"),
+                                Icon::Trash,
+                                "清除登录凭据，下次连接时重新输入",
+                                p,
+                                cx.listener(move |app, _, _, cx| {
+                                    app.management.forgetting = Some(forget.clone());
+                                    cx.notify();
+                                }),
+                            )
+                            .size(px(25.)),
+                        );
+                    }
+                    row = row.child(buttons);
                 }
-                cards = cards.child(row);
+                cards = cards.child(self.credential_card(row, &key, item_width, p));
             }
             list = list.child(cards);
         }

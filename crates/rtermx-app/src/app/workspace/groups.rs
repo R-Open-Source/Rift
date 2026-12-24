@@ -210,7 +210,7 @@ impl RtermxApp {
                 Scope::Named(name) => *counts.get(&Some(name.as_str())).unwrap_or(&0),
                 Scope::Ungrouped => *counts.get(&None).unwrap_or(&0),
             };
-            let active = !self.showing_credentials() && self.ui.groups.selected == scope;
+            let active = self.ui.groups.selected == scope;
             if !active && scope == Scope::Ungrouped && count == 0 {
                 continue;
             }

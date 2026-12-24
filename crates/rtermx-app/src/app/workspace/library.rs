@@ -428,7 +428,9 @@ impl RtermxApp {
                         .pb(px(12.))
                         .gap(px(18.))
                         .child(self.library_sections(rail - 14., true, p, cx))
-                        .child(self.library_group_links(p, cx)),
+                        .when(!self.showing_credentials(), |s| {
+                            s.child(self.library_group_links(p, cx))
+                        }),
                 )
             })
             .child(

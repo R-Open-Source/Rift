@@ -2049,12 +2049,34 @@ fn library_rail_filters_the_catalog_without_changing_session_layout(cx: &mut Tes
     assert!(cx.debug_bounds("open-local").is_some());
     assert!(cx.debug_bounds("open-project").is_none());
     click(cx, "library-credentials");
+    assert!(cx.debug_bounds("keychain-page").is_some());
+    for id in [
+        "group-menu",
+        "catalog-group-0",
+        "catalog-group-2",
+        "catalog-group-3",
+    ] {
+        assert!(
+            cx.debug_bounds(id).is_none(),
+            "{id} leaked into credentials"
+        );
+    }
+    click(cx, "library-connections");
+    assert!(cx.debug_bounds("open-local").is_some());
+    assert!(cx.debug_bounds("open-project").is_none());
     click(cx, "catalog-group-3"); // 研发
     assert!(cx.debug_bounds("open-project").is_some());
     assert!(cx.debug_bounds("open-local").is_none());
     cx.simulate_resize(size(px(650.), px(420.)));
     cx.run_until_parked();
     assert!(cx.debug_bounds("library-sidebar").is_none());
+    assert!(cx.debug_bounds("open-local").is_none());
+    assert!(cx.debug_bounds("group-menu").is_some());
+    click(cx, "library-credentials");
+    assert!(cx.debug_bounds("group-menu").is_none());
+    assert!(cx.debug_bounds("credential-search").is_some());
+    click(cx, "library-connections");
+    assert!(cx.debug_bounds("open-project").is_some());
     assert!(cx.debug_bounds("open-local").is_none());
     click(cx, "show-transfers");
     assert!(cx.debug_bounds("library-sidebar").is_none());

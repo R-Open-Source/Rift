@@ -723,6 +723,13 @@ impl Screen {
         self.mode(MODE_BRACKETED_PASTE)
     }
 
+    /// Absolute main-screen cursor position at the latest DECSET 2004.
+    /// This is a mode boundary, not a guarantee of editable shell text.
+    #[must_use]
+    pub fn bracketed_paste_start(&self) -> Option<(usize, u16)> {
+        self.grid.bracketed_paste_start
+    }
+
     /// Returns the currently active [`MouseProtocolMode`].
     #[must_use]
     pub fn mouse_protocol_mode(&self) -> MouseProtocolMode {
@@ -805,6 +812,7 @@ impl Screen {
     }
 
     fn enter_alternate_grid(&mut self) {
+        self.grid.bracketed_paste_start = None;
         self.grid_mut().set_scrollback(0);
         self.set_mode(MODE_ALTERNATE_SCREEN);
         self.alternate_grid.allocate_rows();
@@ -1412,7 +1420,12 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
                     self.screen.alternate_grid.clear();
                     self.screen.enter_alternate_grid();
                 }
-                [2004] => screen.set_mode(MODE_BRACKETED_PASTE),
+                [2004] => {
+                    screen.set_mode(MODE_BRACKETED_PASTE);
+                    let (row, col) = screen.cursor_position();
+                    screen.grid.bracketed_paste_start = (!screen.alternate_screen())
+                        .then(|| (screen.live_row_start() + usize::from(row), col));
+                }
                 _ => unhandled(self),
             }
         }
@@ -1453,7 +1466,10 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
                     screen.exit_alternate_grid();
                     self.decrc();
                 }
-                [2004] => screen.clear_mode(MODE_BRACKETED_PASTE),
+                [2004] => {
+                    screen.clear_mode(MODE_BRACKETED_PASTE);
+                    screen.grid.bracketed_paste_start = None;
+                }
                 _ => unhandled(self),
             }
         }

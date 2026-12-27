@@ -103,6 +103,8 @@ Powerline 圆角和箭头按字符格绘制。btop 等全屏程序大面积使�
 
 编辑命令时，直接单击想插入文字的位置，包括折行后的参数和文件名。终端会向 Shell 发送左右方向键，支持常见的 Zsh、Bash 提示符。回看历史、输入法组字或使用接管鼠标的程序时不会发送方向键。
 
+在本地和 SSH 终端中，拖选还没执行的命令，松开鼠标后按 **退格键** 或 **Delete** 删除选中文字。光标会停在删除处，可以直接补写。支持自动折行和 Zsh 一次粘贴的多行命令。选区包含历史输出、提示符或已提交的续行时，删除键不会改动当前命令。
+
 按住鼠标左键拖选文字时，可以用滚轮或触控板继续翻页。把指针移到终端上沿或下沿会自动滚动，向外拖得越远滚得越快。松手会复制整个选区，包括已滚出屏幕的部分。松手后翻页仍保留选区，按 **Esc** 可取消。
 
 界面动效统一保持开启。按钮在悬停、按下和松开时会有高光反馈。设置和端口转发从点击位置展开至全窗，标签、菜单和目录切换采用短过渡。macOS 开启「减弱动态效果」后，应用在启动或重新获得焦点时同步系统偏好，直接切换到目标状态。输入时光标立即到达实际位置并按节奏闪烁，短拖尾随后消退。滚轮和触控板翻看历史时平滑滚动，停止后不再为过渡请求新帧。输入法组字和备用屏幕中的全屏程序会暂停光标和滚动动效。
@@ -111,6 +113,7 @@ Powerline 圆角和箭头按字符格绘制。btop 等全屏程序大面积使�
 | --- | --- | --- |
 | 复制文字 | 直接划选，松手复制 | 直接划选，松手复制 |
 | 移动当前命令的输入光标 | 单击 | 单击 |
+| 删除当前命令中的选中文字 | ⌫ 或 Fn + ⌫ | Backspace 或 Delete |
 | 复制历史输出中的文件名或路径 | 单击 | 单击 |
 | 多选，重复点按可取消 | ⌘ + 单击 | Ctrl + 单击 |
 | 将选中的文件拖出发送 | Shift + 拖动 | Shift + 拖动 |
@@ -307,7 +310,7 @@ RIFT_SCREENSHOT_DIR=/tmp/rift-screenshots cargo test -p rift-app --test text_ren
 python3 -m venv target/storage-venv
 target/storage-venv/bin/python -m pip install -r tools/storage-test-requirements.txt
 cargo test -p rift-desktop --test storage_loopback -- --ignored
-cargo test -p rift-app --test file_workspace --test ssh_transport -- --ignored
+cargo test -p rift-app --test file_workspace --test ssh_transport --test native_input -- --ignored
 cargo test -p rift-app --test terminal_control
 RIFT_CAPTURE_STORAGE=1 RIFT_SCREENSHOT_DIR=/tmp/rift-screenshots cargo test -p rift-app --test text_rendering
 ```

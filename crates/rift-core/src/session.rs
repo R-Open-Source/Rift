@@ -247,6 +247,9 @@ pub struct TerminalSnapshot {
     pub cursor_visible: bool,
     pub application_cursor: bool,
     pub bracketed_paste: bool,
+    /// Absolute row and column where the current bracketed-paste mode began.
+    #[serde(default)]
+    pub bracketed_paste_start: Option<(usize, u16)>,
     /// The foreground program requested mouse events. Do not emulate shell edits.
     #[serde(default)]
     pub mouse_tracking: bool,

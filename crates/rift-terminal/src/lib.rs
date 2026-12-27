@@ -321,6 +321,7 @@ impl TerminalEmulator for Vt100Emulator {
             cursor_visible: !screen.hide_cursor() && screen.scrollback() == 0,
             application_cursor: screen.application_cursor(),
             bracketed_paste: screen.bracketed_paste(),
+            bracketed_paste_start: screen.bracketed_paste_start(),
             mouse_tracking: screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None,
             scrollback_offset: screen.scrollback(),
             first_row: screen.live_row_start().saturating_sub(screen.scrollback()),
@@ -454,6 +455,36 @@ mod tests {
         assert!(snap.cells[0][4].continuation);
         assert_eq!(snap.cells[0][5].text, "!");
         assert_eq!(snap.cursor_col, 6);
+    }
+
+    #[test]
+    fn bracketed_paste_boundary_follows_scroll_and_reflow_and_expires_on_reset() {
+        let mut emu = Vt100Emulator::new(TerminalSize { cols: 20, rows: 4 });
+        emu.feed(b"old\r\nold\r\nold\r\n$ \x1b[?20");
+        emu.feed(b"04hfirst\r\nsecond");
+        let live = emu.snapshot(true, None);
+        assert_eq!(live.first_row, 1);
+        assert_eq!(live.bracketed_paste_start, Some((3, 2)));
+        emu.scroll(1);
+        assert_eq!(emu.snapshot(true, None).bracketed_paste_start, Some((3, 2)));
+        emu.scroll_to_bottom();
+        emu.feed(b"\x1b[?2004l");
+        assert_eq!(emu.snapshot(true, None).bracketed_paste_start, None);
+        emu.feed(b"\r\n> \x1b[?2004h");
+        assert_eq!(emu.snapshot(true, None).bracketed_paste_start, Some((5, 2)));
+        emu.resize(TerminalSize { cols: 30, rows: 4 });
+        assert_eq!(emu.snapshot(true, None).bracketed_paste_start, Some((5, 2)));
+        emu.feed(b"\x1b[?1049h\x1b[?1049l");
+        assert_eq!(emu.snapshot(true, None).bracketed_paste_start, None);
+        emu.feed(b"\x1b[?2004h");
+        emu.clear();
+        assert_eq!(emu.snapshot(true, None).bracketed_paste_start, None);
+
+        emu.feed(b"older long output\r\n$ \x1b[?2004hfirst\r\nsecond");
+        emu.resize(TerminalSize { cols: 10, rows: 4 });
+        assert_eq!(emu.snapshot(true, None).bracketed_paste_start, Some((2, 2)));
+        emu.resize(TerminalSize { cols: 30, rows: 4 });
+        assert_eq!(emu.snapshot(true, None).bracketed_paste_start, Some((1, 2)));
     }
 
     #[test]

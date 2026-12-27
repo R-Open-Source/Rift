@@ -1,4 +1,4 @@
-//! Click-to-edit for a running shell. Only send the cursor keys a user could
+//! Mouse edits for a running shell. Only send navigation and erase keys a user could
 //! press. The editor in the PTY owns the command, including any hidden text.
 use super::{GridPoint, TerminalViewState, cursor_key};
 use gpui::{Pixels, Point};
@@ -17,8 +17,7 @@ impl CaretMove {
         if self.tab_id != tab_id || self.screen.as_ref() != live || self.delta == 0 {
             return None;
         }
-        let direction = if self.delta < 0 { b'D' } else { b'C' };
-        Some(cursor_key(direction, live.application_cursor).repeat(self.delta.unsigned_abs()))
+        Some(move_keys(self.delta, live.application_cursor))
     }
 }
 
@@ -46,76 +45,183 @@ impl TerminalViewState {
         Some(CaretMove {
             tab_id: self.tab_id,
             screen: screen.clone(),
-            delta: movement(screen, (row, col))?,
+            delta: ShellInput::new(screen, self.last_input_row, false)?.movement((row, col))?,
         })
+    }
+
+    pub(crate) fn selection_delete_keys(
+        &self,
+        tab_id: u64,
+        live: &TerminalSnapshot,
+    ) -> Option<Vec<u8>> {
+        if self.tab_id != tab_id
+            || self.selecting
+            || self.selection_from_listing
+            || !self.additional.is_empty()
+            || self.snapshot.as_deref()? != live
+        {
+            return None;
+        }
+        let (start, end) = self.ordered_selection()?;
+        let edge = |(row, col): GridPoint, right: bool| {
+            let row = row.checked_sub(live.first_row)?;
+            let cells = live.cells.get(row)?;
+            let col = if cells.get(col).is_some_and(|c| c.continuation) {
+                // Include the whole character, just like copying the selection.
+                if right { col + 1 } else { col.checked_sub(1)? }
+            } else {
+                col
+            };
+            Some((row, col))
+        };
+        let input = ShellInput::new(live, self.last_input_row, true)?;
+        let start = input.offset(edge(start, false)?)?;
+        let end = input.offset(edge(end, true)?)?;
+        let erase = end.checked_sub(start)?;
+        let travel = end as isize - input.cursor_offset()? as isize;
+        if erase == 0 || erase + travel.unsigned_abs() > MAX_KEYS {
+            return None;
+        }
+        // One PTY write, including when the real cursor is inside the selection.
+        // Never replay selected text, paste the clipboard, or submit a newline.
+        let mut keys = move_keys(travel, live.application_cursor);
+        keys.resize(keys.len() + erase, 0x7f);
+        Some(keys)
     }
 }
 
-fn movement(screen: &TerminalSnapshot, target: GridPoint) -> Option<isize> {
-    if !screen.alive
-        || !screen.cursor_visible
-        || screen.scrollback_offset != 0
-        || screen.alternate_screen
-        || screen.mouse_tracking
-    {
-        return None;
-    }
-    let cursor = (
-        usize::from(screen.cursor_row),
-        usize::from(screen.cursor_col),
-    );
-    let (start, end) = (cursor.min(target), cursor.max(target));
-    // Never cross a hard newline, including the one before the live prompt.
-    if !(start.0..end.0).all(|i| screen.wrapped_rows.get(i) == Some(&true)) {
-        return None;
-    }
-    let mut first = start.0;
-    while first > 0 && screen.wrapped_rows.get(first - 1) == Some(&true) {
-        first -= 1;
-    }
-    let line = screen.lines.get(first)?;
-    if let Some(prefix) = crate::terminal_listing::input_start(line) {
-        if start.0 == first {
-            let byte: usize = screen
-                .cells
-                .get(first)?
-                .get(..start.1)?
-                .iter()
-                .filter(|c| !c.continuation)
-                .map(|c| c.text.len().max(1))
-                .sum();
-            if byte < prefix {
-                return None;
-            }
-        }
-    } else if !screen.bracketed_paste {
-        // Some line editors enable bracketed paste but draw a custom prompt.
-        return None;
-    }
+const MAX_KEYS: usize = 4096;
 
-    let mut count = 0;
-    for row in start.0..=end.0 {
-        let cells = screen.cells.get(row)?;
-        let left = if row == start.0 { start.1 } else { 0 };
-        let right = if row == end.0 { end.1 } else { cells.len() };
-        // Typed spaces have contents. End before unwritten padding (including
-        // a right-aligned prompt) and skip wide glyphs' continuation cells.
-        count += cells
-            .get(left..right)?
-            .iter()
-            .take_while(|c| !c.text.is_empty() || c.continuation)
-            .filter(|c| !c.continuation)
-            .count();
-        // Bound the number of key presses a single click can inject.
-        if count > 4096 {
+fn move_keys(delta: isize, application_cursor: bool) -> Vec<u8> {
+    let direction = if delta < 0 { b'D' } else { b'C' };
+    cursor_key(direction, application_cursor).repeat(delta.unsigned_abs())
+}
+
+/// Map display cells to editor positions within a single live prompt.
+struct ShellInput<'a> {
+    screen: &'a TerminalSnapshot,
+    start: GridPoint,
+    cursor: GridPoint,
+    last_row: usize,
+}
+
+impl<'a> ShellInput<'a> {
+    fn new(screen: &'a TerminalSnapshot, last_input_row: usize, deleting: bool) -> Option<Self> {
+        if !screen.alive
+            || !screen.cursor_visible
+            || screen.scrollback_offset != 0
+            || screen.alternate_screen
+            || screen.mouse_tracking
+        {
             return None;
         }
+        let cursor = (
+            usize::from(screen.cursor_row),
+            usize::from(screen.cursor_col),
+        );
+        let mut first = cursor.0;
+        while first > 0 && screen.wrapped_rows.get(first - 1) == Some(&true) {
+            first -= 1;
+        }
+        // ZLE enables bracketed paste immediately after the prompt. Readline
+        // may enable it before drawing the prompt. A fresh prompt (including
+        // PS2) resets this boundary, unlike a newline *inside* a pasted buffer.
+        let marker = screen
+            .bracketed_paste_start
+            .filter(|_| screen.bracketed_paste)
+            .and_then(|(row, col)| Some((row.checked_sub(screen.first_row)?, usize::from(col))))
+            .filter(|&pos| pos <= cursor);
+        let mut last_row = cursor.0;
+        let start = if let Some((row, col)) = marker
+            && let Some(prefix) = prompt_column(screen, row)
+        {
+            last_row = last_row.max(last_input_row.saturating_sub(screen.first_row));
+            (row, prefix.max(col))
+        } else if let Some(col) = prompt_column(screen, first) {
+            (first, col)
+        } else if screen.bracketed_paste && !deleting {
+            // A custom unrecognized prompt still supports single-line clicks.
+            (first, 0)
+        } else {
+            return None;
+        };
+        while screen.wrapped_rows.get(last_row) == Some(&true) {
+            last_row += 1;
+        }
+        Some(Self {
+            screen,
+            start,
+            cursor,
+            last_row,
+        })
     }
-    Some(if target < cursor {
-        -(count as isize)
-    } else {
-        count as isize
-    })
+
+    fn movement(&self, target: GridPoint) -> Option<isize> {
+        let delta = self.offset(target)? as isize - self.cursor_offset()? as isize;
+        (delta.unsigned_abs() <= MAX_KEYS).then_some(delta)
+    }
+
+    fn cursor_offset(&self) -> Option<usize> {
+        self.offset(self.cursor)
+    }
+
+    fn offset(&self, point: GridPoint) -> Option<usize> {
+        if point < self.start || point.0 > self.last_row {
+            return None;
+        }
+        let mut count = 0;
+        for row in self.start.0..=point.0 {
+            let cells = self.screen.cells.get(row)?;
+            let left = if row == self.start.0 { self.start.1 } else { 0 };
+            let right = if row == point.0 { point.1 } else { cells.len() };
+            let wrapped = *self.screen.wrapped_rows.get(row)?;
+            // Stop before unwritten padding (wide-glyph wraps and right prompts).
+            let row_cells = cells.get(left..)?;
+            let mut len = row_cells
+                .iter()
+                .position(|c| c.text.is_empty() && !c.continuation)
+                .unwrap_or(row_cells.len());
+            // ZLE overwrites removed text with plain spaces. Never step over
+            // those on a subsequent edit. Keep typed spaces up to the caret,
+            // highlighted paste contents and spaces inside soft wraps.
+            let caret = if row == self.cursor.0 {
+                self.cursor.1
+            } else {
+                0
+            };
+            while !wrapped
+                && len > 0
+                && left + len > caret
+                && row_cells[len - 1].text == " "
+                && !row_cells[len - 1].inverse
+            {
+                len -= 1;
+            }
+            count += row_cells
+                .get(..right.checked_sub(left)?.min(len))?
+                .iter()
+                .filter(|c| !c.continuation)
+                .count();
+            if row < point.0 && !wrapped {
+                count += 1;
+            }
+        }
+        Some(count)
+    }
+}
+
+fn prompt_column(screen: &TerminalSnapshot, row: usize) -> Option<usize> {
+    let prefix = crate::terminal_listing::input_start(screen.lines.get(row)?)?;
+    let mut bytes = 0;
+    for (col, cell) in screen.cells.get(row)?.iter().enumerate() {
+        if !cell.continuation {
+            bytes += cell.text.len().max(1);
+            if bytes >= prefix {
+                return Some(col + usize::from(cell.width.max(1)));
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -125,10 +231,91 @@ mod tests {
     use rift_core::TerminalSize;
     use rift_terminal::{TerminalEmulator, Vt100Emulator};
 
+    fn movement(screen: &TerminalSnapshot, target: GridPoint) -> Option<isize> {
+        ShellInput::new(screen, 0, false)?.movement(target)
+    }
+
     fn snapshot(text: &str) -> TerminalSnapshot {
         let mut terminal = Vt100Emulator::new(TerminalSize { cols: 20, rows: 5 });
         terminal.feed(text.as_bytes());
         terminal.snapshot(true, None)
+    }
+
+    fn erase(screen: &TerminalSnapshot, start: GridPoint, end: GridPoint) -> Option<Vec<u8>> {
+        let mut view = TerminalViewState::default();
+        view.update_snapshot(9, screen.clone());
+        view.selection = Some((start, end));
+        view.selection_delete_keys(9, screen)
+    }
+
+    #[test]
+    fn erase_uses_editor_steps_for_wide_combining_wrapped_and_reversed_ranges() {
+        let s = snapshot("$ 01234567890123456文x");
+        assert_eq!(erase(&s, (1, 1), (0, 18)).unwrap(), b"\x1b[D\x7f\x7f");
+        assert_eq!(erase(&s, (1, 1), (1, 2)).unwrap(), b"\x1b[D\x7f");
+        let s = snapshot("$ e\u{301}x");
+        assert_eq!(erase(&s, (0, 2), (0, 3)).unwrap(), b"\x1b[D\x7f");
+        let s = snapshot("\x1b[?1h$ abcdef\x1b[4D");
+        assert_eq!(
+            erase(&s, (0, 3), (0, 6)).unwrap(),
+            b"\x1bOC\x1bOC\x7f\x7f\x7f"
+        );
+        let s = snapshot("$  a  ");
+        assert_eq!(erase(&s, (0, 2), (0, 18)).unwrap(), [0x7f; 4]);
+        let s = snapshot("$ abc\x1b[16G12:34\x1b[4G");
+        assert!(erase(&s, (0, 15), (0, 20)).is_none());
+    }
+
+    #[test]
+    fn erase_counts_only_newlines_in_the_current_editing_session() {
+        let s = snapshot("❯ \x1b[?2004hA B\r\n\r\n中D!\x1b[1D");
+        assert_eq!(
+            erase(&s, (0, 3), (2, 1)).unwrap(),
+            b"\x1b[D\x7f\x7f\x7f\x7f\x7f"
+        );
+        let s = snapshot("$ \x1b[?2004hfirst\x1b[?2004l\r\ncont> \x1b[?2004hsecond");
+        assert!(erase(&s, (0, 2), (1, 7)).is_none());
+        assert!(erase(&s, (1, 4), (1, 7)).is_none());
+        assert_eq!(erase(&s, (1, 6), (1, 12)).unwrap(), [0x7f; 6]);
+        let s = snapshot("$ first\r\nsecond");
+        assert!(erase(&s, (0, 2), (1, 3)).is_none());
+        let s = snapshot("\x1b[?2004h$ first\r\nsecond");
+        assert!(erase(&s, (0, 0), (1, 3)).is_none());
+        assert_eq!(erase(&s, (0, 7), (1, 6)).unwrap(), [0x7f; 7]);
+    }
+
+    #[test]
+    fn erase_never_targets_history_programs_stale_frames_or_file_picks() {
+        for text in [
+            "$ old\r\n$ current",
+            "Password: ",
+            "\x1b[?2004hunknown",
+            "\x1b[?1049h$ text",
+            "\x1b[?25l$ text",
+            "\x1b[?1002h$ text",
+        ] {
+            assert!(erase(&snapshot(text), (0, 2), (0, 4)).is_none(), "{text:?}");
+        }
+        let mut s = snapshot("$ abc");
+        s.scrollback_offset = 1;
+        assert!(erase(&s, (0, 2), (0, 4)).is_none());
+        s.scrollback_offset = 0;
+        s.alive = false;
+        assert!(erase(&s, (0, 2), (0, 4)).is_none());
+        s.alive = true;
+        s.first_row = 50;
+        assert!(erase(&s, (49, 2), (50, 4)).is_none());
+        assert_eq!(erase(&s, (50, 2), (50, 5)).unwrap(), [0x7f; 3]);
+        let mut view = TerminalViewState::default();
+        view.update_snapshot(3, s.clone());
+        view.selection = Some(((50, 2), (50, 4)));
+        assert!(view.selection_delete_keys(4, &s).is_none());
+        assert!(view.selection_delete_keys(3, &snapshot("$ xyz")).is_none());
+        view.selecting = true;
+        assert!(view.selection_delete_keys(3, &s).is_none());
+        view.selecting = false;
+        view.selection_from_listing = true;
+        assert!(view.selection_delete_keys(3, &s).is_none());
     }
 
     #[test]

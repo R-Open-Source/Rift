@@ -41,6 +41,16 @@ impl Grid {
             return;
         };
         let old_len = history.rows.len();
+        // An editing mode can span several hard lines. Its absolute start
+        // must move with the cells, including when older history rewraps.
+        let base = history.unbounded_len.saturating_sub(old_len);
+        let mut paste = self.bracketed_paste_start.and_then(|(row, col)| {
+            let source = (row.checked_sub(base)?, usize::from(col));
+            Some(Anchor {
+                source,
+                target: source,
+            })
+        });
         let mut cursor = Anchor::new(old_len, self.pos);
         let mut saved = Anchor::new(old_len, self.saved_pos);
         let mut viewport =
@@ -80,7 +90,10 @@ impl Grid {
                     n -= 1;
                 }
                 let last = n == cells.len();
-                for mark in [&mut cursor, &mut saved, &mut viewport] {
+                for mark in [&mut cursor, &mut saved, &mut viewport]
+                    .into_iter()
+                    .chain(paste.as_mut())
+                {
                     let (r, col) = mark.source;
                     if r == row && col >= start && (last || col < start + n) {
                         let x = pending.len() + col - start;
@@ -143,6 +156,12 @@ impl Grid {
         }
         history.rows = output;
         Self::grow_visible_scrollback(history, size);
+        self.bracketed_paste_start = paste.and_then(|mark| {
+            let (row, col) = mark.target;
+            (excess..top + height)
+                .contains(&row)
+                .then_some((base + row, u16::try_from(col).ok()?))
+        });
         self.pos = cursor.position(top, size);
         self.saved_pos = saved.position(top, size);
         self.scroll_top = 0;

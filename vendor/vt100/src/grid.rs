@@ -8,6 +8,7 @@ pub struct Grid {
     size: Size,
     pos: Pos,
     saved_pos: Pos,
+    pub(super) bracketed_paste_start: Option<(usize, u16)>,
     rows: Vec<crate::row::Row>,
     scroll_top: u16,
     scroll_bottom: u16,
@@ -47,6 +48,7 @@ impl Grid {
             size,
             pos: Pos::default(),
             saved_pos: Pos::default(),
+            bracketed_paste_start: None,
             rows: Vec::new(),
             scroll_top: 0,
             scroll_bottom: size.rows() - 1,
@@ -67,6 +69,7 @@ impl Grid {
     pub fn clear(&mut self) {
         self.pos = Pos::default();
         self.saved_pos = Pos::default();
+        self.bracketed_paste_start = None;
         for row in self.drawing_rows_mut() {
             row.reset();
         }
@@ -592,6 +595,7 @@ impl Grid {
     }
 
     pub fn erase_all(&mut self, attrs: crate::attrs::Attrs) {
+        self.bracketed_paste_start = None;
         for row in self.drawing_rows_mut() {
             row.clear(attrs);
         }
@@ -619,6 +623,7 @@ impl Grid {
     where
         F: FnMut(&crate::row::Row),
     {
+        self.bracketed_paste_start = None;
         if let Some(scrollback) = &mut self.scrollback {
             for row in scrollback.rows.drain(..) {
                 on_row(&row);

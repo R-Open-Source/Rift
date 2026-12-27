@@ -1167,8 +1167,8 @@ impl RiftApp {
         // Direct interactive keyboard forwarding into the live embedded PTY viewport.
         if self.focused_target == FocusedTarget::TerminalViewport
             && !self.show_new_profile_modal
-            && let Some(TabKind::LocalTerminal { session, .. }) =
-                self.active_tab().map(|tab| &tab.kind)
+            && let Some(tab) = self.active_tab()
+            && let TabKind::LocalTerminal { session, .. } = &tab.kind
         {
             let is_copy =
                 (mods.platform || (mods.control && mods.shift)) && key.eq_ignore_ascii_case("c");
@@ -1208,10 +1208,31 @@ impl RiftApp {
             // These keys must reach the PTY encoder; only printable text is
             // committed by the native input handler. Leave active IME
             // composition to the input method before submitting a command.
-            if matches!(key, "enter" | "tab") && !self.terminal_preedit().is_empty() {
+            let erase = matches!(key, "backspace" | "delete");
+            if (erase || matches!(key, "enter" | "tab")) && !self.terminal_preedit().is_empty() {
                 return;
             }
-            let native_text = !mods.control
+            if erase && !mods.platform && !mods.control && !mods.alt && !mods.shift {
+                let view = self.terminal_view_state.borrow();
+                if view.is_selecting() || self.file_ui.picked.is_some() {
+                    cx.stop_propagation();
+                    return;
+                }
+                if view.has_text_selection() {
+                    let keys = view.selection_delete_keys(tab.id, &session.snapshot());
+                    drop(view);
+                    // Never fall through to deleting a character at the live
+                    // cursor when the user has selected history or file links.
+                    if let Some(keys) = keys {
+                        self.write_terminal_input(&keys);
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+            let native_text = !erase
+                && !mods.control
                 && !mods.platform
                 && (key == "space"
                     || key.chars().count() == 1

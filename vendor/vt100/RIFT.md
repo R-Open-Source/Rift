@@ -9,6 +9,7 @@
 - `src/row.rs` 保留历史行恢复空白填充时的软换行标记。
 - `src/screen.rs` 区分双宽字符在行末剩一格时的自动换行和显式换行。
 - `src/grid.rs` 和 `src/screen.rs` 提供当前屏幕的起始行号与只读历史行，供跨屏选取文字时定位和复制。读取不会移动视口。
+- `src/screen.rs` 记录主屏最近一次启用括号粘贴时的光标位置，供终端判断多行编辑边界。重排时随原有字符重新定位，退出模式、切换备用屏或清屏时丢弃该位置。
 - `src/parser.rs` 更新了对应的尺寸变更说明。
 
 升级时核对上述修改。上游提供等价行为后可以移除补丁并重新锁定依赖。验证使用 `cargo test -p rift-terminal --test reflow`、`cargo test -p rift-app --lib terminal_` 和 `cargo test -p rift-app --test file_workspace`。

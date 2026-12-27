@@ -1,3 +1,13 @@
+#[cfg(unix)]
+mod common;
+#[cfg(unix)]
+#[expect(
+    dead_code,
+    reason = "this SSH test uses the fixture key, not its password"
+)]
+#[path = "../../../tools/storage_fixtures.rs"]
+mod fixtures;
+
 use gpui::{EntityInputHandler, Focusable, TestAppContext};
 use rift_app::{FocusedTarget, RiftApp};
 use rift_core::{ProfileStore, ProtocolKind};
@@ -177,6 +187,8 @@ fn native_return_and_tab_are_single_control_bytes_in_a_raw_pty(cx: &mut TestAppC
     cx.run_until_parked();
     assert!(cx.debug_bounds("terminal-ime-hint").is_some());
     assert!(!dispatch_native_key(cx, "enter", "\n"));
+    assert!(!dispatch_native_key(cx, "backspace", "\x7f"));
+    assert!(!dispatch_native_key(cx, "delete", "\u{f728}"));
     view.update_in(cx, |app, window, cx| {
         app.replace_text_in_range(None, "中", window, cx);
     });
@@ -326,11 +338,16 @@ fn plain_click_edits_a_wrapped_bash_command_even_on_a_file_link(cx: &mut TestApp
 }
 
 #[cfg(target_os = "macos")]
-fn check_shell_click(cx: &mut TestAppContext, shell: &str, args: &[&str]) {
-    use gpui::{Modifiers, MouseButton, point, px, size};
-    use rift_core::ShellSession;
-    use std::time::{Duration, Instant};
-
+fn editing_shell<'a>(
+    cx: &'a mut TestAppContext,
+    shell: &str,
+    args: &[&str],
+) -> (
+    tempfile::TempDir,
+    gpui::Entity<RiftApp>,
+    &'a mut gpui::VisualTestContext,
+) {
+    use gpui::{px, size};
     let root = tempfile::tempdir().unwrap();
     let (view, cx) = cx.add_window_view(|_, cx| RiftApp::new(ProfileStore::new_in_memory(), cx));
     cx.simulate_resize(size(px(870.), px(540.)));
@@ -356,34 +373,63 @@ fn check_shell_click(cx: &mut TestAppContext, shell: &str, args: &[&str]) {
         cx.notify();
     });
     wait_for_terminal(&view, cx, "❯");
-    let wait = |cx: &mut gpui::VisualTestContext, expected: &str, row, col| {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            cx.executor().advance_clock(Duration::from_millis(32));
+    (root, view, cx)
+}
+
+#[cfg(target_os = "macos")]
+fn wait_for_command(
+    view: &gpui::Entity<RiftApp>,
+    cx: &mut gpui::VisualTestContext,
+    expected: &str,
+    row: u16,
+    col: u16,
+) -> rift_core::TerminalSnapshot {
+    use rift_core::ShellSession;
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        cx.executor().advance_clock(Duration::from_millis(32));
+        cx.run_until_parked();
+        let s = view.read_with(cx, |app, _| {
+            let rift_app::TabKind::LocalTerminal { session, .. } = &app.active_tab().unwrap().kind
+            else {
+                unreachable!()
+            };
+            session.snapshot()
+        });
+        // ZLE can erase old cells by printing spaces instead of CSI K.
+        // Check the visible content and the exact insertion point.
+        if (s.cursor_row, s.cursor_col) == (row, col)
+            && (s.lines.concat() == expected
+                || s.lines
+                    .iter()
+                    .map(|line| line.trim_end_matches(' '))
+                    .collect::<String>()
+                    == expected)
+        {
+            view.update(cx, |_, cx| cx.notify());
             cx.run_until_parked();
-            let s = view.read_with(cx, |app, _| {
-                let rift_app::TabKind::LocalTerminal { session, .. } =
-                    &app.active_tab().unwrap().kind
-                else {
-                    unreachable!()
-                };
-                session.snapshot()
-            });
-            if s.lines.concat() == expected && (s.cursor_row, s.cursor_col) == (row, col) {
-                view.update(cx, |_, cx| cx.notify());
-                cx.run_until_parked();
-                return s;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "expected {expected:?} at {row},{col}, got {:?} at {},{} wraps {:?}",
-                s.lines,
-                s.cursor_row,
-                s.cursor_col,
-                s.wrapped_rows
-            );
-            std::thread::sleep(Duration::from_millis(10));
+            return s;
         }
+        assert!(
+            Instant::now() < deadline,
+            "expected {expected:?} at {row},{col}, got {:?} at {},{} wraps {:?}",
+            s.lines,
+            s.cursor_row,
+            s.cursor_col,
+            s.wrapped_rows
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn check_shell_click(cx: &mut TestAppContext, shell: &str, args: &[&str]) {
+    use gpui::{Modifiers, MouseButton, point, px};
+
+    let (_root, view, cx) = editing_shell(cx, shell, args);
+    let wait = |cx: &mut gpui::VisualTestContext, expected: &str, row, col| {
+        wait_for_command(&view, cx, expected, row, col)
     };
     let cols = wait(cx, "❯ ", 0, 2).cols;
     let prefix = "tar -czvf demo-";
@@ -434,6 +480,190 @@ fn check_shell_click(cx: &mut TestAppContext, shell: &str, args: &[&str]) {
     cx.simulate_input("Q");
     line.insert(insertion + 1, 'Q');
     wait(cx, &format!("❯ {line}"), 1, 4);
+
+    // Drag backwards over the automatic wrap, including both wide glyphs.
+    cx.simulate_mouse_down(at(1, 2), MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(at(0, col), Some(MouseButton::Left), Modifiers::none());
+    cx.simulate_mouse_up(at(0, col), MouseButton::Left, Modifiers::none());
+    assert!(dispatch_native_key(cx, "delete", "\u{f728}"));
+    wait(
+        cx,
+        &format!("❯ {prefix}{}", &line[insertion..]),
+        0,
+        col as u16,
+    );
+}
+
+#[cfg(unix)]
+fn drag_text(
+    cx: &mut gpui::VisualTestContext,
+    screen: &rift_core::TerminalSnapshot,
+    from: (usize, usize),
+    to: (usize, usize),
+) -> String {
+    use gpui::{Modifiers, MouseButton, point, px};
+    let viewport = cx.debug_bounds("terminal-viewport").unwrap();
+    let cw = (viewport.size.width - px(32.)) / f32::from(screen.cols);
+    let lh = px((f32::from(viewport.size.height - px(24.)) / f32::from(screen.rows)).floor());
+    let at = |row: f32, col: f32| {
+        point(
+            viewport.left() + px(16.) + cw * col,
+            viewport.top() + px(12.) + lh * (row + 0.5),
+        )
+    };
+    let start = at(from.0 as f32, from.1 as f32);
+    let end = at(to.0 as f32, to.1 as f32);
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+    cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap())
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn backspace_joins_the_unselected_ends_of_a_multiline_zsh_paste(cx: &mut TestAppContext) {
+    use std::time::Duration;
+
+    let (_root, view, cx) = editing_shell(cx, "/bin/zsh", &["-dfi"]);
+    let original = wait_for_command(&view, cx, "❯ ", 0, 2);
+    cx.simulate_resize(gpui::size(gpui::px(780.), gpui::px(540.)));
+    cx.run_until_parked();
+    let first = wait_for_command(&view, cx, "❯ ", 0, 2);
+    assert!(first.cols < original.cols);
+    assert!(first.bracketed_paste);
+    let prefix = r#"  -H "Sample: "#;
+    let selected = "duplicate \\\n  -H \"多余\" \\\n  -H \"C";
+    let paste = format!("echo sample \\\n{prefix}{selected}\" \\\n  '中文'\nend");
+    cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(paste.clone())));
+    cx.simulate_keystrokes("cmd-v");
+    let before = wait_for_command(&view, cx, &format!("❯ {}", paste.replace('\n', "")), 5, 3);
+    assert_eq!(before.bracketed_paste_start, Some((0, 2)));
+    cx.executor().advance_clock(Duration::from_millis(350));
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert_eq!(drag_text(cx, &first, (1, prefix.len()), (3, 7)), selected);
+    assert!(dispatch_native_key(cx, "backspace", "\x7f"));
+    let expected = format!("❯ echo sample \\{prefix}\" \\  '中文'end");
+    let after = wait_for_command(&view, cx, &expected, 1, prefix.len() as u16);
+    assert_eq!(after.lines[1].trim_end(), format!("{prefix}\" \\"));
+    assert_eq!(after.lines[2], "  '中文'");
+    assert_eq!(
+        cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap()),
+        selected
+    );
+    cx.simulate_input("OK");
+    wait_for_command(
+        &view,
+        cx,
+        &expected.replace(prefix, &format!("{prefix}OK")),
+        1,
+        prefix.len() as u16 + 2,
+    );
+
+    // The caret is now above the selection. Don't count the spaces ZLE
+    // used to clear the previous, longer line as part of the buffer.
+    assert_eq!(drag_text(cx, &first, (2, 7), (2, 3)), "中文");
+    assert!(dispatch_native_key(cx, "delete", "\u{f728}"));
+    let edited = expected
+        .replace(prefix, &format!("{prefix}OK"))
+        .replace("中文", "");
+    wait_for_command(&view, cx, &edited, 2, 3);
+    cx.simulate_input("新");
+    wait_for_command(&view, cx, &edited.replace("''", "'新'"), 2, 5);
+    // A normal Backspace after the selection was consumed erases one glyph.
+    assert!(dispatch_native_key(cx, "backspace", "\x7f"));
+    wait_for_command(&view, cx, &edited, 2, 3);
+
+    // Select a previous command with the same prompt while a new one
+    // is being edited. Neither key should fall through to the live caret.
+    cx.simulate_keystrokes("ctrl-c");
+    wait_for_terminal(&view, cx, "❯");
+    cx.simulate_input("keep");
+    wait_for_terminal(&view, cx, "❯ keep");
+    cx.run_until_parked();
+    assert_eq!(drag_text(cx, &first, (0, 2), (0, 6)), "echo");
+    assert!(dispatch_native_key(cx, "backspace", "\x7f"));
+    assert!(dispatch_native_key(cx, "delete", "\u{f728}"));
+    cx.simulate_input("!");
+    wait_for_terminal(&view, cx, "❯ keep!");
+}
+
+#[cfg(unix)]
+#[gpui::test]
+#[ignore = "requires loopback SSH server"]
+fn ssh_receives_the_edited_command_only_on_enter(cx: &mut TestAppContext) {
+    use gpui::{px, size};
+    use rift_core::{ConnectionConfig, ConnectionProfile, ShellSession, SshAuth, SshConfig};
+    use std::time::{Duration, Instant};
+
+    let svc = fixtures::start(false);
+    let profile = ConnectionProfile::new(
+        "edit-target",
+        "SSH",
+        ConnectionConfig::Ssh(SshConfig {
+            host: "127.0.0.1".into(),
+            username: "fixture".into(),
+            port: svc.ports[0],
+            auth: SshAuth::PrivateKey {
+                key_path: svc.base.join("identity"),
+                has_passphrase: false,
+            },
+            ..Default::default()
+        }),
+    );
+    let (view, cx) = cx.add_window_view(|_, cx| RiftApp::new(ProfileStore::new_in_memory(), cx));
+    cx.simulate_resize(size(px(870.), px(540.)));
+    view.update_in(cx, |app, window, cx| {
+        app.set_ssh_options(rift_desktop::SshOptions {
+            helper: Some(common::binary()),
+            isolated_hosts: Some(svc.base.join("pretrusted")),
+        });
+        app.open_profile_async(profile, cx);
+        window.focus(&app.focus_handle(cx), cx);
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !view.read_with(cx, |a, _| {
+        a.active_tab().is_some_and(|t| t.ssh_socket().is_some())
+    }) {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        assert!(Instant::now() < deadline, "SSH did not connect");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    wait_for_terminal(&view, cx, "SSH 测试会话已就绪");
+    view.read_with(cx, |app, _| {
+        app.active_tab()
+            .unwrap()
+            .write_terminal_bytes(b"ls\r")
+            .unwrap()
+    });
+    let prompt = "fixture@build:/src$ ";
+    wait_for_terminal(&view, cx, prompt.trim_end());
+    cx.simulate_input("rift-extra-capture");
+    wait_for_terminal(&view, cx, &format!("{prompt}rift-extra-capture"));
+    cx.executor().advance_clock(Duration::from_millis(400));
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    let snapshot = |cx: &mut gpui::VisualTestContext| {
+        view.read_with(cx, |app, _| {
+            let rift_app::TabKind::LocalTerminal { session, .. } = &app.active_tab().unwrap().kind
+            else {
+                unreachable!()
+            };
+            session.snapshot()
+        })
+    };
+    let screen = snapshot(cx);
+    let row = usize::from(screen.cursor_row);
+    let col = prompt.len() + "rift-".len();
+    assert_eq!(drag_text(cx, &screen, (row, col), (row, col + 6)), "extra-");
+    assert!(dispatch_native_key(cx, "backspace", "\x7f"));
+    wait_for_terminal(&view, cx, &format!("{prompt}rift-capture"));
+    let pending = snapshot(cx);
+    assert_eq!(usize::from(pending.cursor_row), row);
+    assert!(!pending.lines.iter().any(|s| s.contains("SSH_IO_OK")));
+    assert!(dispatch_native_key(cx, "enter", "\r"));
+    wait_for_terminal(&view, cx, "SSH_IO_OK");
 }
 
 #[cfg(unix)]

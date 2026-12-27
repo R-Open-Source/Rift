@@ -29,6 +29,8 @@ pub(crate) struct TerminalViewState {
     selection: Option<TextRange>,
     additional: Vec<TextRange>,
     selecting: bool,
+    selection_from_listing: bool,
+    last_input_row: usize,
     selection_pointer: Option<Point<Pixels>>,
     scroll_remainder: f32,
 }
@@ -97,6 +99,28 @@ impl TerminalViewState {
             })
         {
             self.clear_selection();
+        }
+        // The cursor can return to an earlier line of a multiline paste.
+        // Remember only the extent reached in this prompt, never the input.
+        let cursor = snapshot.first_row + usize::from(snapshot.cursor_row);
+        if self.tab_id != tab_id
+            || snapshot.bracketed_paste_start.is_none()
+            || self
+                .snapshot
+                .as_ref()
+                .is_none_or(|old| old.bracketed_paste_start != snapshot.bracketed_paste_start)
+        {
+            self.last_input_row = cursor;
+        } else if snapshot.scrollback_offset == 0 {
+            self.last_input_row = self.last_input_row.max(cursor);
+            while self.last_input_row > cursor
+                && snapshot
+                    .lines
+                    .get(self.last_input_row - snapshot.first_row)
+                    .is_none_or(|s| s.trim_end().is_empty())
+            {
+                self.last_input_row -= 1;
+            }
         }
         self.tab_id = tab_id;
         self.snapshot = Some(snapshot);
@@ -177,6 +201,7 @@ impl TerminalViewState {
             }
         }
         self.selection = self.additional.pop();
+        self.selection_from_listing = true;
     }
 
     pub(crate) fn selected_path(
@@ -282,6 +307,7 @@ impl TerminalViewState {
         } else if let Some(range) = self.ordered_selection() {
             self.additional.push(range);
         }
+        self.selection_from_listing = false;
         self.selection = self.buffer_position(pos).map(|p| (p, p));
         self.selecting = self.selection.is_some();
         self.selection_pointer = None;
@@ -337,6 +363,7 @@ impl TerminalViewState {
     }
     pub(crate) fn clear_selection(&mut self) {
         self.selection = None;
+        self.selection_from_listing = false;
         self.additional.clear();
         self.selecting = false;
         self.selection_pointer = None;

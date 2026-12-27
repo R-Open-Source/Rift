@@ -321,7 +321,7 @@ impl RiftApp {
                     "modal-ssh-password",
                     FocusedTarget::ProfilePassword,
                     &self.host_form.secret,
-                    "用于加密 Ed25519 私钥",
+                    "留空则生成无口令私钥",
                     p,
                     cx,
                 ))
@@ -329,15 +329,24 @@ impl RiftApp {
                     "key-confirmation",
                     FocusedTarget::KeyConfirmation,
                     &self.host_form.confirm,
-                    "再次输入保护口令",
+                    "设置口令后请再次输入",
                     p,
                     cx,
                 ))
                 .child(
                     div()
                         .text_size(px(12.))
-                        .text_color(p.text_secondary)
-                        .child("密钥对保存在本机。请妥善保管口令，遗失后无法恢复私钥。"),
+                        .debug_selector(|| "key-passphrase-hint".into())
+                        .text_color(if self.host_form.secret.is_empty() {
+                            p.warning
+                        } else {
+                            p.text_secondary
+                        })
+                        .child(if self.host_form.secret.is_empty() {
+                            "留空时私钥文件未加密。拿到文件的人可以直接使用它。"
+                        } else {
+                            "私钥将使用口令加密。请妥善保管口令，遗失后无法恢复。"
+                        }),
                 );
         }
         let identity = self.host_form.identity.is_some();

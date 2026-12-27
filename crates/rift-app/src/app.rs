@@ -1417,7 +1417,8 @@ impl RiftApp {
         let label = if self.host_form.creating_key {
             match target {
                 FocusedTarget::ProfileName => Some("密钥名称"),
-                FocusedTarget::ProfilePassword => Some("保护口令"),
+                FocusedTarget::ProfilePassword => Some("保护口令（可选）"),
+                FocusedTarget::KeyConfirmation => Some("确认口令（可选）"),
                 _ => text_input::field_label(target),
             }
         } else if self.host_form.identity.is_some() && target == FocusedTarget::ProfileName {

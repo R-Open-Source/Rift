@@ -702,6 +702,36 @@ mod tests {
     }
 
     #[gpui::test]
+    fn create_key_with_both_passphrase_fields_blank(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let app = RiftApp::with_dependencies(
+                ProfileStore::new_in_memory(),
+                SettingsStore::load_or_default(tmp.path().join("prefs.toml")).unwrap(),
+                Arc::new(SystemTerminalLauncher),
+                cx,
+            );
+            window.focus(&app.focus_handle(cx), cx);
+            app
+        });
+        cx.simulate_resize(size(px(1050.), px(720.)));
+        cx.run_until_parked();
+        click(cx, "library-credentials");
+        click(cx, "credential-create-key");
+        cx.simulate_input("id_Ran");
+        assert!(cx.debug_bounds("key-passphrase-hint").is_some());
+        click(cx, "modal-save");
+        view.read_with(cx, |app, _| {
+            assert!(!app.show_new_profile_modal, "{:?}", app.draft.error)
+        });
+        assert!(
+            rift_desktop::read_public_key(&tmp.path().join("ssh-keys/id_Ran"))
+                .unwrap()
+                .starts_with("ssh-ed25519 ")
+        );
+    }
+
+    #[gpui::test]
     fn create_copy_and_import_a_key_in_the_vault(cx: &mut TestAppContext) {
         let tmp = tempfile::tempdir().unwrap();
         let prefs = tmp.path().join("settings.toml");

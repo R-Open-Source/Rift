@@ -48,8 +48,8 @@ pub fn generate_key(directory: &Path, name: &str, password: &str) -> Result<Path
     {
         return Err("请输入有效的密钥名称，不要包含路径".into());
     }
-    if password.is_empty() || password.contains(['\n', '\r', '\0']) {
-        return Err("请输入私钥保护口令".into());
+    if password.contains(['\n', '\r', '\0']) {
+        return Err("保护口令不能包含换行或空字符".into());
     }
     if directory.is_symlink() {
         return Err("密钥目录不能是符号链接".into());
@@ -74,10 +74,15 @@ pub fn generate_key(directory: &Path, name: &str, password: &str) -> Result<Path
     let mut key = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)
         .map_err(|_| "无法生成 Ed25519 密钥")?;
     key.set_comment(name);
-    let encrypted = key
-        .encrypt(&mut SysRng, password.as_bytes())
-        .and_then(|s| s.to_openssh(LineEnding::LF))
-        .map_err(|_| "无法加密私钥")?;
+    // OpenSSH represents an empty passphrase by omitting encryption.
+    // Whitespace is meaningful in a nonempty passphrase.
+    let private = if password.is_empty() {
+        key.to_openssh(LineEnding::LF).map_err(|_| "无法编码私钥")?
+    } else {
+        key.encrypt(&mut SysRng, password.as_bytes())
+            .and_then(|s| s.to_openssh(LineEnding::LF))
+            .map_err(|_| "无法加密私钥")?
+    };
     let public_bytes = key.public_key().to_openssh().map_err(|_| "无法编码公钥")? + "\n";
     let stage = |bytes: &[u8]| -> Result<tempfile::NamedTempFile, String> {
         let mut file = tempfile::NamedTempFile::new_in(directory).map_err(|_| failure)?;
@@ -85,7 +90,7 @@ pub fn generate_key(directory: &Path, name: &str, password: &str) -> Result<Path
         file.as_file().sync_all().map_err(|_| failure)?;
         Ok(file)
     };
-    let private_file = stage(encrypted.as_bytes())?;
+    let private_file = stage(private.as_bytes())?;
     let public_file = stage(public_bytes.as_bytes())?;
     let public_handle = public_file
         .persist_noclobber(&public)
@@ -105,11 +110,42 @@ pub fn generate_key(directory: &Path, name: &str, password: &str) -> Result<Path
 mod tests {
     use super::*;
     #[test]
+    fn empty_passphrase_creates_a_private_openssh_key_without_encryption() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = generate_key(dir.path(), "id_Ran", "").unwrap();
+        let private = PrivateKey::from_openssh(fs::read(&path).unwrap()).unwrap();
+        assert!(!private.is_encrypted());
+        assert_eq!(
+            private.public_key().to_openssh().unwrap(),
+            read_public_key(&path).unwrap()
+        );
+        assert!(generate_key(dir.path(), "id_Ran", "").is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+            let out = std::process::Command::new("ssh-keygen")
+                .args(["-y", "-P", "", "-f"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            assert_eq!(
+                String::from_utf8(out.stdout)
+                    .unwrap()
+                    .split_whitespace()
+                    .nth(1),
+                read_public_key(&path).unwrap().split_whitespace().nth(1)
+            );
+        }
+    }
+
+    #[test]
     fn temporary_ssh_key_is_encrypted_and_never_overwritten() {
         let dir = tempfile::tempdir().unwrap();
         let pw = "disposable-key-passphrase";
         assert!(generate_key(dir.path(), "../outside", pw).is_err());
-        assert!(generate_key(dir.path(), "sample", "").is_err());
+        assert!(generate_key(dir.path(), "sample", "x\ny").is_err());
         let key = generate_key(dir.path(), "test key", pw).unwrap();
         let before = fs::read_to_string(&key).unwrap();
         assert!(!before.contains(pw));

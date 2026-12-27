@@ -427,6 +427,7 @@ impl RiftApp {
             }
             (_, Some(TabKind::LocalTerminal { .. })) => FocusedTarget::TerminalViewport,
             (_, Some(TabKind::NewSession { .. })) => FocusedTarget::SessionSearch,
+            (_, None) if self.showing_devices() => FocusedTarget::None,
             (_, None) => FocusedTarget::ConnectionSearch,
             _ => FocusedTarget::None,
         };
@@ -1049,6 +1050,7 @@ impl RiftApp {
                 TabKind::NewSession { .. } => Icon::Search,
                 TabKind::TerminalsManager => Icon::Settings,
                 TabKind::PortForwards => Icon::Forward,
+                _ if tab.remote().is_some() => Icon::Devices,
                 _ => Icon::protocol(tab.protocol()),
             };
             let mut title = tab.display_title();
@@ -1400,6 +1402,18 @@ impl RiftApp {
         if let Some(tab) = self.active_tab()
             && matches!(tab.kind, TabKind::LocalTerminal { .. })
         {
+            if self.devices_connected() && tab.remote().is_none() {
+                strip = strip.child(
+                    icon_button(
+                        "terminal-sharing",
+                        Icon::Devices,
+                        "管理终端共享",
+                        p,
+                        cx.listener(|app, _, window, cx| app.show_devices(window, cx)),
+                    )
+                    .rounded_full(),
+                );
+            }
             strip = strip.child(self.terminal_file_controls(tab, viewport, p, cx));
         }
         strip
@@ -1762,22 +1776,26 @@ impl RiftApp {
                                         cx.notify();
                                     })),
                             )
-                            .child(row("term-clear".into(), Icon::Clear, "清屏").on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    if let Some(tab) = this.active_tab() {
-                                        tab.clear_terminal();
-                                    }
-                                    this.restore_workspace_focus();
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(
-                                row("term-restart".into(), Icon::Restart, "重启会话").on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.restore_workspace_focus();
-                                        this.restart_active_terminal(cx);
-                                    }),
-                                ),
+                            .when(
+                                self.active_tab().is_some_and(|tab| tab.remote().is_none()),
+                                |s| {
+                                    s.child(row("term-clear".into(), Icon::Clear, "清屏").on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            if let Some(tab) = this.active_tab() {
+                                                tab.clear_terminal();
+                                            }
+                                            this.restore_workspace_focus();
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(
+                                        row("term-restart".into(), Icon::Restart, "重启会话")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.restore_workspace_focus();
+                                                this.restart_active_terminal(cx);
+                                            })),
+                                    )
+                                },
                             );
                 }
             }
@@ -1818,6 +1836,8 @@ impl RiftApp {
                 "会话已结束   {}",
                 screen.exit_status.as_deref().unwrap_or_default()
             )
+        } else if let Some(remote) = tab.remote() {
+            remote.status().label()
         } else if tab.protocol() == ProtocolKind::Ssh {
             if let Some(warning) = self.file_ui.ssh_warning.get(&tab.id) {
                 warning.clone()
@@ -1858,7 +1878,38 @@ impl RiftApp {
                     .child(format!("历史记录   ↑ {}", screen.scrollback_offset)),
             );
         }
-        if !screen.alive {
+        if screen.alive
+            && let Some(share) = tab.share()
+        {
+            let count = share.viewers();
+            let id = tab.id;
+            let level = if share.info().writable {
+                "共享 · 可输入"
+            } else {
+                "共享 · 只读"
+            };
+            bar = bar.child(
+                div()
+                    .id("end-remote-share")
+                    .debug_selector(|| "end-remote-share".into())
+                    .flex_shrink_0()
+                    .flex()
+                    .gap(px(5.))
+                    .items_center()
+                    .rounded_full()
+                    .px(px(7.))
+                    .py(px(2.))
+                    .button_motion()
+                    .bg(p.accent_soft)
+                    .text_color(p.accent)
+                    .child(Icon::Devices.draw(13., p.accent))
+                    .child(format!("{level} · {count}"))
+                    .child(Icon::Close.draw(11., p.accent))
+                    .tooltip(hint("停止共享，不会关闭本机终端", p))
+                    .on_click(cx.listener(move |app, _, _, cx| app.set_share(id, None, cx))),
+            );
+        }
+        if !screen.alive && tab.remote().is_none() {
             bar = bar.child(
                 div()
                     .id("restart-ended")

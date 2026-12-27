@@ -25,6 +25,10 @@ pub const STORE_NAME: &str = if cfg!(target_os = "macos") {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct LoginKey(String);
 impl LoginKey {
+    pub fn paired_device() -> Self {
+        Self("rift-server-device-v1".into())
+    }
+
     pub fn for_profile(p: &ConnectionProfile) -> Option<Self> {
         let identity = match &p.config {
             ConnectionConfig::LocalTerminal(_) => return None,

@@ -17,3 +17,9 @@ Thumbs.db
 .env.*
 *.log
 *.local.toml
+
+# Local RiftServer state, including its private device identity
+/rift-data/
+/server/rift-data/
+*.sqlite3-wal
+*.sqlite3-shm

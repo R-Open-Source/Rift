@@ -1,4 +1,5 @@
 mod async_ops;
+mod cloud;
 #[cfg(unix)]
 mod control;
 mod files;
@@ -69,6 +70,8 @@ pub enum FocusedTarget {
     #[default]
     None,
     ConnectionSearch,
+    DeviceName,
+    PairCode,
     GroupQuery,
     SessionSearch,
     FontSearch,
@@ -122,6 +125,7 @@ pub enum FocusedTarget {
 /// Main `rift` desktop application view built with **GPUI**.
 pub struct RiftApp {
     ui: Workspace,
+    devices: cloud::Devices,
     #[cfg(unix)]
     control: control::LocalControl,
     file_ui: FileUi,
@@ -198,6 +202,7 @@ impl RiftApp {
 
         let mut app = Self {
             ui: Workspace::default(),
+            devices: Default::default(),
             #[cfg(unix)]
             control: Default::default(),
             vault: rift_desktop::CredentialVault::in_memory(),
@@ -275,6 +280,9 @@ impl RiftApp {
                 .map(|home| PathBuf::from(home).join(".ssh"));
         #[cfg(unix)]
         app.restore_control();
+        if !app.settings.settings().device_paused {
+            app.restore_device(cx);
+        }
         app.ui.unified_titlebar = cfg!(target_os = "macos");
         app.schedule_update_checks(cx);
         app.sync_motion_preference(cx);
@@ -848,6 +856,12 @@ impl RiftApp {
             return None;
         }
         let mut removed = self.tabs.remove(idx);
+        if let TabKind::LocalTerminal { session, .. } = &mut removed.kind {
+            session.unpublish();
+            if let Some(remote) = session.remote() {
+                let _ = remote.close();
+            }
+        }
         self.file_ui.close_tab_transfers(&mut removed);
         self.file_ui.forget(removed.id);
         let picker = if let TabKind::NewSession { previous } = removed.kind {
@@ -911,6 +925,7 @@ impl RiftApp {
             return;
         }
         let next = match self.active_tab().map(|t| &t.kind) {
+            None if self.showing_devices() => FocusedTarget::None,
             None => FocusedTarget::ConnectionSearch,
             Some(TabKind::NewSession { .. }) => FocusedTarget::SessionSearch,
             Some(TabKind::LocalTerminal { .. }) => FocusedTarget::TerminalViewport,
@@ -1096,6 +1111,8 @@ impl RiftApp {
                 FocusedTarget::ConnectionSearch
                     | FocusedTarget::FilePath(_)
                     | FocusedTarget::SessionSearch
+                    | FocusedTarget::DeviceName
+                    | FocusedTarget::PairCode
                     | FocusedTarget::FontSearch
                     | FocusedTarget::HostPickerSearch
                     | FocusedTarget::GroupQuery
@@ -1324,6 +1341,8 @@ impl RiftApp {
             FocusedTarget::ConnectionSearch if self.showing_credentials() => {
                 Some(&mut self.management.credential_query)
             }
+            FocusedTarget::DeviceName => Some(&mut self.devices.name),
+            FocusedTarget::PairCode => Some(&mut self.devices.code),
             FocusedTarget::ConnectionSearch => Some(&mut self.search_query),
             FocusedTarget::GroupQuery => Some(&mut self.ui.groups.input),
             FocusedTarget::FontSearch => Some(&mut self.fonts.query),
@@ -1596,6 +1615,7 @@ impl RiftApp {
             self.settings.settings().embedded_font_size,
             self.settings.settings().terminal_cursor_style,
             focused,
+            session.remote().is_some(),
             self.terminal_preedit().to_string(),
             surface,
             self.terminal_view_state.clone(),

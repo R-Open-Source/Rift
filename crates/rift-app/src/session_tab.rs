@@ -1,4 +1,6 @@
+mod embedded;
 use crate::file_browser::{FileBrowser, FilePane, LEFT, Navigation, RIGHT};
+pub use embedded::EmbeddedSession;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -49,7 +51,7 @@ pub enum TabKind {
     },
     LocalTerminal {
         config: LocalTerminalConfig,
-        session: LocalPtySession,
+        session: EmbeddedSession,
         ssh: Option<Arc<SshLink>>,
         command_input: String,
         files: Option<Box<FileBrowser>>,
@@ -147,7 +149,7 @@ impl WorkspaceTab {
             alias: None,
             kind: TabKind::LocalTerminal {
                 config,
-                session,
+                session: session.into(),
                 ssh,
                 command_input: String::new(),
                 files: None,
@@ -155,6 +157,39 @@ impl WorkspaceTab {
         })
     }
 
+    pub(crate) fn remote_terminal(
+        id: u64,
+        title: String,
+        remote: rift_link::RemoteTerminal,
+    ) -> Self {
+        Self {
+            id,
+            title,
+            source_profile: None,
+            loading: None,
+            operation_id: 0,
+            alias: None,
+            kind: TabKind::LocalTerminal {
+                config: LocalTerminalConfig::default(),
+                session: EmbeddedSession::Remote(remote),
+                ssh: None,
+                command_input: String::new(),
+                files: None,
+            },
+        }
+    }
+    pub fn remote(&self) -> Option<&rift_link::RemoteTerminal> {
+        match &self.kind {
+            TabKind::LocalTerminal { session, .. } => session.remote(),
+            _ => None,
+        }
+    }
+    pub fn share(&self) -> Option<&rift_link::Share> {
+        match &self.kind {
+            TabKind::LocalTerminal { session, .. } => session.share(),
+            _ => None,
+        }
+    }
     pub fn open_local_files(id: u64, fs: LocalFs) -> Self {
         Self::open_file_browser(
             id,
@@ -409,6 +444,9 @@ impl WorkspaceTab {
             ..
         } = &mut self.kind
         {
+            if session.remote().is_some() {
+                return Err("请在远程设备中重新接入共享会话".into());
+            }
             let next = ssh
                 .as_ref()
                 .map(|link| {
@@ -424,7 +462,7 @@ impl WorkspaceTab {
                 wake,
             )
             .map_err(|err| err.to_string())?;
-            *session = new_session;
+            *session = new_session.into();
             if ssh.is_some() {
                 *files = None;
             }

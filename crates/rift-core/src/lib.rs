@@ -30,7 +30,7 @@ pub use session::{
 };
 pub use store::{
     AppSettings, FileColumnWidths, LoginIdentity, ProfileStore, SettingsStore, ShortcutBinding,
-    TerminalCursorStyle, WindowMaterial,
+    SyncIndex, TerminalCursorStyle, WindowMaterial,
 };
 pub use terminal::{
     ExternalTerminalProfile, LaunchSpec, TerminalBackendKind, TerminalPreset, TerminalTarget,

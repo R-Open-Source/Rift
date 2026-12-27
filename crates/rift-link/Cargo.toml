@@ -1,0 +1,28 @@
+[package]
+name = "rift-link"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+iroh.workspace = true
+noq = { version = "1.7", default-features = false }
+iroh-relay.workspace = true
+rift-core.workspace = true
+rift-terminal.workspace = true
+ring = "0.17"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["io-util", "sync", "macros"] }
+url = "2"
+uuid.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true

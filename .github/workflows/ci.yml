@@ -8,6 +8,9 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
 
 jobs:
   check:
@@ -51,7 +54,7 @@ jobs:
 
       - name: Verify platform-agnostic core has no UI or desktop PTY deps
         run: |
-          for crate in rift-core rift-terminal rift-protocols; do
+          for crate in rift-core rift-terminal rift-protocols rift-link rift-server; do
             tree="$(cargo tree -p "$crate")"
             if echo "$tree" | grep -E '\b(gpui|portable-pty)\b'; then
               echo "ERROR: $crate must not depend on gpui or portable-pty"
@@ -60,10 +63,10 @@ jobs:
           done
 
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Run workspace tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
   windows:
     name: Check Windows application
@@ -77,3 +80,50 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --locked -p rift-app --bin rift
+
+  server:
+    name: RiftServer · Docker and paired clients
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: rift-server
+      - name: Check Compose and build a local-only image
+        run: |
+          docker compose config --quiet
+          RIFT_DOMAIN=rift.example.org docker compose -f compose.yaml -f compose.https.yaml config --quiet
+          docker compose build
+      - name: Pair over HTTPS, sync, use the relay, revoke and restart
+        run: |
+          set -euo pipefail
+          umask 077
+          export RIFT_TEST_TICKET_FILE="$RUNNER_TEMP/first-device"
+          export RIFT_DOMAIN=localhost COMPOSE_FILE=compose.yaml:compose.https.yaml
+          ca="$RUNNER_TEMP/test-ca.pem"
+          trap 'rm -f "$RIFT_TEST_TICKET_FILE" "$ca"; docker compose down --volumes' EXIT
+          docker compose up --no-build --wait --wait-timeout 60
+          # Trust just the test Caddy instance in these two client processes.
+          # The runner's trust store is never changed.
+          for attempt in {1..20}; do
+            if docker compose exec -T https cat /data/caddy/pki/authorities/local/root.crt > "$ca" && test -s "$ca"; then
+              break
+            fi
+            sleep 1
+          done
+          curl --fail --retry 5 --retry-all-errors --cacert "$ca" https://localhost/healthz
+          docker compose exec -T rift-server rift-server init > "$RIFT_TEST_TICKET_FILE"
+          cat /etc/ssl/certs/ca-certificates.crt >> "$ca"
+          SSL_CERT_FILE="$ca" cargo test --locked -p rift-server --test stream deployed_server_smoke -- --ignored
+          docker compose stop
+          docker compose up --no-build --wait --wait-timeout 60
+          test "$(docker compose exec -T rift-server rift-server devices | wc -l)" -eq 1
+          if docker compose exec -T rift-server rift-server init > /dev/null; then
+            exit 1
+          fi

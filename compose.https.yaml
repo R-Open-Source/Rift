@@ -1,0 +1,24 @@
+services:
+  rift-server:
+    environment:
+      RIFT_SERVER_URL: https://${RIFT_DOMAIN:?Set RIFT_DOMAIN to your DNS hostname}
+    ports:
+      - "${RIFT_SERVER_UDP_PORT:-8787}:${RIFT_SERVER_UDP_PORT:-8787}/udp"
+  https:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      rift-server:
+        condition: service_healthy
+    environment:
+      RIFT_DOMAIN: ${RIFT_DOMAIN:?Set RIFT_DOMAIN to your DNS hostname}
+    ports:
+      - "80:80/tcp"
+      - "443:443/tcp"
+    volumes:
+      - ./server/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+volumes:
+  caddy-data:
+  caddy-config:

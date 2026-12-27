@@ -1,0 +1,3 @@
+{$RIFT_DOMAIN} {
+    reverse_proxy rift-server:8787
+}

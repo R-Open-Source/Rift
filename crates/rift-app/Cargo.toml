@@ -17,6 +17,8 @@ path = "tests/text_rendering.rs"
 harness = false
 
 [dependencies]
+rift-link.workspace = true
+tokio.workspace = true
 chrono.workspace = true
 regex = "1"
 percent-encoding = "2.3"
@@ -39,6 +41,7 @@ zeroize = "1.9"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWorkspace", "NSAccessibility"] }
 
 [dev-dependencies]
+rift-server = { path = "../../server" }
 serde.workspace = true
 serde_json.workspace = true
 gpui = { workspace = true, features = ["test-support"] }

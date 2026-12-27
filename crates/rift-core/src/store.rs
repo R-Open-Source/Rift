@@ -42,8 +42,20 @@ const fn default_shortcut_enabled() -> bool {
     true
 }
 
+/// Local three-way sync base. Only fingerprints are stored and it is
+/// committed in the same atomic rename as the corresponding connections.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncIndex {
+    pub device: String,
+    pub revision: u64,
+    pub items: BTreeMap<String, String>,
+    pub groups: BTreeSet<String>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct PersistedConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sync: Option<SyncIndex>,
     #[serde(default = "default_schema_version")]
     version: u32,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -59,6 +71,7 @@ const fn default_schema_version() -> u32 {
 /// Manages saved connection profiles with optional TOML disk persistence.
 #[derive(Debug, Clone, Default)]
 pub struct ProfileStore {
+    sync: Option<SyncIndex>,
     groups: BTreeSet<String>,
     profiles: Vec<ConnectionProfile>,
     path: Option<PathBuf>,
@@ -68,6 +81,7 @@ impl ProfileStore {
     /// Creates an empty in-memory profile store (useful for tests).
     pub fn new_in_memory() -> Self {
         Self {
+            sync: None,
             groups: BTreeSet::new(),
             profiles: Vec::new(),
             path: None,
@@ -112,6 +126,7 @@ impl ProfileStore {
         let parsed: PersistedConfig = toml::from_str(&raw)?;
 
         let mut store = Self {
+            sync: parsed.sync,
             groups: parsed
                 .groups
                 .into_iter()
@@ -265,6 +280,45 @@ impl ProfileStore {
         }
     }
 
+    pub fn sync_index(&self) -> Option<&SyncIndex> {
+        self.sync.as_ref()
+    }
+
+    /// Rebuild in isolation so a bad reference or an ID collision never
+    /// partially modifies the live library. Preserve local launch profiles.
+    pub fn with_synced_profiles(
+        &self,
+        profiles: Vec<ConnectionProfile>,
+        groups: &BTreeSet<String>,
+        index: SyncIndex,
+    ) -> Result<Self, CoreError> {
+        let mut next = Self {
+            path: self.path.clone(),
+            sync: Some(index),
+            ..Self::default()
+        };
+        for group in groups {
+            next.create_group(group)?;
+        }
+        for profile in &self.profiles {
+            if profile.kind() == ProtocolKind::LocalTerminal {
+                next.add(profile.clone())?;
+            }
+        }
+        for profile in profiles {
+            if profile.kind() == ProtocolKind::LocalTerminal {
+                return Err(CoreError::Validation("云端不能配置本机程序".into()));
+            }
+            next.add(profile)?;
+        }
+        for profile in next.profiles() {
+            if profile.kind() == ProtocolKind::Ssh {
+                next.ssh_gateways(profile)?;
+            }
+        }
+        Ok(next)
+    }
+
     /// Adds a validated profile; rejects duplicate IDs.
     pub fn add(&mut self, mut profile: ConnectionProfile) -> Result<(), CoreError> {
         profile.validate()?;
@@ -390,6 +444,7 @@ impl ProfileStore {
             }
         }
         let persisted = PersistedConfig {
+            sync: self.sync.clone(),
             version: CONFIG_SCHEMA_VERSION,
             groups: self.groups.clone(),
             profiles,
@@ -521,6 +576,13 @@ pub struct AppSettings {
     pub window_material: WindowMaterial,
     #[serde(default)]
     pub terminal_control: crate::ControlAccess,
+    /// Device keys themselves live in the OS vault.
+    #[serde(default)]
+    pub device_paired: bool,
+    #[serde(default)]
+    pub device_paused: bool,
+    #[serde(default)]
+    pub sync_connections: bool,
     /// Background checks only fetch public release metadata. Installation is manual.
     #[serde(default = "default_auto_check_updates")]
     pub auto_check_updates: bool,
@@ -598,6 +660,9 @@ impl Default for AppSettings {
             recent_profiles: Vec::new(),
             window_material: WindowMaterial::default(),
             terminal_control: crate::ControlAccess::Disabled,
+            device_paired: false,
+            device_paused: false,
+            sync_connections: false,
             auto_check_updates: default_auto_check_updates(),
             terminal_animations: default_terminal_animations(),
             terminal_cursor_style: TerminalCursorStyle::default(),

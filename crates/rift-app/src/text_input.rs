@@ -54,6 +54,7 @@ impl FocusedTarget {
         matches!(
             self,
             Self::AuthSecret
+                | Self::PairCode
                 | Self::AuthToken
                 | Self::ProfilePassword
                 | Self::ProfileAccessId

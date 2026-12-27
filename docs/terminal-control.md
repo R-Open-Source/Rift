@@ -43,11 +43,11 @@ printf '%s' 'echo 你好' | "$bin" ctl write 12345
 
 ## 接入终端视图
 
-`rift_core::ShellSession` 提供 `read_text`、`subscribe_output`、`write_bytes`、`resize` 和 `close`。应用控制命令只提供上述表格列出的操作。窗口尺寸仍由本地界面控制，远程协议可以在实现尺寸协商后使用底层的 `resize` 接口。
+`rift_core::ShellSession` 提供 `read_text`、`subscribe_output`、`write_bytes`、`resize` 和 `close`。应用控制命令只提供上述表格列出的操作。窗口尺寸由主机界面控制，查看端会根据实际行列数缩放。
 
 1. 调用 `subscribe_output` 获得 `TerminalSubscription`。`initial` 与订阅在同一次终端状态锁内取得。它包含 `sequence`、`size`、`alternate_screen` 和 `vt`。按对应行列数、主屏或备用屏初始化渲染器，再送入 `vt`。
 2. 按序处理 `recv_timeout` 提供的事件。`output` 是 PTY 的一段原始字节，单次读取不保证完整的 UTF-8 字符或转义序列。保留解析器的跨帧状态。`resized` 表示尺寸已经改变，`clear` 表示清屏，`closed` 表示流结束。
 3. `ctl events` 将初始画面作为首行 JSON，后续各行是含 `sequence` 和 `change` 的对象。`change.type` 是上面的事件类型，字节数组或尺寸位于 `change.data`。若出现 `{"error":"lagged"}`、序号不连续或连接异常，重新订阅并重建画面。
 4. 输入与输出分开处理。`write_bytes` 进入和本地键盘相同的有界队列，成功表示进入队列。终端状态查询由主模拟器应答，观察者不要重复发送查询回复。
 
-每个订阅最多排队 256 次读取，每次最多 4096 字节。读取过慢的订阅会中止并报告丢帧，其他订阅和终端读取线程继续工作。远程传输、网络认证及授权不属于此本机接口。
+每个订阅最多排队 256 次读取，每次最多 4096 字节。读取过慢的订阅会中止并报告丢帧，其他订阅和终端读取线程继续工作。[远程设备](rift-server.md)使用独立的设备配对与会话授权，直接订阅同一套 PTY 事件，无需启用本机控制接口。

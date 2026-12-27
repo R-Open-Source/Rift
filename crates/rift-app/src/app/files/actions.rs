@@ -7,6 +7,9 @@ impl RiftApp {
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
+        if tab.remote().is_some() {
+            return;
+        }
         let id = tab.id;
         let remote = tab
             .source_profile

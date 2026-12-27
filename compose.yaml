@@ -1,0 +1,17 @@
+name: rift
+services:
+  rift-server:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${RIFT_HTTP_PORT:-8787}:8787/tcp"
+    volumes:
+      - rift-data:/data
+    environment:
+      RIFT_SERVER_URL: ${RIFT_SERVER_URL:-http://127.0.0.1:${RIFT_HTTP_PORT:-8787}}
+      RIFT_SERVER_UDP_PORT: ${RIFT_SERVER_UDP_PORT:-8787}
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+volumes:
+  rift-data:

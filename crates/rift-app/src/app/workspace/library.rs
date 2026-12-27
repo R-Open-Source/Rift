@@ -3,12 +3,20 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Section {
+    #[default]
+    Connections,
+    Credentials,
+    Devices,
+}
+
 #[derive(Default)]
 pub(super) struct Library {
     collapsed: BTreeSet<Group>,
     scroll: ScrollHandle,
     cursor: Option<String>,
-    credentials: bool,
+    section: Section,
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -122,7 +130,26 @@ pub(super) fn connection_address(profile: &ConnectionProfile) -> String {
 
 impl RiftApp {
     pub(in crate::app) fn showing_credentials(&self) -> bool {
-        self.active_tab.is_none() && self.ui.library.credentials
+        self.active_tab.is_none() && self.ui.library.section == Section::Credentials
+    }
+
+    pub(in crate::app) fn showing_devices(&self) -> bool {
+        self.active_tab.is_none() && self.ui.library.section == Section::Devices
+    }
+
+    pub(in crate::app) fn show_devices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.enter_library(false);
+        self.ui.library.section = Section::Devices;
+        self.set_focused_target(
+            if self.settings.settings().device_paired || self.devices_connected() {
+                FocusedTarget::None
+            } else {
+                FocusedTarget::PairCode
+            },
+        );
+        self.sync_text_editor();
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
     }
 
     pub(in crate::app) fn enter_library(&mut self, credentials: bool) {
@@ -131,7 +158,12 @@ impl RiftApp {
             self.ui.last_session = Some(tab.id);
         }
         self.active_tab = None;
-        self.ui.library.credentials = credentials;
+        self.cancel_device_action();
+        self.ui.library.section = if credentials {
+            Section::Credentials
+        } else {
+            Section::Connections
+        };
         self.ui.previous_focus = None;
         self.restore_workspace_focus();
         self.cancel_terminal_gesture();
@@ -302,6 +334,9 @@ impl RiftApp {
     ) -> bool {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
+        if self.showing_devices() {
+            return self.device_key(event, window, cx);
+        }
         if key == "f" && (mods.platform || mods.control) && !mods.alt {
             self.focused_target = FocusedTarget::ConnectionSearch;
             window.focus(&self.focus_handle, cx);
@@ -406,7 +441,10 @@ impl RiftApp {
         let rail = self.catalog_rail_width(available);
         let width = available - rail;
         let pad = if width < 540. { 14. } else { 26. };
-        let content = if self.showing_credentials() {
+        let stacked = rail == 0. && width - 2. * pad < 400.;
+        let content = if self.showing_devices() {
+            self.render_devices(width, p, cx)
+        } else if self.showing_credentials() {
             self.render_keychain(width, p, cx)
         } else {
             self.render_library(width, p, cx)
@@ -428,7 +466,7 @@ impl RiftApp {
                         .pb(px(12.))
                         .gap(px(18.))
                         .child(self.library_sections(rail - 14., true, p, cx))
-                        .when(!self.showing_credentials(), |s| {
+                        .when(self.ui.library.section == Section::Connections, |s| {
                             s.child(self.library_group_links(p, cx))
                         }),
                 )
@@ -440,13 +478,26 @@ impl RiftApp {
                     .flex_1()
                     .min_w(px(0.))
                     .min_h(px(0.))
-                    .child(
-                        div()
-                            .mt(px(10.))
-                            .pl(px(pad))
-                            .flex_shrink_0()
-                            .child(self.library_toolbar(width - pad * 2., rail > 0., p, cx)),
-                    )
+                    .when(stacked && !self.showing_devices(), |s| {
+                        s.child(
+                            div()
+                                .mt(px(9.))
+                                .pl(px(pad))
+                                .flex_shrink_0()
+                                .child(self.library_sections(width - 2. * pad, false, p, cx)),
+                        )
+                    })
+                    .when(!self.showing_devices() || rail == 0., |s| {
+                        s.child(div().mt(px(10.)).pl(px(pad)).flex_shrink_0().child(
+                            if self.showing_devices() {
+                                self.library_sections((width - 2. * pad).min(264.), false, p, cx)
+                                    .into_any_element()
+                            } else {
+                                self.library_toolbar(width - pad * 2., rail > 0. || stacked, p, cx)
+                                    .into_any_element()
+                            },
+                        ))
+                    })
                     .child(content),
             )
             .into_any_element()
@@ -459,9 +510,7 @@ impl RiftApp {
         p: ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let credentials = self.showing_credentials();
-        let labels = width >= 150.;
-        let single = width < 60.;
+        let labels = vertical || width >= 235.;
         let mut tabs = element("library-sections")
             .w(px(width))
             .relative()
@@ -476,7 +525,7 @@ impl RiftApp {
                     .p(px(2.))
                     .bg(p.bg_window.opacity(0.50))
             })
-            .when(!single, |s| {
+            .map(|s| {
                 s.child(self.ui.motion.section.underlay(
                     if vertical {
                         p.accent_soft
@@ -487,14 +536,27 @@ impl RiftApp {
                     self.motion_enabled(cx),
                 ))
             });
-        for (is_credentials, id, name, icon) in [
-            (false, "library-connections", "连接", Icon::Server),
-            (true, "library-credentials", "登录凭据", Icon::Key),
+        for (section, id, name, icon) in [
+            (
+                Section::Connections,
+                "library-connections",
+                "连接",
+                Icon::Server,
+            ),
+            (
+                Section::Credentials,
+                "library-credentials",
+                "登录凭据",
+                Icon::Key,
+            ),
+            (
+                Section::Devices,
+                "library-devices",
+                "远程设备",
+                Icon::Devices,
+            ),
         ] {
-            let selected = credentials == is_credentials;
-            if single && selected {
-                continue;
-            }
+            let selected = self.ui.library.section == section;
             let color = if selected { p.accent } else { p.text_secondary };
             tabs = tabs.child(
                 element(id)
@@ -507,26 +569,31 @@ impl RiftApp {
                         s.justify_center()
                             .h_full()
                             .gap(px(5.))
-                            .when(labels && is_credentials, |s| s.flex_shrink_0().w(px(90.)))
-                            .when(!labels || !is_credentials, |s| s.flex_1())
+                            .when(labels && section != Section::Connections, |s| {
+                                s.flex_shrink_0().w(px(90.))
+                            })
+                            .when(!labels || section == Section::Connections, |s| s.flex_1())
                     })
                     .text_size(px(12.))
                     .text_color(color)
                     .button_motion()
                     .tooltip(hint(name, p))
                     .when(selected, |s| {
-                        s.child(self.ui.motion.section.marker(u64::from(is_credentials)))
+                        s.child(self.ui.motion.section.marker(section as u64))
                     })
                     .when(!selected, |s| s.hover(move |s| s.bg(p.bg_surface_alt)))
                     .child(icon.draw(15., color))
                     .when(labels, |s| s.child(name))
                     .on_click(cx.listener(move |app, _, window, cx| {
-                        if is_credentials {
-                            if !app.showing_credentials() {
-                                app.open_keychain(cx);
+                        match section {
+                            Section::Connections => app.show_library(window, cx),
+                            Section::Credentials if !app.showing_credentials() => {
+                                app.open_keychain(cx)
                             }
-                        } else {
-                            app.show_library(window, cx);
+                            Section::Devices if !app.showing_devices() => {
+                                app.show_devices(window, cx)
+                            }
+                            _ => {}
                         }
                         window.focus(&app.focus_handle, cx);
                     })),
@@ -551,12 +618,10 @@ impl RiftApp {
         };
         let sections = if rail {
             0.
-        } else if width >= 659. {
-            164.
-        } else if width >= 401. {
-            64.
+        } else if width >= 755. {
+            254.
         } else {
-            29.
+            93.
         };
         let total = width;
         let width = total - sections - 8.;

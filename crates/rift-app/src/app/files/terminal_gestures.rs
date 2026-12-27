@@ -88,7 +88,8 @@ impl RiftApp {
         else {
             return None;
         };
-        if screen.alternate_screen
+        if session.remote().is_some()
+            || screen.alternate_screen
             || !screen.alive
             || (tab.protocol() == ProtocolKind::Ssh && tab.ssh_socket().is_none())
         {

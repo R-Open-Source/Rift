@@ -1,6 +1,5 @@
 """Create a per-user Windows installer from Rift's verified portable update."""
 import argparse
-import codecs
 import hashlib
 import json
 import os
@@ -11,28 +10,9 @@ import struct
 import subprocess
 import sys
 import tempfile
-from urllib.request import urlopen
 import zipfile
 
 from tools import bundle
-
-
-# Some Inno Setup 6 installations omit the simplified Chinese translation.
-# Pin it to the upstream 6.7.1 source so builds do not depend on runner locales.
-LANGUAGE_URL = (
-    "https://raw.githubusercontent.com/jrsoftware/issrc/"
-    "cfdf48923178df4b4f040e038b423aa555a61ffc/Files/Languages/Unofficial/ChineseSimplified.isl"
-)
-LANGUAGE_SHA256 = "7d544b9bb1d142cfa11f2e5d3cc8abe2e55f8e066c5124e3772675aa236e1278"
-
-
-def stage_language(stage):
-    with urlopen(LANGUAGE_URL, timeout=30) as response:
-        data = response.read(128 * 1024)
-    if hashlib.sha256(data).hexdigest() != LANGUAGE_SHA256:
-        raise ValueError("Inno Setup 简体中文语言文件校验失败")
-    # Older Inno Setup compilers use the system code page for BOM-less files.
-    (stage / "ChineseSimplified.isl").write_bytes(codecs.BOM_UTF8 + data)
 
 
 def unpack(archive, payload):
@@ -82,7 +62,7 @@ def compile_setup(archive):
         stage = Path(temp)
         unpack(archive, stage)
         bundle.verify_version(stage)
-        stage_language(stage)
+        shutil.copyfile(bundle.ROOT / "vendor/inno-setup/ChineseSimplified.isl", stage / "ChineseSimplified.isl")
         shutil.copyfile(bundle.ROOT / "LICENSE", stage / "LICENSE.txt")
         shutil.copyfile(bundle.ROOT / "crates/rift-app/icons/rift.ico", stage / "rift.ico")
         subprocess.run([compiler(), "/Q", f"/DRiftVersion={bundle.VERSION}",

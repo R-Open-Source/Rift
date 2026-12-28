@@ -38,21 +38,35 @@ class WindowsInstallerTests(unittest.TestCase):
         for name, license_file in bundle.LICENSES.items():
             self.assertEqual((self.payload / "Licenses" / name).read_bytes(), license_file.read_bytes())
 
-    def test_language_is_staged_in_the_installer_workdir(self):
-        entry = "LanguageName=简体中文\n".encode()
-        with patch.object(win, "urlopen") as request, patch.object(
-                win, "LANGUAGE_SHA256", hashlib.sha256(entry).hexdigest()):
-            request.return_value.__enter__.return_value.read.return_value = entry
-            win.stage_language(self.build)
-        self.assertEqual((self.build / "ChineseSimplified.isl").read_bytes(), b"\xef\xbb\xbf" + entry)
+    def test_chinese_messages_are_available_offline(self):
+        language = bundle.ROOT / "vendor/inno-setup/ChineseSimplified.isl"
+        data = language.read_bytes()
+        self.assertTrue(data.startswith(b"\xef\xbb\xbf"))
+        messages = data.decode("utf-8-sig").splitlines()
+        self.assertIn("LanguageName=简体中文", messages)
+        self.assertIn("LanguageID=$0804", messages)
+        for name in ("CreateDesktopIcon", "AdditionalIcons", "LaunchProgram"):
+            self.assertTrue(any(line.startswith(name + "=") for line in messages))
         self.assertIn(r'{#Payload}\ChineseSimplified.isl', (bundle.ROOT / "tools/windows.iss").read_text())
 
-    def test_language_digest_mismatch_never_reaches_compiler(self):
-        with patch.object(win, "urlopen") as request:
-            request.return_value.__enter__.return_value.read.return_value = b"not a language file"
-            with self.assertRaisesRegex(ValueError, "中文语言文件校验失败"):
-                win.stage_language(self.build)
-        self.assertFalse((self.build / "ChineseSimplified.isl").exists())
+    def test_installer_stages_its_own_messages_and_removes_them_after_compilation(self):
+        name = f"Rift-Setup-{bundle.VERSION}-x64.exe"
+
+        def compile_stub(args, **kwargs):
+            location, = (arg for arg in args if arg.startswith("/DPayload="))
+            stage = Path(location.removeprefix("/DPayload="))
+            language = bundle.ROOT / "vendor/inno-setup/ChineseSimplified.isl"
+            self.assertEqual((stage / language.name).read_bytes(), language.read_bytes())
+            self.assertEqual((stage / "rift.exe").read_bytes(), self.binary.read_bytes())
+            self.assertTrue((stage / "rift.ico").is_file())
+            (stage / name).write_bytes(b"installer")
+
+        with patch.object(bundle, "verify_version"), patch.object(win, "compiler", return_value="ISCC.exe"), \
+                patch.object(win.subprocess, "run", side_effect=compile_stub):
+            setup = win.compile_setup(self.archive)
+        self.assertEqual(setup.name, name)
+        self.assertEqual(setup.read_bytes(), b"installer")
+        self.assertFalse(list(self.build.rglob("ChineseSimplified.isl")))
 
     def test_bad_digest_never_reaches_installer(self):
         with self.archive.open("ab") as stream:

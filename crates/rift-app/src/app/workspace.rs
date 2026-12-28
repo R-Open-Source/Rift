@@ -10,6 +10,8 @@ mod groups;
 mod library;
 pub(super) mod motion;
 mod picker;
+mod systems;
+mod tabs;
 
 const SIDEBAR: f32 = 212.;
 const BAR: f32 = 46.;
@@ -28,6 +30,7 @@ pub(super) struct Workspace {
     library: library::Library,
     pub(super) groups: groups::Groups,
     picker: picker::Picker,
+    systems: std::collections::HashMap<u64, systems::Observation>,
     rename_input: String,
     highlights: [glass::Highlight; 4],
     tool_peek: Option<gpui::Bounds<Pixels>>,
@@ -72,6 +75,7 @@ pub(super) enum Menu {
         include_layout: bool,
     },
     Profile(String),
+    Session(u64),
     Delete(String),
     Input,
     Terminal,
@@ -631,6 +635,7 @@ impl RiftApp {
             self.shortcut_capture = None;
         }
         self.process_ssh_events(cx);
+        self.observe_terminal_systems(cx);
         self.sync_terminal_send(cx);
         self.sync_management(cx);
         let mods = window.modifiers();
@@ -1047,21 +1052,26 @@ impl RiftApp {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let id = self.tabs[idx].id;
-        icon_button(
-            format!("tab-close-{id}"),
-            Icon::Close,
-            if is_utility(&self.tabs[idx]) {
-                "关闭页面"
-            } else {
-                "关闭会话"
-            },
-            p,
-            cx.listener(move |this, _, _, cx| {
+        let active = self.active_tab == Some(idx);
+        div()
+            .id(SharedString::from(format!("tab-close-{id}")))
+            .debug_selector(move || format!("tab-close-{id}"))
+            .button_motion()
+            .size(px(20.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(5.))
+            .opacity(if active { 0.85 } else { 0.55 })
+            .hover(move |s| s.opacity(1.).bg(p.bg_elevated))
+            .on_click(cx.listener(move |app, _, _, cx| {
                 cx.stop_propagation();
-                this.close_tab_async(idx, cx);
-            }),
-        )
-        .size(px(21.))
+                if let Some(i) = app.tabs.iter().position(|t| t.id == id) {
+                    app.close_tab_async(i, cx);
+                }
+            }))
+            .child(Icon::Close.draw(15., p.text_secondary))
     }
 
     fn sessions(
@@ -1103,7 +1113,6 @@ impl RiftApp {
                     .track_scroll(&self.ui.session_scroll)
             });
         let mut counts = std::collections::BTreeMap::<String, usize>::new();
-        let mut number = 0;
         for (idx, tab) in self.tabs.iter().enumerate() {
             if tab.is_transfer()
                 || (is_utility(tab) && (!horizontal || self.active_tab != Some(idx)))
@@ -1117,37 +1126,13 @@ impl RiftApp {
                 TabKind::TerminalsManager => Icon::Settings,
                 TabKind::PortForwards => Icon::Forward,
                 _ if tab.remote().is_some() => Icon::Devices,
-                _ => Icon::protocol(tab.protocol()),
+                _ => self.tab_glyph(tab),
             };
             let mut title = tab.display_title();
             let ordinal = counts.entry(title.clone()).or_default();
             *ordinal += 1;
             if *ordinal > 1 {
                 title = format!("{title}  {ordinal}");
-            }
-            if !is_utility(tab) {
-                number += 1;
-            }
-            let mut label = if !is_utility(tab) && number <= 9 {
-                self.shortcut_hint("tabs", &title)
-                    .replace("1–9", &number.to_string())
-            } else {
-                title.clone()
-            };
-            let context = tab
-                .source_profile
-                .as_ref()
-                .and_then(profile_subtitle)
-                .or_else(|| {
-                    self.file_ui
-                        .shell_directory
-                        .as_ref()
-                        .filter(|(id, _)| *id == tab.id)
-                        .map(|(_, dir)| dir.clone())
-                });
-            if let Some(detail) = context.filter(|s| !s.is_empty() && !title.contains(s)) {
-                label.push('\n');
-                label.push_str(&detail);
             }
             let session = !is_utility(tab) && !matches!(tab.kind, TabKind::NewSession { .. });
             let renaming = active && session && self.focused_target == FocusedTarget::TabName;
@@ -1191,12 +1176,12 @@ impl RiftApp {
                     .id(SharedString::from(format!("tab-select-{id}")))
                     .debug_selector(move || format!("tab-select-{id}"))
                     .button_motion()
-                    .flex_shrink_0()
+                    .when(!horizontal, |s| s.flex_shrink_0())
                     .flex()
                     .items_center()
-                    .gap(px(9.))
-                    .pl(px(10.))
-                    .pr(px(7.))
+                    .gap(px(6.))
+                    .pl(px(5.))
+                    .pr(px(11.))
                     .when_some(tab_width, |s, max| {
                         s.min_w(px(115.).min(max))
                             .max_w(max)
@@ -1215,9 +1200,24 @@ impl RiftApp {
                         s.hover(move |h| h.bg(p.bg_surface_alt).text_color(p.text_primary))
                     })
                     .when(renaming && horizontal, |s| {
-                        s.w(tab_width.unwrap_or(px(190.)))
+                        s.w(px(260.).min(tab_width.unwrap_or(px(190.))))
                     })
-                    .when(!renaming, |s| s.tooltip(hint(label, p)))
+                    .when(session && !renaming, |s| {
+                        s.on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |app, e: &MouseDownEvent, window, cx| {
+                                window.focus(&app.focus_handle, cx);
+                                let at = if horizontal {
+                                    point(e.position.x, px(BAR))
+                                } else {
+                                    e.position
+                                };
+                                app.open_menu(Menu::Session(id), at);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
+                    })
                     .when(session && !active, |s| {
                         s.drag_over::<files::TerminalPick>(move |s, _, _, _| {
                             s.bg(p.accent_soft)
@@ -1249,9 +1249,15 @@ impl RiftApp {
                             cx.stop_propagation();
                         }),
                     )
-                    .child(icon.draw(16., if active { p.accent } else { p.text_muted }))
-                    .child(title_field)
-                    .child(self.close_session_button(idx, p, cx)),
+                    .child(self.close_session_button(idx, p, cx))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_shrink_0()
+                            .debug_selector(move || format!("tab-icon-{id}"))
+                            .child(icon.draw(16., if active { p.accent } else { p.text_muted })),
+                    )
+                    .child(title_field),
             );
         }
         list.into_any_element()
@@ -1287,7 +1293,10 @@ impl RiftApp {
             108.
         };
         let narrow_nav = viewport < 680.;
-        let tab_width = px((viewport - inset - 266. - extra).clamp(88., 203.));
+        // Use each title's natural width first. Only the available strip
+        // and its neighbours may shrink it, down to a scrollable minimum.
+        let tab_width =
+            px((viewport - inset - if narrow_nav { 168. } else { 266. } - extra).max(88.));
         let mut strip = div()
             .id("workspace-titlebar")
             .debug_selector(|| "workspace-titlebar".into())
@@ -1365,7 +1374,7 @@ impl RiftApp {
                     if tab.title.contains(&address) {
                         return s;
                     }
-                    (Icon::Server, address)
+                    (self.tab_glyph(tab), address)
                 } else if let TabKind::LocalTerminal { config, .. } = &tab.kind {
                     let cwd = self
                         .file_ui
@@ -1700,6 +1709,34 @@ impl RiftApp {
                     );
                 }
             }
+            Menu::Session(id) => {
+                let id = *id;
+                let duplicate = self
+                    .tabs
+                    .iter()
+                    .any(|tab| tab.id == id && tab.remote().is_none());
+                for (action, name, icon, label) in [
+                    (
+                        tabs::Action::Duplicate,
+                        "duplicate",
+                        Icon::Duplicate,
+                        "复制会话",
+                    ),
+                    (tabs::Action::Rename, "rename", Icon::Edit, "重命名"),
+                    (tabs::Action::Close, "close", Icon::Close, "关闭"),
+                ] {
+                    if matches!(action, tabs::Action::Duplicate) && !duplicate {
+                        continue;
+                    }
+                    menu_body = menu_body.child(
+                        row(format!("tab-menu-{name}").into(), icon, label).on_click(cx.listener(
+                            move |app, _, window, cx| {
+                                app.session_action(id, action, window, cx);
+                            },
+                        )),
+                    );
+                }
+            }
             Menu::Profile(id) => {
                 let edit = id.clone();
                 let delete = id.clone();
@@ -1915,11 +1952,13 @@ impl RiftApp {
             .child(
                 anchored()
                     .position(position)
-                    .anchor(if matches!(menu, Menu::Terminal | Menu::Input) {
-                        Anchor::TopLeft
-                    } else {
-                        Anchor::TopRight
-                    })
+                    .anchor(
+                        if matches!(menu, Menu::Terminal | Menu::Input | Menu::Session(_)) {
+                            Anchor::TopLeft
+                        } else {
+                            Anchor::TopRight
+                        },
+                    )
                     .snap_to_window_with_margin(px(8.))
                     .child(self.present(menu_body, "workspace-menu-in", -5., cx)),
             )

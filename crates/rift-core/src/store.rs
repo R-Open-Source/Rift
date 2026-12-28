@@ -551,6 +551,9 @@ pub struct AppSettings {
     /// Last used saved connections, newest first. Never store free-form addresses.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_profiles: Vec<String>,
+    /// Local display hints for authenticated SSH destinations, keyed by a route digest.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ssh_systems: BTreeMap<String, String>,
     #[serde(default)]
     pub window_material: WindowMaterial,
     #[serde(default)]
@@ -640,6 +643,7 @@ impl Default for AppSettings {
             connection_group_view: None,
             pinned_profiles: Default::default(),
             recent_profiles: Vec::new(),
+            ssh_systems: BTreeMap::new(),
             window_material: WindowMaterial::default(),
             terminal_control: crate::ControlAccess::Disabled,
             device_paired: false,

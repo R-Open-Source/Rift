@@ -9,7 +9,7 @@ mod marquee;
 mod send;
 mod send_view;
 mod terminal_gestures;
-pub(super) use send::{SendTarget, TerminalPick};
+pub(super) use send::{SendTarget, TerminalPick, cwd_for_pid};
 pub(super) use terminal_gestures::TerminalIntent;
 mod ssh;
 mod transfers;

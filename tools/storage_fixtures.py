@@ -201,6 +201,12 @@ async def run(base):
                     package.add(root / "src" / filename, arcname=filename)
 
         async def command(process):
+            if process.command == "uname -s && cat /etc/os-release || ver":
+                with (base / f"{name}.os-checks").open("a") as log:
+                    log.write("os\n")
+                process.stdout.write("Linux\nID=ubuntu\nID_LIKE=debian\n" if name == "a" else "Darwin\n")
+                process.exit(0)
+                return
             if process.command is None:
                 with (base / f"{name}.shells").open("a") as log:
                     log.write("shell\n")

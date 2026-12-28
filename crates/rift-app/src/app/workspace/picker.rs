@@ -619,7 +619,16 @@ impl RiftApp {
                 {
                     Icon::Folder
                 }
-                _ => Icon::protocol(choice.kind),
+                Target::Tab(id, _) => self
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.id == id)
+                    .map_or_else(|| Icon::protocol(choice.kind), |tab| self.tab_glyph(tab)),
+                Target::Profile(ref id) => self.store.get(id).map_or_else(
+                    || Icon::protocol(choice.kind),
+                    |profile| self.profile_glyph(profile),
+                ),
+                Target::Local => self.local_glyph(),
             };
             let mut group = div().flex_shrink_0().w_full().flex().flex_col();
             if choice.section != last {

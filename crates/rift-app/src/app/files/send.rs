@@ -170,7 +170,7 @@ pub(super) struct DirectoryPicker {
     request: Arc<()>,
 }
 
-pub(super) fn cwd_for_pid(pid: u32) -> Option<String> {
+pub(in crate::app) fn cwd_for_pid(pid: u32) -> Option<String> {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
     let pid = Pid::from_u32(pid);
     let mut system = System::new();

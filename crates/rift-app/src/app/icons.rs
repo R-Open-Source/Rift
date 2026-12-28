@@ -4,12 +4,14 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, Window, div, px, svg,
 };
 use rift_core::ProtocolKind;
+use rift_desktop::host_system::HostSystem;
 
 use super::{ButtonMotion, ThemePalette};
 
 #[derive(Clone, Copy)]
 pub(super) enum Icon {
     Mark,
+    System(HostSystem),
     Library,
     Grid,
     List,
@@ -88,7 +90,56 @@ impl Icon {
                 $path, r#""/></svg>"#,
             ) };
         }
+        macro_rules! solid {
+            ($path:literal) => { concat!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill-rule="evenodd" d=""#,
+                $path, r#""/></svg>"#,
+            ) };
+        }
         let data = match self {
+            Self::System(system) => match system {
+                HostSystem::Mac => solid!(
+                    "M12.1 6c-.1-2.4 1.9-4.6 4.4-4.9.2 2.3-1.7 4.9-4.4 4.9ZM19.9 8.4c-2 1.1-2.9 2.7-2.6 4.8.2 1.8 1.4 3.1 3.3 3.8-1 2.7-2.9 5.6-4.9 5.6-1.4 0-2.1-.9-3.8-.9-1.5 0-2.5 1-3.8.9C5.5 22.4 2.6 17.1 2.6 13c0-3.8 2.4-6.7 5.8-6.7 1.5 0 2.8 1 3.7 1 1.1 0 2.5-1.1 4.1-1.1 1.5 0 2.8.6 3.7 2.2Z"
+                ),
+                HostSystem::Windows => solid!(
+                    "M2 4.5 10.3 3.4V11H2ZM12 3.2 22 1.8V11H12ZM2 12.7H10.3V20.6L2 19.5ZM12 12.7H22V22.2L12 20.8Z"
+                ),
+                HostSystem::Ubuntu => {
+                    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+                    <path fill="none" stroke="black" stroke-width="3" d="M5.3 8.6A7.5 7.5 0 0 1 13 4.55M5.3 15.4A7.5 7.5 0 0 0 13 19.45M18 7.5A7.5 7.5 0 0 1 18 16.5"/>
+                    <circle cx="3" cy="12" r="2.25"/><circle cx="16.5" cy="4.2" r="2.25"/><circle cx="16.5" cy="19.8" r="2.25"/></svg>"#
+                }
+                HostSystem::Debian => path!(
+                    "M12.8 21.6C6 19.6 2.2 14.1 3.9 8.5 5.8 2 13.1.7 17.1 3.9 21.4 7.3 20.1 13.5 16.1 15 12.6 16.4 9.3 14 9.5 11.1c.1-1.9 2.5-3.4 4.1-1.8"
+                ),
+                HostSystem::Arch => {
+                    solid!("M12 1 2 22l6.5-3.8q.3-6 3.5-6t3.5 6L22 22l-3.6-7.4-3.2-1.9 2.4.3Z")
+                }
+                HostSystem::Fedora => path!(
+                    "M2.5 12a9.5 9.5 0 1 1 9.5 9.5H2.5ZM16 7a2.5 2.5 0 0 0-4.5 1.5v7A2.5 2.5 0 1 1 9 13h6"
+                ),
+                HostSystem::RedHat => solid!(
+                    "M5 11l2-7c1-2 3 .5 6 .3 3-.2 3.5-1.1 4.3 1l1.7 7C14 14 8 13 5 11ZM3.5 12.3C-6 18 18 24.5 22.3 17q.8-2-2-3.2-1.2 2.5-9.2 1.5-5-.6-7.6-3Z"
+                ),
+                HostSystem::CentOs => path!(
+                    "M12 2v7m-3-4 3-3 3 3m-3 17v-7m-3 4 3 3 3-3M2 12h7m-4-3-3 3 3 3m17-3h-7m4-3 3 3-3 3M12 7l5 5-5 5-5-5Z"
+                ),
+                HostSystem::Rocky => {
+                    solid!("M4 18A10 10 0 1 1 22 12l-6-6ZM6 20l10-10 5.5 5.5A10 10 0 0 1 6 20Z")
+                }
+                HostSystem::Alpine => {
+                    path!("m12 2 9 5v10l-9 5-9-5V7ZM4 15l6-7 3.4 4M10 16l6-7 4 5")
+                }
+                HostSystem::Suse => path!(
+                    "M14 13c1-5-7-7-10-3-4 5 1 11 6 8 2-1 1-5-1-5-1-.3-2 .3-2 1M4 10c5-7 14-6 18 0v4l-5 1-3-2m3-4a1.1 1.1 0 1 1 0 2.2A1.1 1.1 0 0 1 17 9Z"
+                ),
+                HostSystem::Bsd => solid!(
+                    "M3.5 2q4 .8 6.3 3.7a9 9 0 0 1 5 0Q17 2.8 21 2q.3 4.8-1.4 8A8.6 8.6 0 1 1 4.7 10Q3 6 3.5 2ZM9 12l-3-1q.3 3 3 3Zm6 0v2q3 0 3-3Z"
+                ),
+                HostSystem::Linux => solid!(
+                    "M12 1.5c-4 0-5 3-5 7 0 2-4 5.1-4 8.5l-1 2q-1 1.5 1 2l5 1.3q1.6.3 2.5-1.2h3q1 1.5 2.5 1.2l5-1.3q2-.5 1-2l-1-2C21 13.5 17 10.4 17 8.5c0-4-1-7-5-7ZM9 5q-1 1.7 0 3l2-1q0-2-2-2Zm6 0q-2 0-2 2l2 1q1-1.3 0-3Zm-6 4 3 2 3-2-3-1.1Zm.2 2.2L12 13l2.8-1.8Q18 15 17 17l-2.5 2H9.6L7 17q-1-2 2.2-5.8Z"
+                ),
+            },
             Self::Library => path!("M3 4h4v16H3zM10 4h3v16h-3zM16 5l3-1 3 15-3 1zM3 8h4m3 8h3"),
             Self::Grid => path!("M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z"),
             Self::List => path!("M4 5h1m3 0h12M4 12h1m3 0h12M4 19h1m3 0h12"),
@@ -187,11 +238,16 @@ impl Icon {
                 "M4 5h16q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V7q0-2 2-2ZM6 15q2-3 5 0M7 10a1.5 1.5 0 1 0 3 0 1.5 1.5 0 1 0-3 0M14 10h4m-4 4h4"
             ),
         };
-        svg()
+        let glyph = svg()
             .data(data.as_bytes())
             .size(px(size))
             .flex_shrink_0()
-            .text_color(color)
+            .text_color(color);
+        if let Self::System(system) = self {
+            glyph.debug_selector(move || format!("host-system-{}", system.id()))
+        } else {
+            glyph
+        }
     }
 }
 

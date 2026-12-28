@@ -155,6 +155,122 @@ fn workspace_shortcuts_and_popovers_keep_input_in_the_intended_session(cx: &mut 
     assert!(cx.debug_bounds("connection-search").is_some());
 }
 
+fn right_click_tab(cx: &mut VisualTestContext, id: &'static str) {
+    let at = cx.debug_bounds(id).expect(id).center();
+    cx.simulate_mouse_down(at, gpui::MouseButton::Right, Modifiers::none());
+    cx.simulate_mouse_up(at, gpui::MouseButton::Right, Modifiers::none());
+    cx.run_until_parked();
+    for id in ["tab-menu-duplicate", "tab-menu-rename", "tab-menu-close"] {
+        assert!(cx.debug_bounds(id).is_some(), "missing {id}");
+    }
+}
+
+#[gpui::test]
+fn tab_menu_targets_the_clicked_session_in_both_layouts(cx: &mut TestAppContext) {
+    use gpui::Focusable;
+    let (view, cx) = cx.add_window_view(|_, cx| RiftApp::new(library_store(), cx));
+    cx.simulate_resize(size(px(1280.), px(720.)));
+    cx.update(|w, cx| w.focus(&view.read(cx).focus_handle(cx), cx));
+    cx.run_until_parked();
+    click(cx, "open-project");
+    view.update(cx, |app, cx| {
+        app.open_embedded_local_terminal("另一个终端".into(), shell());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let active = |cx: &mut VisualTestContext| view.read_with(cx, |a, _| a.active_tab().unwrap().id);
+    right_click_tab(cx, "tab-select-1");
+    assert_eq!(active(cx), 2);
+    assert!(
+        cx.debug_bounds("workspace-popup").unwrap().top()
+            >= cx.debug_bounds("tab-select-1").unwrap().bottom()
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("workspace-popup").is_none());
+    assert_eq!(active(cx), 2);
+    right_click_tab(cx, "tab-select-1");
+    click(cx, "tab-menu-rename");
+    assert_eq!(active(cx), 1);
+    assert!(cx.debug_bounds("tab-name-input").is_some());
+    cx.simulate_input("仅标签改名");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    view.read_with(cx, |app, _| {
+        assert_eq!(app.active_tab().unwrap().display_title(), "仅标签改名");
+        assert_ne!(app.store().get("project").unwrap().name, "仅标签改名");
+    });
+    click(cx, "tab-select-2");
+    right_click_tab(cx, "tab-select-1");
+    click(cx, "tab-menu-duplicate");
+    assert_eq!(active(cx), 3);
+    view.read_with(cx, |app, _| {
+        assert_eq!(
+            app.tabs().iter().map(|t| t.id).collect::<Vec<_>>(),
+            [1, 3, 2]
+        );
+        let original = &app.tabs()[0];
+        let copy = &app.tabs()[1];
+        assert_eq!(copy.display_title(), original.display_title());
+        assert_eq!(copy.source_profile, original.source_profile);
+        let pid = |tab: &rift_app::WorkspaceTab| {
+            let TabKind::LocalTerminal { session, .. } = &tab.kind else {
+                unreachable!()
+            };
+            session.process_id().unwrap()
+        };
+        assert_ne!(pid(original), pid(copy));
+        assert_eq!(app.focused_target(), FocusedTarget::TerminalViewport);
+    });
+    shortcut(cx, "b");
+    assert!(cx.debug_bounds("session-list").is_some());
+    right_click_tab(cx, "tab-select-2");
+    click(cx, "tab-menu-close");
+    assert_eq!(active(cx), 3);
+    assert!(cx.debug_bounds("tab-select-2").is_none());
+    right_click_tab(cx, "tab-select-3");
+    click(cx, "tab-menu-close");
+    assert_eq!(active(cx), 1);
+    assert_eq!(view.read_with(cx, |a, _| a.tabs().len()), 1);
+}
+
+#[gpui::test]
+fn tab_titles_use_spare_space_and_the_close_button_precedes_the_icon(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(|_, cx| RiftApp::new(ProfileStore::new_in_memory(), cx));
+    cx.simulate_resize(size(px(1280.), px(720.)));
+    view.update(cx, |app, cx| {
+        app.open_embedded_local_terminal(
+            "deploy-admin@build-production.example.internal:2222".into(),
+            shell(),
+        );
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let width = |cx: &mut VisualTestContext| {
+        let tab = cx.debug_bounds("tab-select-1").unwrap();
+        let label = cx
+            .debug_bounds("tab-label-deploy-admin@build-production.example.internal:2222")
+            .unwrap();
+        let close = cx.debug_bounds("tab-close-1").unwrap();
+        let icon = cx.debug_bounds("tab-icon-1").unwrap();
+        assert!(
+            close.left() >= tab.left()
+                && close.right() <= icon.left()
+                && icon.right() <= label.left()
+        );
+        assert!(tab.right() <= cx.debug_bounds("btn-new-session").unwrap().left());
+        tab.size.width
+    };
+    let wide = width(cx);
+    assert!(wide > px(203.), "title still capped at {wide:?}");
+    cx.simulate_resize(size(px(500.), px(440.)));
+    cx.run_until_parked();
+    assert!(width(cx) < wide);
+    cx.simulate_resize(size(px(1280.), px(720.)));
+    cx.run_until_parked();
+    assert_eq!(width(cx), wide);
+}
+
 #[gpui::test]
 fn active_tab_stays_reachable_after_overflow_resize_and_close(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(|_, cx| RiftApp::new(ProfileStore::new_in_memory(), cx));
@@ -1658,7 +1774,9 @@ fn terminal_edge_reveals_the_tools_without_reflowing_or_hiding_output(cx: &mut T
                 .write_terminal_bytes(b"\r")
                 .unwrap()
         });
-        for _ in 0..100 {
+        // Advancing GPUI's fake clock does not schedule the real shell or PTY reader.
+        let timeout = std::time::Instant::now() + Duration::from_secs(6);
+        while std::time::Instant::now() < timeout {
             cx.executor().advance_clock(Duration::from_millis(30));
             view.update(cx, |_, cx| cx.notify());
             cx.run_until_parked();

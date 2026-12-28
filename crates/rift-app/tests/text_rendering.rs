@@ -344,6 +344,12 @@ fn main() {
         return;
     }
 
+    #[cfg(unix)]
+    if has_renderer && std::env::var_os("RIFT_CAPTURE_TABS").is_some() {
+        capture_live_ssh(&mut cx, &fixtures::start(true));
+        return;
+    }
+
     if let Some(dir) = std::env::var_os("RIFT_CAPTURE_SWITCHES").filter(|_| has_renderer) {
         capture_workspace_switches(&mut cx, &std::path::PathBuf::from(dir));
     }
@@ -1827,7 +1833,14 @@ fn capture_live_ssh(cx: &mut HeadlessAppContext, fixture: &fixtures::Fixture) {
         .local_addr()
         .unwrap()
         .port();
-    for (n, name) in ["开发服务器", "预发布环境", "构建节点"].iter().enumerate() {
+    let review_tabs = std::env::var_os("RIFT_CAPTURE_TABS").is_some();
+    settings.settings_mut().connection_list_view = review_tabs;
+    let first = if review_tabs {
+        "ops@production-gateway.example"
+    } else {
+        "开发服务器"
+    };
+    for (n, name) in [first, "预发布环境", "构建节点"].iter().enumerate() {
         let config = SshConfig {
             host: "127.0.0.1".into(),
             username: "fixture".into(),
@@ -1898,6 +1911,51 @@ fn capture_live_ssh(cx: &mut HeadlessAppContext, fixture: &fixtures::Fixture) {
         }
         assert!(Instant::now() < end, "SSH fixture login timed out");
         thread::sleep(Duration::from_millis(20));
+    }
+    if review_tabs {
+        cx.update_entity(&view, |app, cx| {
+            app.open_embedded_local_terminal(
+                "Zsh".into(),
+                LocalTerminalConfig {
+                    shell: Some("/bin/sh".into()),
+                    env: [("PS1".into(), "$ ".into())].into(),
+                    ..Default::default()
+                },
+            );
+            app.open_embedded_profile(app.store().get("lab-1").unwrap().clone());
+            app.select_tab(0);
+            cx.notify();
+        });
+        loop {
+            cx.advance_clock(Duration::from_millis(60));
+            cx.run_until_parked();
+            if cx.read_entity(&view, |app, _| {
+                app.settings().settings().ssh_systems.len() == 2
+            }) {
+                break;
+            }
+            assert!(Instant::now() < end, "missing platform badges");
+            thread::sleep(Duration::from_millis(25));
+        }
+        draw(cx, "session-titles.png");
+        click_button(
+            cx,
+            window,
+            311.,
+            23.,
+            gpui::Modifiers::none(),
+            gpui::MouseButton::Right,
+        );
+        draw(cx, "session-menu.png");
+        cx.update_window(window.into(), |_, w, cx| {
+            w.dispatch_keystroke(gpui::Keystroke::parse("escape").unwrap(), cx);
+        })
+        .unwrap();
+        click_at(cx, window, 60., 22.);
+        draw(cx, "session-library.png");
+        cx.update_window(window.into(), |_, w, _| w.remove_window())
+            .unwrap();
+        return;
     }
     cx.update_entity(&view, |app, cx| app.toggle_files_panel(cx));
     draw(cx, "ssh-panel.png");

@@ -955,6 +955,7 @@ impl RiftApp {
             )
             .when_some(status, |s, (_, color)| s.child(dot(color)));
         let badge_size = if list { 32. } else { 36. };
+        let glyph = self.profile_glyph(profile);
         let mark = div()
             .size(px(badge_size))
             .flex()
@@ -963,7 +964,7 @@ impl RiftApp {
             .justify_center()
             .rounded(px(9.))
             .bg(badge)
-            .child(Icon::protocol(kind).draw(if list { 17. } else { 19. }, fg));
+            .child(glyph.draw(if list { 18. } else { 20. }, fg));
         let options = icon_button(
             format!("profile-more-{id}"),
             Icon::More,

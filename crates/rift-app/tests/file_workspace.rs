@@ -1032,6 +1032,7 @@ fn file_only_ssh_quick_connect_can_cancel_retry_share_and_edit(cx: &mut TestAppC
         "login\n"
     );
     assert!(!svc.base.join("a.shells").exists());
+    assert!(!svc.base.join("a.os-checks").exists());
     assert_eq!(view.read_with(cx, |app, _| app.tabs().len()), 1);
     // The last pane must release the file process, even with a watched
     // draft. Reconnect explicitly before allowing that draft to upload.
@@ -1064,6 +1065,7 @@ fn file_only_ssh_quick_connect_can_cancel_retry_share_and_edit(cx: &mut TestAppC
         b"edited offline\n"
     );
     assert!(!svc.base.join("a.shells").exists());
+    assert!(!svc.base.join("a.os-checks").exists());
     click(cx, "edit-stop-1");
     fs::remove_file(&path).unwrap();
     fs::remove_dir(path.parent().unwrap()).unwrap();

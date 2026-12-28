@@ -729,6 +729,122 @@ fn backspace_joins_the_unselected_ends_of_a_multiline_zsh_paste(cx: &mut TestApp
 #[cfg(unix)]
 #[gpui::test]
 #[ignore = "requires loopback SSH server"]
+fn ssh_system_icon_is_learned_once_per_login_and_cached_for_the_library(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, MouseButton, px, size};
+    use rift_app::TabKind;
+    use rift_core::{
+        ConnectionConfig, ConnectionProfile, SettingsStore, ShellSession, SshAuth, SshConfig,
+    };
+    use std::time::{Duration, Instant};
+    let svc = fixtures::start(false);
+    let prefs = svc.base.join("settings.toml");
+    let mut store = ProfileStore::new_in_memory();
+    store
+        .add(ConnectionProfile::new(
+            "machine",
+            "ops@server.example",
+            ConnectionConfig::Ssh(SshConfig {
+                host: "127.0.0.1".into(),
+                username: "fixture".into(),
+                port: svc.ports[0],
+                auth: SshAuth::PrivateKey {
+                    key_path: svc.base.join("identity"),
+                    has_passphrase: false,
+                },
+                ..Default::default()
+            }),
+        ))
+        .unwrap();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut app = RiftApp::with_dependencies(
+            store,
+            SettingsStore::load_or_default(&prefs).unwrap(),
+            std::sync::Arc::new(rift_desktop::SystemTerminalLauncher),
+            cx,
+        );
+        app.set_ssh_options(rift_desktop::SshOptions {
+            helper: Some(common::binary()),
+            isolated_hosts: Some(svc.base.join("pretrusted")),
+        });
+        window.focus(&app.focus_handle(cx), cx);
+        app
+    });
+    cx.simulate_resize(size(px(1180.), px(660.)));
+    cx.run_until_parked();
+    let click = |cx: &mut gpui::VisualTestContext, id: &'static str| {
+        let at = cx.debug_bounds(id).expect(id).center();
+        cx.simulate_click(at, Modifiers::none());
+        cx.run_until_parked();
+    };
+    let count = |name: &str| {
+        std::fs::read_to_string(svc.base.join(name))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    assert_eq!(count("a.logins"), 0);
+    assert!(cx.debug_bounds("host-system-ubuntu").is_none());
+    click(cx, "open-machine");
+    for n in 1..=2 {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while count("a.os-checks") < n || cx.debug_bounds("host-system-ubuntu").is_none() {
+            cx.executor().advance_clock(Duration::from_millis(120));
+            cx.run_until_parked();
+            assert!(
+                Instant::now() < deadline,
+                "waiting for login {n} and Ubuntu badge"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        wait_for_terminal(&view, cx, "SSH 测试会话已就绪");
+        assert_eq!(count("a.os-checks"), n);
+        assert_eq!(count("a.logins"), n);
+        assert_eq!(count("a.shells"), n);
+        view.read_with(cx, |app, _| {
+            let TabKind::LocalTerminal { session, .. } = &app.active_tab().unwrap().kind else {
+                unreachable!()
+            };
+            let screen = session.snapshot().lines.join("\n");
+            assert!(!screen.contains("uname") && !screen.contains("ID=ubuntu"));
+            assert_eq!(app.tabs().len(), n);
+        });
+        if n == 1 {
+            let at = cx.debug_bounds("tab-select-1").unwrap().center();
+            cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+            cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+            cx.run_until_parked();
+            click(cx, "tab-menu-duplicate");
+        }
+    }
+    view.read_with(cx, |app, _| {
+        let a = app.tabs()[0].ssh_socket().unwrap();
+        let b = app.tabs()[1].ssh_socket().unwrap();
+        assert_ne!(a, b);
+    });
+    click(cx, "tab-close-2");
+    assert_eq!(view.read_with(cx, |app, _| app.active_tab().unwrap().id), 1);
+    click(cx, "tab-close-1");
+    assert!(cx.debug_bounds("host-system-ubuntu").is_some());
+    click(cx, "library-list");
+    assert!(cx.debug_bounds("host-system-ubuntu").is_some());
+    assert_eq!(count("a.logins"), 2);
+    let saved = SettingsStore::load_from_path(&prefs).unwrap();
+    assert_eq!(
+        saved
+            .settings()
+            .ssh_systems
+            .values()
+            .next()
+            .map(String::as_str),
+        Some("ubuntu")
+    );
+    let raw = std::fs::read_to_string(&prefs).unwrap();
+    assert!(!raw.contains("127.0.0.1") && !raw.contains("fixture"));
+}
+
+#[cfg(unix)]
+#[gpui::test]
+#[ignore = "requires loopback SSH server"]
 fn ssh_receives_the_edited_command_only_on_enter(cx: &mut TestAppContext) {
     use gpui::{px, size};
     use rift_core::{ConnectionConfig, ConnectionProfile, ShellSession, SshAuth, SshConfig};

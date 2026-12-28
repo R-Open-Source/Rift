@@ -105,10 +105,13 @@ jobs:
           set -euo pipefail
           umask 077
           export RIFT_TEST_TICKET_FILE="$RUNNER_TEMP/first-device"
-          export RIFT_DOMAIN=localhost COMPOSE_FILE=compose.yaml:compose.https.yaml
+          export RIFT_DOMAIN=localhost COMPOSE_FILE=compose.yaml:compose.https.yaml:.github/compose.ci.yaml
           ca="$RUNNER_TEMP/test-ca.pem"
           trap 'rm -f "$RIFT_TEST_TICKET_FILE" "$ca"; docker compose down --volumes' EXIT
           docker compose up --no-build --wait --wait-timeout 60
+          binding="$(docker compose port https 443)"
+          [[ "$binding" =~ ^127\.0\.0\.1:[0-9]+$ ]]
+          url="https://localhost:${binding##*:}"
           # Trust just the test Caddy instance in these two client processes.
           # The runner's trust store is never changed.
           for attempt in {1..20}; do
@@ -117,13 +120,13 @@ jobs:
             fi
             sleep 1
           done
-          curl --fail --retry 5 --retry-all-errors --cacert "$ca" https://localhost/healthz
-          docker compose exec -T rift-server rift-server init > "$RIFT_TEST_TICKET_FILE"
+          curl --fail --retry 5 --retry-all-errors --cacert "$ca" "$url/healthz"
+          docker compose exec -T rift-server rift-server init "$url" > "$RIFT_TEST_TICKET_FILE"
           cat /etc/ssl/certs/ca-certificates.crt >> "$ca"
           SSL_CERT_FILE="$ca" cargo test --locked -p rift-server --test stream deployed_server_smoke -- --ignored
           docker compose stop
           docker compose up --no-build --wait --wait-timeout 60
           test "$(docker compose exec -T rift-server rift-server devices | wc -l)" -eq 1
-          if docker compose exec -T rift-server rift-server init > /dev/null; then
+          if docker compose exec -T rift-server rift-server init "$url" > /dev/null; then
             exit 1
           fi

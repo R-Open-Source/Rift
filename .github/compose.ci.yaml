@@ -1,0 +1,7 @@
+# The hosted runner can already have a service on port 443. Only the test
+# client needs Caddy, so let Docker select an unused local port.
+services:
+  https:
+    ports: !override
+      - target: 443
+        host_ip: "127.0.0.1"

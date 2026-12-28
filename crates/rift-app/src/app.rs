@@ -484,6 +484,7 @@ impl RiftApp {
         self.draft = draft;
         self.begin_profile_form();
         self.host_form.copy_of = Some(id.to_owned());
+        self.host_form.copy_credentials = self.draft.protocol != ProtocolKind::LocalTerminal;
         self.focused_target = FocusedTarget::ProfileName;
         self.sync_text_editor();
         self.text_editor.select_all();
@@ -2465,6 +2466,34 @@ impl RiftApp {
             .justify_end()
             .gap(px(8.))
             .pt(px(if compact { 12. } else { 18. }))
+            .when(
+                self.host_form.copy_of.is_some()
+                    && self.draft.protocol != ProtocolKind::LocalTerminal
+                    && self.host_form.selected.is_none(),
+                |row| {
+                    row.child(
+                        div()
+                            .id("copy-credentials")
+                            .debug_selector(|| "copy-credentials".into())
+                            .button_motion()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .text_size(px(12.))
+                            .text_color(palette.text_secondary)
+                            .child(workspace::motion::switch(
+                                f32::from(self.host_form.copy_credentials),
+                                palette,
+                            ))
+                            .child("复制已存凭据")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.host_form.copy_credentials = !this.host_form.copy_credentials;
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().flex_1())
+                },
+            )
             .child(action_button(
                 "modal-cancel",
                 "取消",

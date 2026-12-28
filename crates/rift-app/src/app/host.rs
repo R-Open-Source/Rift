@@ -7,7 +7,7 @@ mod keys;
 pub(super) mod view;
 use super::*;
 use rift_core::LoginIdentity;
-use rift_desktop::LoginKey;
+use rift_desktop::{CredentialVault, LoginKey, StoredLogin};
 use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -33,6 +33,7 @@ pub(super) struct HostForm {
     parent: Option<Box<ParentForm>>,
     address: address::AddressFill,
     pub(super) copy_of: Option<String>,
+    pub(super) copy_credentials: bool,
     pub(super) secret: Zeroizing<String>,
     pub(super) access_id: Zeroizing<String>,
     pub(super) token: Zeroizing<String>,
@@ -68,6 +69,46 @@ impl HostForm {
 
     pub(super) fn reset_choice(&mut self) {
         self.selected = None;
+    }
+}
+
+// Profile persistence follows the vault writes. If a later write or the
+// profile save fails, restore every affected slot, including SSH passphrases.
+#[derive(Default)]
+struct LoginRollback(Vec<(LoginKey, Option<StoredLogin>)>);
+
+impl LoginRollback {
+    fn apply(
+        vault: &CredentialVault,
+        changes: Vec<(LoginKey, StoredLogin)>,
+    ) -> Result<Self, String> {
+        let mut rollback = Self::default();
+        for (key, login) in changes {
+            let result = vault.stored_login(&key).and_then(|old| {
+                vault.save_login(&key, &login)?;
+                Ok(old)
+            });
+            match result {
+                Ok(old) => rollback.0.push((key, old)),
+                Err(error) => {
+                    rollback.restore(vault)?;
+                    return Err(error);
+                }
+            }
+        }
+        Ok(rollback)
+    }
+
+    fn restore(self, vault: &CredentialVault) -> Result<(), String> {
+        let mut result = Ok(());
+        for (key, old) in self.0.into_iter().rev() {
+            let restored = match old {
+                Some(login) => vault.save_login(&key, &login),
+                None => vault.forget(&key),
+            };
+            result = result.and(restored);
+        }
+        result
     }
 }
 
@@ -306,7 +347,8 @@ impl RiftApp {
         let empty = self.host_form.secret.is_empty()
             && self.host_form.access_id.is_empty()
             && self.host_form.token.is_empty();
-        if empty && from.is_none() {
+        let inherit = self.host_form.copy_credentials && self.host_form.selected.is_none();
+        if empty && from.is_none() && !inherit {
             self.commit_form(identity);
             return;
         }
@@ -317,10 +359,14 @@ impl RiftApp {
             self.draft.error = Some("请同时填写访问密钥 ID 和访问密钥".into());
             return;
         }
-        if self.draft.protocol == ProtocolKind::Smb && self.draft.username.trim().is_empty() {
+        if (!empty || from.is_some())
+            && self.draft.protocol == ProtocolKind::Smb
+            && self.draft.username.trim().is_empty()
+        {
             self.draft.error = Some("保存 SMB 密码时请填写用户名".into());
             return;
         }
+        let mut duplicate = None;
         let dest = if let Some(record) = &identity {
             LoginKey::for_identity(record)
         } else {
@@ -336,6 +382,18 @@ impl RiftApp {
                     return;
                 }
             };
+            if inherit {
+                let Some(src) = self
+                    .host_form
+                    .copy_of
+                    .as_deref()
+                    .and_then(|id| self.store.get(id))
+                else {
+                    self.draft.error = Some("原连接已不存在".into());
+                    return;
+                };
+                duplicate = Some((src.clone(), profile.clone()));
+            }
             let key = if profile.kind() == ProtocolKind::Ssh {
                 LoginKey::ssh_password(&profile)
             } else {
@@ -357,21 +415,30 @@ impl RiftApp {
         let vault = self.vault.clone();
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let target = dest.clone();
             let storage = vault.clone();
+            let expected_copy = duplicate.as_ref().map(|(_, dst)| dst.clone());
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let login = if let Some(source) = from {
-                        storage
-                            .stored_login(&source)?
-                            .ok_or("找不到通用凭据，请在「登录凭据」中更新")?
+                    let login = if !empty {
+                        Some(StoredLogin::new(access_id.trim(), &password, &token)?)
+                    } else if let Some(source) = from {
+                        Some(
+                            storage
+                                .stored_login(&source)?
+                                .ok_or("找不到通用凭据，请在「登录凭据」中更新")?,
+                        )
                     } else {
-                        rift_desktop::StoredLogin::new(access_id.trim(), &password, &token)?
+                        None
                     };
-                    let previous = storage.stored_login(&target)?;
-                    storage.save_login(&target, &login)?;
-                    Ok::<_, String>(previous)
+                    let mut changes = match &duplicate {
+                        Some((src, dst)) => storage.duplicate_logins(src, dst, login.is_none())?,
+                        None => Vec::new(),
+                    };
+                    if let Some(login) = login {
+                        changes.push((dest, login));
+                    }
+                    LoginRollback::apply(&storage, changes)
                 })
                 .await;
             match result {
@@ -385,7 +452,15 @@ impl RiftApp {
                 Ok(previous) => {
                     let committed = this
                         .update(cx, |app, cx| {
-                            let result = app.commit_form(identity);
+                            // The store may have changed while the keychain was open.
+                            let result = if expected_copy.as_ref().is_some_and(|expected| {
+                                app.pending_profile().as_ref().ok() != Some(expected)
+                            }) {
+                                app.draft.error = Some("连接已变更，请重新保存副本".into());
+                                false
+                            } else {
+                                app.commit_form(identity)
+                            };
                             cx.notify();
                             result
                         })
@@ -394,12 +469,7 @@ impl RiftApp {
                         // A failed TOML write must not replace an existing password.
                         let restored = cx
                             .background_executor()
-                            .spawn(async move {
-                                match previous {
-                                    Some(old) => vault.save_login(&dest, &old),
-                                    None => vault.forget(&dest),
-                                }
-                            })
+                            .spawn(async move { previous.restore(&vault) })
                             .await;
                         let _ = this.update(cx, |app, cx| {
                             app.host_form.saving = false;
@@ -640,9 +710,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn right_click_duplicates_settings_only_on_save_and_leaves_original_login_private(
-        cx: &mut TestAppContext,
-    ) {
+    fn right_click_duplicates_independent_logins_only_on_save(cx: &mut TestAppContext) {
         let mut store = ProfileStore::new_in_memory();
         store.create_group("研发").unwrap();
         let mut src = parse_quick_uri("ssh://dev@build.example:2222").unwrap();
@@ -666,6 +734,9 @@ mod tests {
             app.vault
                 .set_password(&LoginKey::ssh_password(&src).unwrap(), "private fixture")
                 .unwrap();
+            app.vault
+                .set_password(&LoginKey::ssh_passphrase(&src).unwrap(), "key fixture")
+                .unwrap();
             app
         });
         cx.simulate_resize(size(px(1190.), px(780.)));
@@ -681,8 +752,13 @@ mod tests {
         assert!(view.read_with(cx, |app, _| app.draft.name == "构建机 副本"
             && !app.is_editing_profile()
             && app.tabs.is_empty()));
+        let pending = view.read_with(cx, |app, _| {
+            assert!(app.host_form.copy_credentials && app.host_form.secret.is_empty());
+            app.pending_profile().unwrap()
+        });
         click(cx, "modal-cancel");
         assert_eq!(view.read_with(cx, |app, _| app.store.profiles().len()), 1);
+        assert!(!view.read_with(cx, |app, _| app.vault.contains_profile(&pending).unwrap()));
         click(cx, "library-list");
         right_click(cx, "open-builder");
         click(cx, "duplicate-builder");
@@ -697,7 +773,26 @@ mod tests {
             assert_eq!(copy.notes, src.notes);
             assert_eq!(copy.group, src.group);
             assert!(app.vault.contains_profile(&src).unwrap());
+            let password = LoginKey::ssh_password(copy).unwrap();
+            let key = LoginKey::ssh_passphrase(copy).unwrap();
+            assert_eq!(
+                &**app.vault.read_password(&password).unwrap().unwrap(),
+                "private fixture"
+            );
+            assert_eq!(
+                &**app.vault.read_password(&key).unwrap().unwrap(),
+                "key fixture"
+            );
+            app.vault.forget_profile(copy).unwrap();
             assert!(!app.vault.contains_profile(copy).unwrap());
+            assert_eq!(
+                &**app
+                    .vault
+                    .read_password(&LoginKey::ssh_password(&src).unwrap())
+                    .unwrap()
+                    .unwrap(),
+                "private fixture"
+            );
         });
         click(cx, "profile-more-builder");
         click(cx, "duplicate-builder");
@@ -712,7 +807,170 @@ mod tests {
             view.read_with(cx, |app, _| app.store.profiles()[2].endpoint_summary()),
             "ssh://ops@release.test:9922"
         );
-        assert!(view.read_with(cx, |app, _| app.tabs.is_empty()));
+        view.read_with(cx, |app, _| {
+            assert!(app.tabs.is_empty());
+            let new_host = &app.store.profiles()[2];
+            assert_eq!(
+                &**app
+                    .vault
+                    .read_password(&LoginKey::ssh_password(new_host).unwrap())
+                    .unwrap()
+                    .unwrap(),
+                "private fixture"
+            );
+        });
+        right_click(cx, "open-builder");
+        click(cx, "duplicate-builder");
+        click(cx, "copy-credentials");
+        click(cx, "modal-save");
+        view.read_with(cx, |app, _| {
+            assert!(
+                !app.vault
+                    .contains_profile(&app.store.profiles()[3])
+                    .unwrap()
+            )
+        });
+        right_click(cx, "open-builder");
+        click(cx, "duplicate-builder");
+        click(cx, "modal-ssh-password");
+        cx.simulate_input("replacement");
+        click(cx, "modal-save");
+        view.read_with(cx, |app, _| {
+            let copy = &app.store.profiles()[4];
+            assert_eq!(
+                &**app
+                    .vault
+                    .read_password(&LoginKey::ssh_password(copy).unwrap())
+                    .unwrap()
+                    .unwrap(),
+                "replacement"
+            );
+            assert_eq!(
+                &**app
+                    .vault
+                    .read_password(&LoginKey::ssh_passphrase(copy).unwrap())
+                    .unwrap()
+                    .unwrap(),
+                "key fixture"
+            );
+            assert_eq!(
+                &**app
+                    .vault
+                    .read_password(&LoginKey::ssh_password(&src).unwrap())
+                    .unwrap()
+                    .unwrap(),
+                "private fixture"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn duplicate_storage_logins_never_reach_the_form_or_profile_file(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("connections.toml");
+        let mut store = ProfileStore::new_in_memory();
+        for (id, uri) in [
+            ("bucket", "s3://demo/dir?endpoint=https://s3.example.net"),
+            ("share", "smb://dev@files.example.net/docs"),
+            ("files", "sftp://dev@files.example.net/src"),
+        ] {
+            let mut profile = parse_quick_uri(uri).unwrap();
+            profile.id = id.into();
+            store.add(profile).unwrap();
+        }
+        store.save_to_path(&path).unwrap();
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            RiftApp::new(ProfileStore::load_from_path(&path).unwrap(), cx)
+        });
+        for id in ["bucket", "share", "files"] {
+            let dest = view.update(cx, |app, cx| {
+                let key = LoginKey::for_profile(app.store.get(id).unwrap()).unwrap();
+                let login = if id == "bucket" {
+                    StoredLogin::new("fixture-id", "fixture-password", "fixture-token")
+                } else {
+                    StoredLogin::new("", "fixture-password", "")
+                }
+                .unwrap();
+                app.vault.save_login(&key, &login).unwrap();
+                app.duplicate_profile(id);
+                assert!(
+                    app.host_form.secret.is_empty()
+                        && app.host_form.access_id.is_empty()
+                        && app.host_form.token.is_empty()
+                );
+                let dest = app.pending_profile().unwrap();
+                app.submit_profile(cx);
+                dest
+            });
+            cx.run_until_parked();
+            view.read_with(cx, |app, _| {
+                assert!(!app.show_new_profile_modal, "{:?}", app.draft.error);
+                assert_eq!(app.store.get(&dest.id), Some(&dest));
+                let login = app
+                    .vault
+                    .load(&LoginKey::for_profile(&dest).unwrap())
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(login.password, "fixture-password");
+                if id == "bucket" {
+                    assert_eq!(login.username, "fixture-id");
+                    assert_eq!(login.token, "fixture-token");
+                }
+            });
+        }
+        assert!(!fs::read_to_string(path).unwrap().contains("fixture-"));
+    }
+
+    #[gpui::test]
+    fn failed_duplicate_restores_both_ssh_slots(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("connections.toml");
+        let mut store = ProfileStore::load_or_default(&path).unwrap();
+        let mut src = parse_quick_uri("ssh://dev@build.example").unwrap();
+        if let ConnectionConfig::Ssh(config) = &mut src.config {
+            config.auth = rift_core::SshAuth::PrivateKey {
+                key_path: "/tmp/fixture".into(),
+                has_passphrase: true,
+            };
+        }
+        store.add(src.clone()).unwrap();
+        fs::create_dir(&path).unwrap();
+        let (view, cx) = cx.add_window_view(|_, cx| RiftApp::new(store, cx));
+        let copy = view.update(cx, |app, cx| {
+            app.vault
+                .set_password(&LoginKey::ssh_password(&src).unwrap(), "pw")
+                .unwrap();
+            app.vault
+                .set_password(&LoginKey::ssh_passphrase(&src).unwrap(), "key")
+                .unwrap();
+            app.duplicate_profile(&src.id);
+            let copy = app.pending_profile().unwrap();
+            app.vault
+                .set_password(&LoginKey::ssh_password(&copy).unwrap(), "old")
+                .unwrap();
+            app.submit_profile(cx);
+            copy
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(!app.host_form.saving && app.draft.error.is_some());
+            assert!(app.store.get(&copy.id).is_none());
+            assert_eq!(
+                &**app
+                    .vault
+                    .read_password(&LoginKey::ssh_password(&copy).unwrap())
+                    .unwrap()
+                    .unwrap(),
+                "old"
+            );
+            assert!(
+                app.vault
+                    .read_password(&LoginKey::ssh_passphrase(&copy).unwrap())
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(app.vault.contains_profile(&src).unwrap());
+        });
     }
 
     #[gpui::test]

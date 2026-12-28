@@ -238,6 +238,8 @@ impl RiftApp {
         let selected = self.host_form.selected.is_some();
         let placeholder = if selected {
             "使用通用凭据"
+        } else if self.host_form.copy_credentials {
+            "留空沿用原凭据"
         } else if unchanged {
             "留空不修改"
         } else if identity.is_some() {
@@ -399,6 +401,8 @@ impl RiftApp {
             .is_some_and(|s| s.has_password)
         {
             "使用通用凭据"
+        } else if self.host_form.copy_credentials && self.host_form.selected.is_none() {
+            "留空沿用原密码"
         } else if self.has_saved_login()
             || self
                 .host_form

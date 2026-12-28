@@ -206,6 +206,58 @@ impl CredentialVault {
         }
     }
 
+    /// Read only the slots relevant to an explicitly requested duplicate. Nothing
+    /// is written here, and secrets never pass through the editable draft.
+    pub fn duplicate_logins(
+        &self,
+        source: &ConnectionProfile,
+        dest: &ConnectionProfile,
+        copy_primary: bool,
+    ) -> Result<Vec<(LoginKey, StoredLogin)>, String> {
+        if source.kind() != dest.kind() || source.id == dest.id {
+            return Err("只能复制到同协议的新连接".into());
+        }
+        let mut result = Vec::new();
+        let mut copy = |from: Option<LoginKey>, to: Option<LoginKey>| -> Result<(), String> {
+            if let (Some(from), Some(to)) = (from, to)
+                && let Some(mut login) = self.stored_login(&from)?
+            {
+                // Older S3 profiles may keep just the access ID in the profile.
+                // Move it into the new vault entry rather than the new TOML.
+                if let ConnectionConfig::S3(cfg) = &source.config
+                    && login.0.username.is_empty()
+                    && let Some(id) = &cfg.access_key_id
+                {
+                    login.0.username.clone_from(id);
+                }
+                result.push((to, login));
+            }
+            Ok(())
+        };
+        match (&source.config, &dest.config) {
+            (ConnectionConfig::Ssh(a), ConnectionConfig::Ssh(b)) => {
+                if copy_primary {
+                    copy(LoginKey::ssh_password(source), LoginKey::ssh_password(dest))?;
+                }
+                if a.auth == b.auth {
+                    copy(
+                        LoginKey::ssh_passphrase(source),
+                        LoginKey::ssh_passphrase(dest),
+                    )?;
+                }
+            }
+            // Legacy SFTP has a single slot for a password OR a key passphrase.
+            (ConnectionConfig::Sftp(a), ConnectionConfig::Sftp(b))
+                if a.auth != b.auth
+                    && (matches!(a.auth, SshAuth::PrivateKey { .. })
+                        || matches!(b.auth, SshAuth::PrivateKey { .. })) => {}
+            (ConnectionConfig::Smb(_), ConnectionConfig::Smb(b)) if b.username.is_none() => {}
+            _ if copy_primary => copy(LoginKey::for_profile(source), LoginKey::for_profile(dest))?,
+            _ => {}
+        }
+        Ok(result)
+    }
+
     /// Password-only operations for the SSH editor, without exposing saved
     /// secrets to the text controls or the serializable form.
     pub fn read_password(&self, key: &LoginKey) -> Result<Option<Zeroizing<String>>, String> {
@@ -382,6 +434,48 @@ mod os {
 mod tests {
     use super::*;
     use rift_core::parse_quick_uri;
+    #[test]
+    fn duplicating_with_a_different_private_key_never_reuses_its_passphrase() {
+        let vault = CredentialVault::in_memory();
+        for uri in ["ssh://dev@build.example", "sftp://dev@build.example/files"] {
+            let mut original = parse_quick_uri(uri).unwrap();
+            let change_key = |profile: &mut ConnectionProfile, path: &str| {
+                let auth = match &mut profile.config {
+                    ConnectionConfig::Ssh(c) => &mut c.auth,
+                    ConnectionConfig::Sftp(c) => &mut c.auth,
+                    _ => unreachable!(),
+                };
+                *auth = SshAuth::PrivateKey {
+                    key_path: path.into(),
+                    has_passphrase: true,
+                };
+            };
+            change_key(&mut original, "first");
+            let slot = LoginKey::ssh_passphrase(&original)
+                .or_else(|| LoginKey::for_profile(&original))
+                .unwrap();
+            vault.set_password(&slot, "for first key").unwrap();
+            let mut copy = original.clone();
+            copy.id.push_str("-copy");
+            assert_eq!(
+                vault
+                    .duplicate_logins(&original, &copy, true)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            change_key(&mut copy, "second");
+            assert!(
+                vault
+                    .duplicate_logins(&original, &copy, true)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(!vault.contains_profile(&copy).unwrap());
+            assert!(vault.duplicate_logins(&original, &original, true).is_err());
+        }
+    }
+
     #[test]
     fn scoped_credentials_do_not_follow_endpoint_changes_or_serialize_trust() {
         let vault = CredentialVault::in_memory();

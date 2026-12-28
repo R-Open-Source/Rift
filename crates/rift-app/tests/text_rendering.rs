@@ -1836,6 +1836,11 @@ fn capture_live_ssh(cx: &mut HeadlessAppContext, fixture: &fixtures::Fixture) {
     let review_tabs = std::env::var_os("RIFT_CAPTURE_TABS").is_some();
     settings.settings_mut().connection_list_view = review_tabs;
     let first = if review_tabs {
+        std::fs::write(
+            fixture.base.join("a.os-release"),
+            "ID=cachyos\nID_LIKE=arch\n",
+        )
+        .unwrap();
         "ops@production-gateway.example"
     } else {
         "开发服务器"

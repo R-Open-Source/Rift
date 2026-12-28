@@ -738,6 +738,9 @@ fn ssh_system_icon_is_learned_once_per_login_and_cached_for_the_library(cx: &mut
     use std::time::{Duration, Instant};
     let svc = fixtures::start(false);
     let prefs = svc.base.join("settings.toml");
+    let release = svc.base.join("a.os-release");
+    // Reproduce the generic Linux hint stored by versions before 0.2.2.
+    std::fs::write(&release, "ID=linux\n").unwrap();
     let mut store = ProfileStore::new_in_memory();
     store
         .add(ConnectionProfile::new(
@@ -783,16 +786,21 @@ fn ssh_system_icon_is_learned_once_per_login_and_cached_for_the_library(cx: &mut
             .count()
     };
     assert_eq!(count("a.logins"), 0);
-    assert!(cx.debug_bounds("host-system-ubuntu").is_none());
+    assert!(cx.debug_bounds("host-system-linux").is_none());
     click(cx, "open-machine");
     for n in 1..=2 {
         let deadline = Instant::now() + Duration::from_secs(10);
-        while count("a.os-checks") < n || cx.debug_bounds("host-system-ubuntu").is_none() {
+        let badge = if n == 1 {
+            "host-system-linux"
+        } else {
+            "host-system-arch"
+        };
+        while count("a.os-checks") < n || cx.debug_bounds(badge).is_none() {
             cx.executor().advance_clock(Duration::from_millis(120));
             cx.run_until_parked();
             assert!(
                 Instant::now() < deadline,
-                "waiting for login {n} and Ubuntu badge"
+                "waiting for login {n} and {badge}"
             );
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -805,10 +813,11 @@ fn ssh_system_icon_is_learned_once_per_login_and_cached_for_the_library(cx: &mut
                 unreachable!()
             };
             let screen = session.snapshot().lines.join("\n");
-            assert!(!screen.contains("uname") && !screen.contains("ID=ubuntu"));
+            assert!(!screen.contains("uname") && !screen.contains("ID="));
             assert_eq!(app.tabs().len(), n);
         });
         if n == 1 {
+            std::fs::write(&release, "ID=cachyos\nID_LIKE=arch\n").unwrap();
             let at = cx.debug_bounds("tab-select-1").unwrap().center();
             cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
             cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
@@ -824,9 +833,9 @@ fn ssh_system_icon_is_learned_once_per_login_and_cached_for_the_library(cx: &mut
     click(cx, "tab-close-2");
     assert_eq!(view.read_with(cx, |app, _| app.active_tab().unwrap().id), 1);
     click(cx, "tab-close-1");
-    assert!(cx.debug_bounds("host-system-ubuntu").is_some());
+    assert!(cx.debug_bounds("host-system-arch").is_some());
     click(cx, "library-list");
-    assert!(cx.debug_bounds("host-system-ubuntu").is_some());
+    assert!(cx.debug_bounds("host-system-arch").is_some());
     assert_eq!(count("a.logins"), 2);
     let saved = SettingsStore::load_from_path(&prefs).unwrap();
     assert_eq!(
@@ -836,7 +845,7 @@ fn ssh_system_icon_is_learned_once_per_login_and_cached_for_the_library(cx: &mut
             .values()
             .next()
             .map(String::as_str),
-        Some("ubuntu")
+        Some("arch")
     );
     let raw = std::fs::read_to_string(&prefs).unwrap();
     assert!(!raw.contains("127.0.0.1") && !raw.contains("fixture"));

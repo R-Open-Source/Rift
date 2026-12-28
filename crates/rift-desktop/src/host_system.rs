@@ -49,7 +49,10 @@ impl HostSystem {
             "centos" => Self::CentOs,
             "rocky" => Self::Rocky,
             "alpine" => Self::Alpine,
-            "arch" => Self::Arch,
+            // Some Arch derivatives, including older CachyOS releases, omit ID_LIKE.
+            "arch" | "archlinux" | "cachyos" | "manjaro" | "endeavouros" | "garuda" | "artix" => {
+                Self::Arch
+            }
             "suse" | "sles" | "opensuse" | "opensuse-leap" | "opensuse-tumbleweed" => Self::Suse,
             "bsd" | "freebsd" | "openbsd" | "netbsd" | "dragonfly" => Self::Bsd,
             _ => return None,
@@ -80,6 +83,15 @@ impl HostSystem {
                 Some(Self::Debian)
             } else if line.starts_with("Welcome to Alpine Linux") {
                 Some(Self::Alpine)
+            } else if line == "Welcome to CachyOS"
+                || ["Arch Linux", "CachyOS Linux"].iter().any(|name| {
+                    let greeting = line.strip_prefix("Welcome to ").unwrap_or(line);
+                    greeting
+                        .strip_prefix(name)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+                })
+            {
+                Some(Self::Arch)
             } else if line.starts_with("FreeBSD ") {
                 Some(Self::Bsd)
             } else if line.starts_with("Linux ") && line.contains(" GNU/Linux") {
@@ -93,16 +105,46 @@ impl HostSystem {
 
 #[cfg(any(unix, test))]
 fn linux(text: &str) -> HostSystem {
-    let id = text
+    // Keep the most specific known icon. ID_LIKE lists the closest family first.
+    fn distro(id: &str) -> Option<HostSystem> {
+        match HostSystem::from_id(&id.to_ascii_lowercase())? {
+            HostSystem::Linux | HostSystem::Mac | HostSystem::Windows | HostSystem::Bsd => None,
+            distro => Some(distro),
+        }
+    }
+
+    distro(release_ids(text, "ID="))
+        .or_else(|| {
+            release_ids(text, "ID_LIKE=")
+                .split_ascii_whitespace()
+                .find_map(distro)
+        })
+        .unwrap_or(HostSystem::Linux)
+}
+
+// Read literal os-release identifiers only, including a quoted list of parents.
+// Later definitions override earlier ones. Never evaluate shell expressions.
+#[cfg(any(unix, test))]
+fn release_ids<'a>(text: &'a str, prefix: &str) -> &'a str {
+    let Some(value) = text
         .lines()
-        .find_map(|line| line.trim_start().strip_prefix("ID="));
-    // Parse plain data only. Do not source os-release or evaluate shell syntax.
-    match id
-        .map(|s| s.trim().trim_matches(['\'', '"']))
-        .and_then(HostSystem::from_id)
+        .rev()
+        .find_map(|line| line.trim_start().strip_prefix(prefix))
+    else {
+        return "";
+    };
+    let value = value.trim();
+    let ids = ['"', '\'']
+        .into_iter()
+        .find_map(|q| value.strip_prefix(q)?.strip_suffix(q))
+        .unwrap_or(value);
+    if ids
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b' ' | b'\t'))
     {
-        None | Some(HostSystem::Mac | HostSystem::Windows | HostSystem::Bsd) => HostSystem::Linux,
-        Some(distro) => distro,
+        ids
+    } else {
+        ""
     }
 }
 
@@ -181,11 +223,86 @@ mod tests {
     use super::*;
 
     #[test]
+    fn arch_family_uses_exact_ids_and_ordered_parent_ids() {
+        for release in [
+            "NAME=\"CachyOS Linux\"\nID=cachyos\nID_LIKE=arch\nLOGO=cachyos",
+            "ID=cachyos",
+            "ID='arch'",
+            "ID=archlinux",
+            "ID=manjaro\nID_LIKE=arch",
+            "ID_LIKE=\"unknown arch linux\"\r\nID=new-distro\r\n",
+            "ID_LIKE='arch\tdebian'",
+            "ID=unknown\nID_LIKE=archlinux",
+        ] {
+            assert_eq!(linux(release), HostSystem::Arch, "{release}");
+            assert_eq!(
+                system_reply(&format!("Linux\n{release}")),
+                Some(HostSystem::Arch)
+            );
+        }
+        assert_eq!(HostSystem::from_id("cachyos"), Some(HostSystem::Arch));
+    }
+
+    #[test]
+    fn distro_precedence_avoids_false_matches() {
+        for (release, expected) in [
+            ("ID_LIKE=arch\nID=ubuntu", HostSystem::Ubuntu),
+            ("ID=rocky\nID_LIKE=\"rhel fedora\"", HostSystem::Rocky),
+            ("ID=unknown\nID_LIKE=\"rhel fedora\"", HostSystem::RedHat),
+            ("ID=ubuntu\nID=debian\nID_LIKE=arch", HostSystem::Debian),
+            (
+                "ID=linux\nID_LIKE=\"unsupported debian\"",
+                HostSystem::Debian,
+            ),
+            (
+                "ID=unknown\nID_LIKE=\"windows bsd darwin\"",
+                HostSystem::Linux,
+            ),
+            (
+                "# ID_LIKE=arch\nVARIANT_ID=cachyos\nNAME=Arch",
+                HostSystem::Linux,
+            ),
+            (
+                "ID=notarch\nID_LIKE=\"archived anarchic\"",
+                HostSystem::Linux,
+            ),
+            ("ID=unknown\nID_LIKE=$(echo arch )", HostSystem::Linux),
+            ("ID=cachyos-user\nID_LIKE=\"arch", HostSystem::Linux),
+        ] {
+            assert_eq!(linux(release), expected, "{release}");
+        }
+    }
+
+    #[test]
+    fn recognises_arch_login_greetings_but_not_prompt_names() {
+        for line in [
+            "Welcome to CachyOS",
+            "CachyOS Linux x86_64",
+            "Welcome to Arch Linux",
+            "Arch Linux 6.16.0-arch1-1 (tty1)",
+        ] {
+            assert_eq!(
+                HostSystem::login_banner(line),
+                Some(HostSystem::Arch),
+                "{line}"
+            );
+        }
+        for line in [
+            "user@cachyos:~$",
+            "CachyOS:~ #",
+            "Welcome to CachyOS-lab",
+            "my Arch Linux",
+        ] {
+            assert_eq!(HostSystem::login_banner(line), None, "{line}");
+        }
+    }
+
+    #[test]
     fn recognises_kernel_and_literal_release_id_only() {
         for (raw, expected) in [
             ("Linux\nID=\"ubuntu\"\nID_LIKE=debian", HostSystem::Ubuntu),
             ("motd\r\nLinux\r\nID='debian'\r\n", HostSystem::Debian),
-            ("Linux\nID=other\nID_LIKE=debian\n", HostSystem::Linux),
+            ("Linux\nID=other\nID_LIKE=debian\n", HostSystem::Debian),
             ("Linux\nID=macos\n", HostSystem::Linux),
             ("Linux\nID=$(echo ubuntu)", HostSystem::Linux),
             ("Darwin\n", HostSystem::Mac),

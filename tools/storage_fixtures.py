@@ -204,7 +204,11 @@ async def run(base):
             if process.command == "uname -s && cat /etc/os-release || ver":
                 with (base / f"{name}.os-checks").open("a") as log:
                     log.write("os\n")
-                process.stdout.write("Linux\nID=ubuntu\nID_LIKE=debian\n" if name == "a" else "Darwin\n")
+                release = base / f"{name}.os-release"
+                if release.is_file():
+                    process.stdout.write("Linux\n" + release.read_text())
+                else:
+                    process.stdout.write("Linux\nID=ubuntu\nID_LIKE=debian\n" if name == "a" else "Darwin\n")
                 process.exit(0)
                 return
             if process.command is None:

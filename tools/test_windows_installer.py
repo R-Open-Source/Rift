@@ -38,6 +38,22 @@ class WindowsInstallerTests(unittest.TestCase):
         for name, license_file in bundle.LICENSES.items():
             self.assertEqual((self.payload / "Licenses" / name).read_bytes(), license_file.read_bytes())
 
+    def test_language_is_staged_in_the_installer_workdir(self):
+        entry = "LanguageName=简体中文\n".encode()
+        with patch.object(win, "urlopen") as request, patch.object(
+                win, "LANGUAGE_SHA256", hashlib.sha256(entry).hexdigest()):
+            request.return_value.__enter__.return_value.read.return_value = entry
+            win.stage_language(self.build)
+        self.assertEqual((self.build / "ChineseSimplified.isl").read_bytes(), b"\xef\xbb\xbf" + entry)
+        self.assertIn(r'{#Payload}\ChineseSimplified.isl', (bundle.ROOT / "tools/windows.iss").read_text())
+
+    def test_language_digest_mismatch_never_reaches_compiler(self):
+        with patch.object(win, "urlopen") as request:
+            request.return_value.__enter__.return_value.read.return_value = b"not a language file"
+            with self.assertRaisesRegex(ValueError, "中文语言文件校验失败"):
+                win.stage_language(self.build)
+        self.assertFalse((self.build / "ChineseSimplified.isl").exists())
+
     def test_bad_digest_never_reaches_installer(self):
         with self.archive.open("ab") as stream:
             stream.write(b"corrupt")

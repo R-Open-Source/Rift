@@ -305,7 +305,7 @@ macOS 本地开发版会在「终端设置」的版本号旁显示当前运行�
 python3 tools/bundle.py --release --update-asset
 ```
 
-Windows x64 构建机安装带简体中文语言文件的 Inno Setup 6.5 或更新版本后，继续运行 `python -m tools.windows_installer` 即可用同一个 ZIP 生成安装向导，一并上传到 Release。
+Windows x64 构建机安装 Inno Setup 6.5 或更新版本后，运行 `python -m tools.windows_installer` 即可用同一个 ZIP 生成安装向导。构建脚本从 Inno Setup 源码仓库下载固定版本的简体中文语言文件并校验 SHA-256，用户安装时无需联网。
 
 `target/release/updates/` 下会生成对应平台的更新包和清单，例如 `rift-macos-aarch64.zip` 和 `rift-macos-aarch64.json`。在 GitHub 创建与工作区版本一致的 `vX.Y.Z` 正式 Release，保持文件名不变，同时附上各平台的 ZIP 和 JSON。先准备好所有文件再发布。该命令只生成文件，不上传或发布。正式分发包不读取本地开发更新。默认 macOS 包只有本地临时签名，需要对外分发时还要完成开发者签名和公证，并以最终包生成清单。
 

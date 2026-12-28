@@ -7,11 +7,12 @@ use std::sync::Weak;
 pub(super) struct Observation {
     link: Weak<SshLink>,
     system: Option<HostSystem>,
+    pub(super) initial_rtt: Option<Duration>,
 }
 
 // Keep local display hints out of connection exports. A rename preserves a
 // hint, while changing the account, host, port or route invalidates it.
-fn destination(profile: &ConnectionProfile) -> Option<String> {
+pub(super) fn destination(profile: &ConnectionProfile) -> Option<String> {
     let ConnectionConfig::Ssh(ssh) = &profile.config else {
         return None;
     };
@@ -60,6 +61,23 @@ impl RiftApp {
         Icon::protocol(tab.protocol())
     }
 
+    pub(in crate::app) fn prune_system_hints(&mut self) -> bool {
+        let settings = self.settings.settings_mut();
+        if settings.ssh_systems.is_empty() && settings.ssh_hardware.is_empty() {
+            return false;
+        }
+        let active = self
+            .store
+            .profiles()
+            .iter()
+            .filter_map(destination)
+            .collect::<std::collections::BTreeSet<_>>();
+        let before = settings.ssh_systems.len() + settings.ssh_hardware.len();
+        settings.ssh_systems.retain(|k, _| active.contains(k));
+        settings.ssh_hardware.retain(|k, _| active.contains(k));
+        before != settings.ssh_systems.len() + settings.ssh_hardware.len()
+    }
+
     pub(super) fn observe_terminal_systems(&mut self, cx: &mut Context<Self>) {
         self.ui
             .systems
@@ -90,16 +108,17 @@ impl RiftApp {
                 Observation {
                     link: token.clone(),
                     system: None,
+                    initial_rtt: None,
                 },
             );
             cx.spawn(async move |this, cx| {
                 #[cfg(unix)]
                 let detected = cx
                     .background_executor()
-                    .spawn(async move { rift_desktop::host_system::from_ssh_master(&socket) })
+                    .spawn(async move { rift_desktop::host_hardware::from_ssh_master(&socket) })
                     .await;
                 #[cfg(not(unix))]
-                let detected: Option<HostSystem> = None;
+                let detected: Option<rift_desktop::host_hardware::Identification> = None;
                 // Windows OpenSSH has no control socket. Shell-only servers
                 // may also reject exec. Inspect only the initial login banner.
                 let attempts = if cfg!(unix) { 1 } else { 60 };
@@ -124,7 +143,7 @@ impl RiftApp {
                         if !token.ptr_eq(&Arc::downgrade(current)) || !session.is_alive() {
                             return true;
                         }
-                        let Some(system) = detected.or_else(|| {
+                        let Some(system) = detected.as_ref().and_then(|d| d.system).or_else(|| {
                             HostSystem::login_banner(&session.read_text(Some(24)).ok()?)
                         }) else {
                             return false;
@@ -133,30 +152,33 @@ impl RiftApp {
                             return true;
                         };
                         seen.system = Some(system);
+                        seen.initial_rtt = detected.as_ref().and_then(|d| d.initial_rtt);
                         if let Some(profile) = &tab.source_profile
                             && app
                                 .store
                                 .get(&profile.id)
                                 .is_some_and(|p| p.config == profile.config)
                             && let Some(key) = destination(profile)
-                            && app
-                                .settings
-                                .settings()
-                                .ssh_systems
-                                .get(&key)
-                                .map(String::as_str)
-                                != Some(system.id())
                         {
-                            let valid: std::collections::BTreeSet<_> = app
-                                .store
-                                .profiles()
-                                .iter()
-                                .filter_map(destination)
-                                .collect();
-                            let cached = &mut app.settings.settings_mut().ssh_systems;
-                            cached.retain(|k, _| valid.contains(k));
-                            cached.insert(key, system.id().to_owned());
-                            app.persist_settings();
+                            let settings = app.settings.settings_mut();
+                            let mut changed = settings.ssh_systems.get(&key).map(String::as_str)
+                                != Some(system.id());
+                            if changed {
+                                settings
+                                    .ssh_systems
+                                    .insert(key.clone(), system.id().to_owned());
+                                settings.ssh_hardware.remove(&key);
+                            }
+                            if let Some(result) = &detected
+                                && result.hardware != rift_core::HostHardware::default()
+                                && settings.ssh_hardware.get(&key) != Some(&result.hardware)
+                            {
+                                settings.ssh_hardware.insert(key, result.hardware.clone());
+                                changed = true;
+                            }
+                            if changed {
+                                app.persist_settings();
+                            }
                         }
                         cx.notify();
                         true

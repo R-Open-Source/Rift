@@ -149,7 +149,7 @@ fn release_ids<'a>(text: &'a str, prefix: &str) -> &'a str {
 }
 
 #[cfg(any(unix, test))]
-fn system_reply(text: &str) -> Option<HostSystem> {
+pub(crate) fn system_reply(text: &str) -> Option<HostSystem> {
     for line in text.lines().map(str::trim) {
         match line {
             "Linux" => return Some(linux(text)),
@@ -191,37 +191,7 @@ pub(crate) fn master_command(socket: &std::path::Path) -> std::process::Command 
 
 #[cfg(unix)]
 pub fn from_ssh_master(socket: &std::path::Path) -> Option<HostSystem> {
-    use std::{
-        io::Read,
-        process::Stdio,
-        time::{Duration, Instant},
-    };
-    let mut child = master_command(socket)
-        .arg("uname -s && cat /etc/os-release || ver")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()
-        .ok()?;
-    let deadline = Instant::now() + Duration::from_secs(4);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(35)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
-    let mut buffer = Vec::new();
-    child
-        .stdout
-        .take()?
-        .take(8192)
-        .read_to_end(&mut buffer)
-        .ok()?;
-    system_reply(&String::from_utf8_lossy(&buffer))
+    crate::host_hardware::from_ssh_master(socket)?.system
 }
 
 #[cfg(test)]

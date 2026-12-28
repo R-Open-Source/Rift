@@ -590,6 +590,9 @@ impl RiftApp {
                         if let Some(old) = retired {
                             self.management.cleanup.push(old);
                         }
+                        if self.prune_system_hints() {
+                            self.persist_settings();
+                        }
                         self.profile_saved(&updated);
                         self.draft.error = None;
                         self.close_new_profile_modal();
@@ -625,7 +628,8 @@ impl RiftApp {
                 let prefs = self.settings.settings_mut();
                 let n = prefs.recent_profiles.len();
                 prefs.recent_profiles.retain(|saved| saved != id);
-                if prefs.pinned_profiles.remove(id) || n != prefs.recent_profiles.len() {
+                let changed = prefs.pinned_profiles.remove(id) || n != prefs.recent_profiles.len();
+                if self.prune_system_hints() || changed {
                     self.persist_settings();
                 }
                 self.reset_library_cursor();

@@ -7,8 +7,8 @@ use gpui::{
 };
 pub(super) mod glass;
 mod groups;
+mod hardware;
 mod library;
-mod metrics;
 pub(super) mod motion;
 mod picker;
 mod systems;
@@ -29,7 +29,7 @@ pub(super) struct Workspace {
     blurred: Option<bool>,
     activation: Option<gpui::Subscription>,
     library: library::Library,
-    meters: metrics::Meters,
+    local_hardware: Option<rift_core::HostHardware>,
     pub(super) groups: groups::Groups,
     picker: picker::Picker,
     systems: std::collections::HashMap<u64, systems::Observation>,
@@ -638,6 +638,7 @@ impl RiftApp {
         }
         self.process_ssh_events(cx);
         self.observe_terminal_systems(cx);
+        self.ensure_local_hardware(cx);
         self.sync_terminal_send(cx);
         self.sync_management(cx);
         let mods = window.modifiers();
@@ -738,7 +739,6 @@ impl RiftApp {
             },
             None => self.render_connection_center(available, p, cx),
         };
-        self.ui.meters.sync(cx);
         let terminal = matches!(
             self.active_tab().map(|tab| &tab.kind),
             Some(TabKind::LocalTerminal { .. })

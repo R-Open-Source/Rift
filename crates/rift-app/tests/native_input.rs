@@ -830,45 +830,41 @@ fn ssh_system_icon_is_learned_once_per_login_and_cached_for_the_library(cx: &mut
         let b = app.tabs()[1].ssh_socket().unwrap();
         assert_ne!(a, b);
     });
-    assert_eq!(count("a.stats-open"), 0, "no polling while in the terminal");
+    assert_eq!(
+        count("a.hardware-checks"),
+        2,
+        "once per login, together with os-release"
+    );
     click(cx, "show-connections");
-    assert_eq!(count("a.stats-open"), 0, "no polling in card view");
     click(cx, "library-list");
-    let wait_for_reading = |cx: &mut gpui::VisualTestContext, id: &'static str| {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while cx.debug_bounds(id).is_none() {
-            cx.executor().advance_clock(Duration::from_millis(100));
-            cx.run_until_parked();
-            assert!(Instant::now() < deadline, "missing {id}");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    };
-    wait_for_reading(cx, "host-cpu-machine-37%");
     for id in [
-        "host-gpu-machine-68%",
-        "host-memory-machine-52%",
-        "host-disk-machine-84%",
+        "host-cpu-machine-AMD EPYC 7763",
+        "host-gpu-machine-RTX 4090 ×2",
+        "host-memory-machine-128 GB · DDR4",
+        "host-disk-machine-Samsung 990 PRO · 2 TB",
         "host-latency-machine",
     ] {
         assert!(cx.debug_bounds(id).is_some(), "missing {id}");
     }
-    cx.executor().advance_clock(Duration::from_secs(6));
-    cx.run_until_parked();
-    wait_for_reading(cx, "host-cpu-machine-42%");
+    click(cx, "library-protocol-ssh");
+    assert!(cx.debug_bounds("host-cpu-machine").is_none());
+    click(cx, "library-protocol-ssh");
+    assert!(cx.debug_bounds("host-cpu-machine-AMD EPYC 7763").is_some());
+    for _ in 0..3 {
+        cx.executor().advance_clock(Duration::from_secs(30));
+        cx.run_until_parked();
+        click(cx, "library-grid");
+        click(cx, "library-list");
+    }
+    assert_eq!(count("a.os-checks"), 2);
     assert_eq!(
-        count("a.stats-open"),
-        1,
-        "one monitor even with duplicate tabs"
+        count("a.hardware-checks"),
+        2,
+        "view changes and time never reprobe a host"
     );
     assert_eq!(count("a.logins"), 2);
     assert_eq!(count("a.shells"), 2);
     click(cx, "library-grid");
-    let end = Instant::now() + Duration::from_secs(4);
-    while count("a.stats-close") == 0 {
-        cx.run_until_parked();
-        assert!(Instant::now() < end, "monitor survived switching to cards");
-        std::thread::sleep(Duration::from_millis(20));
-    }
     click(cx, "tab-select-2");
     view.read_with(cx, |app, _| {
         let TabKind::LocalTerminal { session, .. } = &app.active_tab().unwrap().kind else {
@@ -876,7 +872,11 @@ fn ssh_system_icon_is_learned_once_per_login_and_cached_for_the_library(cx: &mut
         };
         assert!(session.is_alive());
         let screen = session.snapshot().lines.join("\n");
-        assert!(!screen.contains("rift-host-stats") && !screen.contains("rift-pong"));
+        assert!(
+            !screen.contains("rift-host-info")
+                && !screen.contains("rift-hardware")
+                && !screen.contains("EPYC")
+        );
     });
     click(cx, "tab-close-2");
     assert_eq!(view.read_with(cx, |app, _| app.active_tab().unwrap().id), 1);
@@ -895,8 +895,20 @@ fn ssh_system_icon_is_learned_once_per_login_and_cached_for_the_library(cx: &mut
             .map(String::as_str),
         Some("arch")
     );
+    assert_eq!(saved.settings().ssh_hardware.len(), 1);
+    let details = saved.settings().ssh_hardware.values().next().unwrap();
+    assert_eq!(details.cpu, "AMD EPYC 7763 64-Core Processor");
+    assert_eq!(details.gpu, "NVIDIA GeForce RTX 4090 ×2");
+    assert!(cx.debug_bounds("host-cpu-machine-AMD EPYC 7763").is_some());
+    assert!(cx.debug_bounds("host-latency-machine").is_none());
+    assert_eq!(count("a.hardware-checks"), 2);
     let raw = std::fs::read_to_string(&prefs).unwrap();
     assert!(!raw.contains("127.0.0.1") && !raw.contains("fixture"));
+    assert!(!raw.contains("rtt") && !raw.contains("latency"));
+    view.update(cx, |app, _| app.delete_profile("machine"));
+    let after_delete = SettingsStore::load_from_path(&prefs).unwrap();
+    assert!(after_delete.settings().ssh_hardware.is_empty());
+    assert!(after_delete.settings().ssh_systems.is_empty());
 }
 
 #[cfg(unix)]

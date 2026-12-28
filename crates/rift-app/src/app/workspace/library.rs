@@ -88,7 +88,7 @@ impl Layout {
     }
 }
 
-fn element(name: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
+pub(super) fn element(name: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
     let name = name.into();
     div()
         .id(name.clone())
@@ -947,8 +947,8 @@ impl RiftApp {
         let hover = self
             .ssh_route_hint(profile)
             .or_else(|| if list { None } else { detail.clone() });
-        let meters = if list {
-            self.host_meters(profile, layout.width, p)
+        let specs = if list {
+            self.host_details(profile, layout.width, p)
         } else {
             None
         };
@@ -1082,7 +1082,7 @@ impl RiftApp {
                     .child(primary)
                     .child(caption),
             )
-            .when_some(meters, |s, meters| s.child(meters))
+            .when_some(specs, |s, specs| s.child(specs))
             .child(options);
         entry.into_any_element()
     }

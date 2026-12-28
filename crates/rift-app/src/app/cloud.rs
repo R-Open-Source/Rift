@@ -334,6 +334,9 @@ impl RiftApp {
                             return;
                         }
                         app.store = library;
+                        if app.prune_system_hints() {
+                            app.persist_settings();
+                        }
                         app.reset_library_cursor();
                         let message = if uploaded || changed != 0 {
                             format!("同步完成 · 版本 {revision} · 本机更新 {changed} 项")

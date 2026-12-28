@@ -518,6 +518,16 @@ impl LoginIdentity {
     }
 }
 
+/// Local display metadata. No credentials, serial numbers, usage or timing data.
+#[derive(Debug, Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HostHardware {
+    pub cpu: String,
+    pub gpu: String,
+    pub memory: String,
+    pub disk: String,
+}
+
 /// Application-wide user settings persisted alongside connection profiles (`settings.toml`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -554,6 +564,8 @@ pub struct AppSettings {
     /// Local display hints for authenticated SSH destinations, keyed by a route digest.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ssh_systems: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ssh_hardware: BTreeMap<String, HostHardware>,
     #[serde(default)]
     pub window_material: WindowMaterial,
     #[serde(default)]
@@ -644,6 +656,7 @@ impl Default for AppSettings {
             pinned_profiles: Default::default(),
             recent_profiles: Vec::new(),
             ssh_systems: BTreeMap::new(),
+            ssh_hardware: BTreeMap::new(),
             window_material: WindowMaterial::default(),
             terminal_control: crate::ControlAccess::Disabled,
             device_paired: false,

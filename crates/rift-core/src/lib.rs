@@ -10,6 +10,8 @@ mod error;
 mod forward;
 pub use forward::{ForwardKind, ForwardRule};
 mod protocol;
+mod search;
+pub use search::{ConnectionSearch, SearchRank};
 mod session;
 mod store;
 mod terminal;

@@ -7,6 +7,7 @@ use gpui::{
     PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextRun, UTF16Selection,
     UnderlineStyle, Window, canvas, div, fill, point, prelude::*, px, relative, size,
 };
+use rift_core::ShellSession;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::{FocusedTarget, KeyDownEvent, RiftApp, ThemePalette};
@@ -50,7 +51,7 @@ pub(super) fn field_label(target: FocusedTarget) -> Option<&'static str> {
 }
 
 impl FocusedTarget {
-    fn is_secret(self) -> bool {
+    pub(super) fn is_secret(self) -> bool {
         matches!(
             self,
             Self::AuthSecret
@@ -64,8 +65,17 @@ impl FocusedTarget {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum EditAction {
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+}
+
 #[derive(Default)]
 pub(super) struct TextEditor {
+    pub(super) menu: Option<Point<Pixels>>,
     target: FocusedTarget,
     source_tab: Option<u64>,
     content: String,
@@ -110,6 +120,7 @@ impl TextEditor {
 
     fn sync(&mut self, target: FocusedTarget, content: &str) {
         if self.target != target || self.content != content {
+            self.menu = None;
             if self.target != target {
                 if let Some((_, line, bounds, scroll)) =
                     self.fields.iter().find(|(field, _, _, _)| *field == target)
@@ -259,6 +270,33 @@ impl RiftApp {
         }
     }
 
+    pub(super) fn paste_terminal(&mut self, cx: &mut Context<Self>) {
+        let Some(crate::TabKind::LocalTerminal { session, .. }) =
+            self.active_tab().map(|t| &t.kind)
+        else {
+            return;
+        };
+        if !session.is_alive() || session.remote().is_some_and(|s| !s.status().writable) {
+            return;
+        }
+        if let Some(text) = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .filter(|s| !s.is_empty())
+        {
+            let text = if session.snapshot().bracketed_paste {
+                // Pasted bytes cannot close the bracketed region themselves.
+                format!("\x1b[200~{}\x1b[201~", text.replace(['\x1b', '\u{9b}'], ""))
+            } else {
+                text
+            };
+            if !self.write_terminal_input(text.as_bytes()) {
+                self.status_message.push_str("（剪贴板内容仍保留）");
+            }
+            cx.notify();
+        }
+    }
+
     pub(super) fn sync_text_editor(&mut self) {
         if self.focused_target == FocusedTarget::TerminalViewport {
             let source_tab = self.active_tab().map(|tab| tab.id);
@@ -292,6 +330,9 @@ impl RiftApp {
             }
             *value = text;
         }
+        if self.text_editor.marked.is_none() {
+            self.profile_field_edited(self.focused_target);
+        }
         if self.focused_target == FocusedTarget::ConnectionSearch && !self.showing_credentials() {
             self.reset_library_cursor();
         } else if self.focused_target == FocusedTarget::GroupQuery {
@@ -320,6 +361,77 @@ impl RiftApp {
         }
     }
 
+    pub(super) fn input_context_menu(
+        &mut self,
+        target: FocusedTarget,
+        event: &gpui::MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        if self.host_form.saving || cx.has_active_drag() {
+            return;
+        }
+        self.focused_target = target;
+        self.sync_text_editor();
+        let editor = &mut self.text_editor;
+        editor.selecting = false;
+        if editor.selection.is_empty() && editor.marked.is_none() {
+            editor.move_to(editor.index_at(event.position), false);
+        }
+        editor.menu = Some(event.position);
+        window.focus(&self.focus_handle, cx);
+        window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    pub(super) fn can_copy_input(&self) -> bool {
+        self.focused_target == self.text_editor.target
+            && !self.focused_target.is_secret()
+            && !self.text_editor.selection.is_empty()
+    }
+
+    pub(super) fn edit_action(
+        &mut self,
+        action: EditAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.text_editor.menu = None;
+        self.sync_text_editor();
+        let can_copy = self.can_copy_input();
+        let editor = &mut self.text_editor;
+        match action {
+            EditAction::SelectAll => editor.select_all(),
+            EditAction::Copy | EditAction::Cut if can_copy => {
+                cx.write_to_clipboard(ClipboardItem::new_string(
+                    editor.content[editor.selection.clone()].to_string(),
+                ));
+                if matches!(action, EditAction::Cut) {
+                    editor.replace(editor.selection.clone(), "");
+                    self.store_edited_text();
+                }
+            }
+            EditAction::Paste => {
+                if let Some(text) = cx
+                    .read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .filter(|s| !s.is_empty())
+                {
+                    let range = editor
+                        .marked
+                        .clone()
+                        .unwrap_or_else(|| editor.selection.clone());
+                    editor.replace(range, &text.replace(['\n', '\r'], " "));
+                    self.store_edited_text();
+                }
+            }
+            _ => {}
+        }
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
     pub(super) fn edit_text_key(
         &mut self,
         event: &KeyDownEvent,
@@ -330,27 +442,21 @@ impl RiftApp {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
         let shortcut = mods.platform || (mods.control && !cfg!(target_os = "macos"));
-        let editor = &mut self.text_editor;
-        match key {
-            "a" if shortcut => editor.select_all(),
-            "c" | "x" if shortcut && self.focused_target.is_secret() => {
+        if shortcut {
+            let action = match key {
+                "a" => Some(EditAction::SelectAll),
+                "c" => Some(EditAction::Copy),
+                "x" => Some(EditAction::Cut),
+                "v" => Some(EditAction::Paste),
+                _ => None,
+            };
+            if let Some(action) = action {
+                self.edit_action(action, window, cx);
                 return true;
             }
-            "c" | "x" if shortcut => {
-                if !editor.selection.is_empty() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(
-                        editor.content[editor.selection.clone()].to_string(),
-                    ));
-                    if key == "x" {
-                        editor.replace(editor.selection.clone(), "");
-                    }
-                }
-            }
-            "v" if shortcut => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    editor.replace(editor.selection.clone(), &text.replace(['\n', '\r'], " "));
-                }
-            }
+        }
+        let editor = &mut self.text_editor;
+        match key {
             "left" | "right" | "home" | "end" => {
                 let to = match key {
                     "home" => 0,
@@ -508,7 +614,9 @@ impl EntityInputHandler for RiftApp {
             self.text_editor.content.clear();
             self.text_editor.selection = 0..0;
         }
-        self.text_editor.marked = None;
+        if self.text_editor.marked.take().is_some() {
+            self.profile_field_edited(self.focused_target);
+        }
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
     }
@@ -533,6 +641,7 @@ impl EntityInputHandler for RiftApp {
                 self.text_editor.marked = Some(0..text.len());
             }
         } else if self.focused_string_mut().is_some() {
+            let committing = self.text_editor.marked.is_some();
             let range = range
                 .map(|r| self.text_editor.utf16_to_bytes(r))
                 .or_else(|| self.text_editor.marked.clone())
@@ -540,6 +649,10 @@ impl EntityInputHandler for RiftApp {
             self.text_editor
                 .replace(range, &text.replace(['\r', '\n'], " "));
             self.store_edited_text();
+            if committing {
+                // Committing a verbatim preedit has no content change to report.
+                self.profile_field_edited(self.focused_target);
+            }
         }
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();

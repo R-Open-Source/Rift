@@ -688,7 +688,7 @@ fn narrow_window_layout_keeps_actions_and_status_within_bounds(cx: &mut TestAppC
     assert_within_window(visual_cx, "remote-probe");
     assert_within_window(visual_cx, "status-bar-summary");
 
-    // 4. Keep the terminal full height. Session actions are reachable by right-click.
+    // 4. Keep the terminal full height. Session actions are reachable by Shift+right-click.
     view.update(visual_cx, |app, cx| {
         let p = app.store().get("local-narrow").unwrap().clone();
         app.open_profile(p);
@@ -703,12 +703,18 @@ fn narrow_window_layout_keeps_actions_and_status_within_bounds(cx: &mut TestAppC
     visual_cx.simulate_mouse_down(
         viewport.center(),
         gpui::MouseButton::Right,
-        Modifiers::none(),
+        Modifiers {
+            shift: true,
+            ..Modifiers::none()
+        },
     );
     visual_cx.simulate_mouse_up(
         viewport.center(),
         gpui::MouseButton::Right,
-        Modifiers::none(),
+        Modifiers {
+            shift: true,
+            ..Modifiers::none()
+        },
     );
     visual_cx.run_until_parked();
     assert_within_window(visual_cx, "term-restart");

@@ -519,6 +519,99 @@ fn drag_text(
     cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap())
 }
 
+#[cfg(unix)]
+#[gpui::test]
+fn terminal_mouse_copy_and_right_paste_use_the_native_pty(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, point, px, size};
+    use rift_core::ShellSession;
+    use std::time::{Duration, Instant};
+    let root = tempfile::tempdir().unwrap();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let app = RiftApp::new(ProfileStore::new_in_memory(), cx);
+        window.focus(&app.focus_handle(cx), cx);
+        app
+    });
+    cx.simulate_resize(size(px(900.), px(600.)));
+    view.update(cx, |app, cx| {
+        app.open_embedded_local_terminal(
+            "clipboard".into(),
+            rift_core::LocalTerminalConfig {
+                shell: Some("/bin/sh".into()),
+                args: vec!["-c".into(), "stty raw -echo && printf '\\033[?2004hREADY 运维 user@node:2222' && exec cat > received".into()],
+                working_dir: Some(root.path().to_owned()),
+                ..Default::default()
+            },
+        );
+        cx.notify();
+    });
+    wait_for_terminal(&view, cx, "READY 运维 user@node:2222");
+    let screen = view.read_with(cx, |app, _| {
+        let rift_app::TabKind::LocalTerminal { session, .. } = &app.active_tab().unwrap().kind
+        else {
+            panic!()
+        };
+        session.snapshot()
+    });
+    assert!(screen.bracketed_paste);
+    assert_eq!(drag_text(cx, &screen, (0, 6), (0, 10)), "运维");
+    let bounds = cx.debug_bounds("terminal-viewport").unwrap();
+    let cell = (bounds.size.width - px(32.)) / f32::from(screen.cols);
+    let at = point(
+        bounds.left() + px(16.) + cell * 14.3,
+        bounds.top() + px(20.),
+    );
+    let click = |cx: &mut gpui::VisualTestContext, button, click_count, modifiers| {
+        cx.simulate_event(MouseDownEvent {
+            position: at,
+            button,
+            click_count,
+            modifiers,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            position: at,
+            button,
+            click_count,
+            modifiers,
+        });
+        cx.run_until_parked();
+    };
+    click(cx, MouseButton::Right, 1, Modifiers::none());
+    assert!(cx.debug_bounds("workspace-popup").is_none());
+    let expected = "\x1b[200~运维\x1b[201~";
+    let read = || std::fs::read_to_string(root.path().join("received")).unwrap_or_default();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while read() != expected {
+        assert!(
+            Instant::now() < deadline,
+            "unexpected terminal input {:?}",
+            read()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    click(cx, MouseButton::Left, 2, Modifiers::none());
+    assert_eq!(
+        cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap()),
+        "user@node:2222"
+    );
+    click(cx, MouseButton::Left, 3, Modifiers::none());
+    assert_eq!(
+        cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap()),
+        "READY 运维 user@node:2222"
+    );
+    click(
+        cx,
+        MouseButton::Right,
+        1,
+        Modifiers {
+            shift: true,
+            ..Modifiers::none()
+        },
+    );
+    assert!(cx.debug_bounds("term-copy-output").is_some());
+    assert_eq!(read(), expected);
+}
+
 #[cfg(target_os = "macos")]
 #[gpui::test]
 fn backspace_joins_the_unselected_ends_of_a_multiline_zsh_paste(cx: &mut TestAppContext) {

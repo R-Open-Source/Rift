@@ -392,6 +392,7 @@ impl RiftApp {
                 }
                 if let Some(target) = self.focused_string_mut() {
                     *target = value;
+                    self.profile_field_edited(t);
                 }
             }
         }

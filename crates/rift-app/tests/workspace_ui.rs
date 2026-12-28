@@ -22,8 +22,22 @@ fn terminal_context(cx: &mut VisualTestContext) {
     assert!(cx.debug_bounds("toggle-command").is_none());
     let b = cx.debug_bounds("terminal-viewport").unwrap();
     let at = gpui::point(b.right() - px(3.), b.bottom() - px(5.));
-    cx.simulate_mouse_down(at, gpui::MouseButton::Right, Modifiers::none());
-    cx.simulate_mouse_up(at, gpui::MouseButton::Right, Modifiers::none());
+    cx.simulate_mouse_down(
+        at,
+        gpui::MouseButton::Right,
+        Modifiers {
+            shift: true,
+            ..Modifiers::none()
+        },
+    );
+    cx.simulate_mouse_up(
+        at,
+        gpui::MouseButton::Right,
+        Modifiers {
+            shift: true,
+            ..Modifiers::none()
+        },
+    );
     cx.run_until_parked();
 }
 
@@ -1070,6 +1084,74 @@ fn new_session_can_exit_to_the_library_or_the_last_used_tab(cx: &mut TestAppCont
     shortcut(cx, "w");
     assert!(cx.debug_bounds("files-pane-0").is_some());
     assert_eq!(view.read_with(cx, |app, _| app.tabs().len()), 1);
+}
+
+#[gpui::test]
+fn fuzzy_picker_and_library_prioritize_destinations_before_group_matches(cx: &mut TestAppContext) {
+    use gpui::{Focusable, MouseButton};
+    let mut store = ProfileStore::new_in_memory();
+    for (id, name, uri) in [
+        ("storage", "Artifacts", "s3://example-bucket"),
+        ("other", "dev@198.51.100.10", "ssh://dev@198.51.100.10"),
+        ("three", "nova3@192.0.2.103", "ssh://nova3@192.0.2.103"),
+        ("exact", "nova@192.0.2.103", "ssh://nova@192.0.2.103"),
+    ] {
+        let mut p = rift_core::parse_quick_uri(uri).unwrap();
+        p.name = name.into();
+        p.id = id.into();
+        p.group = Some("NovaLab".into());
+        p.tags = vec!["开发环境".into()];
+        store.add(p).unwrap();
+    }
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let app = RiftApp::new(store, cx);
+        window.focus(&app.focus_handle(cx), cx);
+        app
+    });
+    cx.simulate_resize(size(px(1210.), px(760.)));
+    cx.run_until_parked();
+    click(cx, "library-list");
+    click(cx, "connection-search");
+    cx.simulate_input("nova");
+    cx.run_until_parked();
+    let top = |cx: &mut VisualTestContext, id: &'static str| cx.debug_bounds(id).unwrap().top();
+    assert!(top(cx, "open-exact") < top(cx, "open-three"));
+    assert!(top(cx, "open-three") < top(cx, "open-storage"));
+    click(cx, "btn-new-session");
+    cx.simulate_input("NOVA");
+    cx.run_until_parked();
+    assert!(top(cx, "session-profile-exact") < top(cx, "session-profile-three"));
+    assert!(top(cx, "session-profile-three") < top(cx, "session-profile-storage"));
+    shortcut(cx, "k");
+    // Right-clicking a selected query must replace it, not move the caret.
+    cx.update(|_, cx| {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("nva3 02103 开环".into()))
+    });
+    let input = cx.debug_bounds("session-search").unwrap().center();
+    cx.simulate_mouse_down(input, MouseButton::Right, Modifiers::none());
+    cx.simulate_mouse_up(input, MouseButton::Right, Modifiers::none());
+    cx.run_until_parked();
+    click(cx, "input-paste");
+    let at = cx.debug_bounds("session-profile-three").unwrap().center();
+    assert!(cx.debug_bounds("session-profile-exact").is_none());
+    assert!(cx.debug_bounds("session-profile-storage").is_none());
+    cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+    cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+    cx.run_until_parked();
+    click(cx, "duplicate-three");
+    view.update(cx, |app, _| {
+        assert!(app.is_new_profile_modal_open() && !app.is_editing_profile());
+        assert_eq!(app.draft_mut().host, "192.0.2.103");
+        assert_eq!(app.tabs().len(), 1);
+    });
+    click(cx, "modal-cancel");
+    assert!(cx.debug_bounds("session-profile-three").is_some());
+    shortcut(cx, "k");
+    // .10 is a prefix of .103 but it is a different complete IP address.
+    cx.simulate_input("nova@192.0.2.10");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("session-quick").is_some());
+    assert!(cx.debug_bounds("session-profile-exact").is_none());
 }
 
 #[gpui::test]

@@ -73,6 +73,7 @@ pub(super) enum Menu {
     },
     Profile(String),
     Delete(String),
+    Input,
     Terminal,
     Edits,
     Transfers,
@@ -388,7 +389,7 @@ impl RiftApp {
         self.focused_target = FocusedTarget::None;
     }
 
-    pub(super) fn terminal_context_menu(
+    pub(super) fn terminal_right_click(
         &mut self,
         event: &MouseDownEvent,
         window: &mut Window,
@@ -398,8 +399,19 @@ impl RiftApp {
             return;
         }
         window.focus(&self.focus_handle, cx);
-        self.open_menu(Menu::Terminal, event.position);
         cx.stop_propagation();
+        if event.modifiers.shift
+            || self.file_ui.control_down
+            || self
+                .active_tab()
+                .is_some_and(|t| t.remote().is_some_and(|s| !s.status().writable))
+            || matches!(self.active_tab().map(|t| &t.kind), Some(TabKind::LocalTerminal { session, .. }) if !session.is_alive())
+        {
+            self.open_menu(Menu::Terminal, event.position);
+        } else if !event.first_mouse && !self.composing_text() {
+            self.focused_target = FocusedTarget::TerminalViewport;
+            self.paste_terminal(cx);
+        }
         cx.notify();
     }
 
@@ -589,6 +601,7 @@ impl RiftApp {
                     app.sync_motion_preference(cx);
                 }
                 if !window.is_window_active() {
+                    app.text_editor.menu = None;
                     app.hide_credential();
                     if app.terminal_view_state.borrow().is_selecting() {
                         app.cancel_terminal_gesture();
@@ -782,6 +795,15 @@ impl RiftApp {
         } else if let Some((menu, position)) = &self.ui.menu {
             root =
                 root.child(self.render_menu(menu, *position, window.viewport_size().height, p, cx));
+        }
+        if let Some(position) = self.text_editor.menu {
+            root = root.child(self.render_menu(
+                &Menu::Input,
+                position,
+                window.viewport_size().height,
+                p,
+                cx,
+            ));
         }
         root
     }
@@ -1481,7 +1503,9 @@ impl RiftApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    this.restore_workspace_focus();
+                    if this.text_editor.menu.take().is_none() {
+                        this.restore_workspace_focus();
+                    }
                     cx.notify();
                     cx.stop_propagation();
                 }),
@@ -1489,7 +1513,9 @@ impl RiftApp {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, _, _, cx| {
-                    this.restore_workspace_focus();
+                    if this.text_editor.menu.take().is_none() {
+                        this.restore_workspace_focus();
+                    }
                     cx.notify();
                     cx.stop_propagation();
                 }),
@@ -1531,6 +1557,32 @@ impl RiftApp {
         };
         let mut menu_body = panel.w(px(186.)).p(px(5.)).gap(px(1.));
         match menu {
+            Menu::Input => {
+                for (id, label, icon, action) in [
+                    ("input-cut", "剪切", Icon::Cut, EditAction::Cut),
+                    ("input-copy", "复制", Icon::Copy, EditAction::Copy),
+                    ("input-paste", "粘贴", Icon::Paste, EditAction::Paste),
+                    (
+                        "input-select-all",
+                        "全选",
+                        Icon::SelectAll,
+                        EditAction::SelectAll,
+                    ),
+                ] {
+                    let copy = matches!(action, EditAction::Cut | EditAction::Copy);
+                    if copy && self.focused_target.is_secret() {
+                        continue;
+                    }
+                    let item = row(id.into(), icon, label);
+                    menu_body = menu_body.child(if copy && !self.can_copy_input() {
+                        item.opacity(0.42)
+                    } else {
+                        item.on_click(cx.listener(move |app, _, window, cx| {
+                            app.edit_action(action, window, cx);
+                        }))
+                    });
+                }
+            }
             Menu::Groups => {
                 menu_body = self.groups_popup(menu_body, height, p, cx);
             }
@@ -1609,6 +1661,7 @@ impl RiftApp {
                 let delete = id.clone();
                 let pin = id.clone();
                 let copy = id.clone();
+                let duplicate = id.clone();
                 let pinned = self.settings.settings().pinned_profiles.contains(id);
                 if let Some(profile) = self.store.get(id)
                     && matches!(
@@ -1656,6 +1709,20 @@ impl RiftApp {
                                 cx.notify();
                             }),
                         ),
+                    )
+                    .child(
+                        row(
+                            format!("duplicate-{id}").into(),
+                            Icon::Duplicate,
+                            "复制连接",
+                        )
+                        .on_click(cx.listener(
+                            move |app, _, window, cx| {
+                                app.duplicate_profile(&duplicate);
+                                window.focus(&app.focus_handle, cx);
+                                cx.notify();
+                            },
+                        )),
                     )
                     .child(
                         row(format!("edit-{id}").into(), Icon::Edit, "编辑连接").on_click(
@@ -1804,7 +1871,7 @@ impl RiftApp {
             .child(
                 anchored()
                     .position(position)
-                    .anchor(if matches!(menu, Menu::Terminal) {
+                    .anchor(if matches!(menu, Menu::Terminal | Menu::Input) {
                         Anchor::TopLeft
                     } else {
                         Anchor::TopRight

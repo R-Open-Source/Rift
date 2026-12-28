@@ -238,6 +238,28 @@ impl ConnectionDraft {
         Ok(profile)
     }
 
+    /// Duplicate the connection settings (including SSH keepalive and local
+    /// launch options), without sharing a saved account or its vault entry.
+    pub(crate) fn build_copy(
+        &self,
+        source: &ConnectionProfile,
+        store: &ProfileStore,
+    ) -> Result<ConnectionProfile, CoreError> {
+        let mut profile = self.build_updated_profile(source, store)?;
+        profile.id = store.next_unique_id(profile.kind(), &profile.name);
+        match &mut profile.config {
+            ConnectionConfig::Ssh(SshConfig { auth, .. })
+            | ConnectionConfig::Sftp(SftpConfig { auth, .. })
+                if matches!(auth, SshAuth::PasswordRef { .. }) =>
+            {
+                *auth = SshAuth::Agent
+            }
+            ConnectionConfig::S3(s3) => s3.access_key_id = None,
+            _ => {}
+        }
+        Ok(profile)
+    }
+
     /// Applies the form to an existing profile while retaining data the form cannot edit.
     pub fn build_updated_profile(
         &self,
@@ -399,4 +421,41 @@ fn parse_port_field(raw: &str, default_port: u16) -> Result<u16, CoreError> {
         return Err(CoreError::Validation("端口必须在 1 到 65535 之间".into()));
     }
     Ok(port)
+}
+
+#[cfg(test)]
+mod copy_tests {
+    use super::*;
+
+    #[test]
+    fn copies_keep_connection_options_without_inheriting_login_references() {
+        let mut store = ProfileStore::new_in_memory();
+        let mut bucket =
+            rift_core::parse_quick_uri("s3://example/prefix?region=eu-west-2&path_style=true")
+                .unwrap();
+        if let ConnectionConfig::S3(c) = &mut bucket.config {
+            c.access_key_id = Some("fixture-only".into());
+        }
+        store.add(bucket.clone()).unwrap();
+        let copied = ConnectionDraft::from_profile(&bucket)
+            .build_copy(&bucket, &store)
+            .unwrap();
+        assert_ne!(copied.id, bucket.id);
+        assert!(
+            matches!(copied.config, ConnectionConfig::S3(c) if c.access_key_id.is_none() && c.region=="eu-west-2" && c.force_path_style)
+        );
+
+        let mut ssh = rift_core::parse_quick_uri("ssh://ops@dev.test").unwrap();
+        if let ConnectionConfig::Ssh(s) = &mut ssh.config {
+            s.auth = SshAuth::PasswordRef {
+                keyring_account: "fixture-only".into(),
+            };
+        }
+        store.add(ssh.clone()).unwrap();
+        let copied = ConnectionDraft::from_profile(&ssh)
+            .build_copy(&ssh, &store)
+            .unwrap();
+        assert_ne!(copied.id, ssh.id);
+        assert!(matches!(copied.config,ConnectionConfig::Ssh(s) if s.auth==SshAuth::Agent));
+    }
 }

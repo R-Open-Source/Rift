@@ -1,6 +1,7 @@
 //! A lightweight session picker. No shell is spawned until the user picks
 //! a connection. Open tabs and recent connections use stable ids.
 use super::*;
+use rift_core::{ConnectionSearch, SearchRank};
 
 #[derive(Default)]
 pub(super) struct Picker {
@@ -19,6 +20,7 @@ enum Target {
 }
 
 struct Choice {
+    rank: SearchRank,
     section: &'static str,
     target: Target,
     kind: ProtocolKind,
@@ -144,10 +146,39 @@ impl RiftApp {
 
     fn session_choices(&self) -> Vec<Choice> {
         let query = self.ui.picker.query.trim();
-        let needle = query.to_lowercase();
+        let search = ConnectionSearch::new(query);
+        // Once the user supplies a complete IP destination, Enter must not
+        // connect to a different account or an address sharing its prefix.
+        let explicit = query
+            .contains('@')
+            .then(|| {
+                let uri = if query.contains("://") {
+                    query.to_owned()
+                } else {
+                    format!("ssh://{query}")
+                };
+                let ConnectionConfig::Ssh(ssh) = parse_quick_uri(&uri).ok()?.config else {
+                    return None;
+                };
+                let ip = ssh.host.parse::<std::net::IpAddr>().ok()?;
+                Some((ssh.username, ip, ssh.port))
+            })
+            .flatten();
+        let intended = |profile: &ConnectionProfile| {
+            explicit.as_ref().is_none_or(|(name,ip,port)| {
+                matches!(&profile.config, ConnectionConfig::Ssh(ssh)
+                    if ssh.username == *name && ssh.host.parse().ok() == Some(*ip) && ssh.port == *port)
+            })
+        };
         let mut choices = Vec::new();
         let prefs = self.settings.settings();
-        let mut profiles = self.store.filter(None, query);
+        let mut profiles: Vec<_> = self
+            .store
+            .profiles()
+            .iter()
+            .filter(|p| intended(p))
+            .filter_map(|p| search.profile(p).map(|rank| (rank, p)))
+            .collect();
         let mut tabs = Vec::new();
         for tab in self
             .tabs
@@ -157,23 +188,21 @@ impl RiftApp {
             let title = tab.display_title();
             // A transfer can connect two saved servers. Match either endpoint,
             // including its address/group, even when the tab has been renamed.
-            let matches = |p: &ConnectionProfile| {
-                profiles
-                    .iter()
-                    .any(|s| s.id == p.id && s.config == p.config)
-            };
             let (profile, side) = match &tab.kind {
-                TabKind::FileBrowser { browser } => {
+                TabKind::FileBrowser { browser } if !query.is_empty() => {
                     let mut hits = browser.panes.iter().enumerate().filter_map(|(i, pane)| {
-                        let profile = pane.profile.as_ref()?;
-                        (!needle.is_empty() && !pane.choose_server && matches(profile))
-                            .then_some((profile, i))
+                        let profile = pane.profile.as_ref().filter(|_| !pane.choose_server)?;
+                        search.profile(profile).map(|rank| (rank, profile, i))
                     });
-                    match hits.next() {
-                        Some((p, side)) => (Some(p), hits.next().is_none().then_some(side)),
-                        None => (tab.single_storage_profile(), None),
+                    match (hits.next(), hits.next()) {
+                        (Some((a, _, _)), Some((b, p, i))) if b < a => (Some(p), Some(i)),
+                        (Some((a, p, i)), other) => {
+                            (Some(p), other.is_none_or(|(b, _, _)| a < b).then_some(i))
+                        }
+                        _ => (tab.single_storage_profile(), None),
                     }
                 }
+                TabKind::FileBrowser { .. } => (tab.single_storage_profile(), None),
                 _ => (tab.source_profile.as_ref(), None),
             };
             let detail = profile.and_then(profile_subtitle).unwrap_or_else(|| {
@@ -181,14 +210,14 @@ impl RiftApp {
                     .map(|b| b.current().current_path.clone())
                     .unwrap_or_default()
             });
-            if !needle.is_empty()
-                && !title.to_lowercase().contains(&needle)
-                && !detail.to_lowercase().contains(&needle)
-                && !profile.is_some_and(matches)
-            {
+            if explicit.is_some() && !profile.is_some_and(intended) {
                 continue;
             }
+            let Some(rank) = search.session(profile, &title, &detail) else {
+                continue;
+            };
             tabs.push(Choice {
+                rank,
                 section: if tab.is_transfer() {
                     "文件传输"
                 } else {
@@ -202,21 +231,21 @@ impl RiftApp {
         }
         // File bookmarks always resume the exact existing split view.
         // A shell bookmark may intentionally create an additional login.
-        profiles.retain(|profile| {
+        profiles.retain(|(_, profile)| {
             !profile.kind().supports_filesystem() || self.library_session(profile).is_none()
         });
-        if !needle.is_empty() {
+        if !query.is_empty() {
             choices.append(&mut tabs);
         }
         let recent = |id: &str| prefs.recent_profiles.iter().position(|p| p == id);
-        profiles.sort_by_cached_key(|p| {
+        profiles.sort_by_cached_key(|(_, p)| {
             (
                 recent(&p.id).unwrap_or(usize::MAX),
                 !prefs.pinned_profiles.contains(&p.id),
                 p.name.to_lowercase(),
             )
         });
-        let has_recent = profiles.iter().any(|p| recent(&p.id).is_some());
+        let has_recent = profiles.iter().any(|(_, p)| recent(&p.id).is_some());
         let other = if !query.is_empty() {
             "连接"
         } else if has_recent {
@@ -224,8 +253,9 @@ impl RiftApp {
         } else {
             "可用连接"
         };
-        for profile in profiles {
+        for (rank, profile) in profiles {
             choices.push(Choice {
+                rank,
                 section: if query.is_empty() && recent(&profile.id).is_some() {
                     "最近连接"
                 } else {
@@ -246,9 +276,14 @@ impl RiftApp {
             .store
             .get("local-default")
             .is_some_and(|p| p.kind() == ProtocolKind::LocalTerminal)
-            && "本机终端 本地终端 local shell".contains(&needle)
+            && let Some(rank) = search.session(
+                None,
+                "本机终端 本地终端 local shell",
+                &shell_name(&LocalTerminalConfig::default()),
+            )
         {
             choices.push(Choice {
+                rank,
                 section: other,
                 target: Target::Local,
                 kind: ProtocolKind::LocalTerminal,
@@ -257,9 +292,22 @@ impl RiftApp {
             });
         }
         choices.append(&mut tabs);
+        if !query.is_empty() {
+            // Stable sorting keeps open tabs ahead of equally good bookmarks
+            // and retains recency/pinning only as tie breakers.
+            choices.sort_by_key(|c| c.rank);
+            for choice in &mut choices {
+                choice.section = if choice.rank.metadata_only {
+                    "匹配分组或标签"
+                } else {
+                    "搜索结果"
+                };
+            }
+        }
         if !query.is_empty() && (query.contains("://") || query.contains('@')) && choices.is_empty()
         {
             choices.push(Choice {
+                rank: SearchRank::default(),
                 section: "快速连接",
                 target: Target::Quick,
                 kind: query
@@ -588,6 +636,10 @@ impl RiftApp {
                         .child(last),
                 );
             }
+            let profile_id = match &choice.target {
+                Target::Profile(id) => Some(id.clone()),
+                _ => None,
+            };
             let row = div()
                 .id(SharedString::from(selector.clone()))
                 .debug_selector(move || selector)
@@ -602,6 +654,16 @@ impl RiftApp {
                 .when(index % 2 == 1, |s| s.bg(p.bg_surface_alt.opacity(0.82)))
                 .when(active, |s| s.bg(p.accent_soft))
                 .when(!active, |s| s.hover(move |s| s.bg(p.bg_elevated)))
+                .when_some(profile_id, |s, id| {
+                    s.on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |app, event: &MouseDownEvent, _, cx| {
+                            app.open_menu(Menu::Profile(id.clone()), event.position);
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    )
+                })
                 .on_click(cx.listener(move |app, _, window, cx| {
                     app.pick_session(target.clone(), window, cx)
                 }))
@@ -643,6 +705,13 @@ impl RiftApp {
                             )
                         }),
                 )
+                .when(live && !self.ui.picker.query.trim().is_empty(), |s| {
+                    s.child(
+                        dot(p.success)
+                            .id("live")
+                            .tooltip(hint("切换到已打开的标签", p)),
+                    )
+                })
                 .when(!choice.detail.is_empty() && show_details, |s| {
                     s.child(
                         div()

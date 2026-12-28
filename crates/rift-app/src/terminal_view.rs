@@ -313,6 +313,63 @@ impl TerminalViewState {
         self.selection_pointer = None;
     }
 
+    /// Double-click selects a shell token, triple-click the logical line.
+    /// Use the actual cell (not the nearest insertion edge) and include
+    /// continuations of wide glyphs and soft-wrapped lines.
+    pub(crate) fn expand_click(&mut self, pos: Point<Pixels>, line: bool) {
+        let Some((row, _)) = self.position(pos) else {
+            return;
+        };
+        let Some(screen) = &self.snapshot else { return };
+        let Some(bounds) = self.bounds else { return };
+        let col = (f32::from(pos.x - bounds.left()) / self.cell_width).floor() as usize;
+        let mut first = row;
+        let mut last = row;
+        while first > 0 && screen.wrapped_rows.get(first - 1) == Some(&true) {
+            first -= 1;
+        }
+        while last + 1 < screen.cells.len() && screen.wrapped_rows.get(last) == Some(&true) {
+            last += 1;
+        }
+        let width = usize::from(screen.cols);
+        let start = first * width;
+        let end = (last + 1) * width;
+        if width == 0 || row >= screen.cells.len() || col >= width {
+            return;
+        }
+        let token = |i: usize| {
+            screen.cells[i / width].get(i % width).is_some_and(|cell| {
+                cell.continuation
+                    || (!cell.text.is_empty()
+                        && !cell.text.contains(char::is_whitespace)
+                        && !cell
+                            .text
+                            .contains(['"', '\'', '(', ')', '<', '>', '{', '}', '|', ',', ';']))
+            })
+        };
+        let (mut left, mut right) = (start, end);
+        if !line {
+            left = row * width + col;
+            if !token(left) {
+                return;
+            }
+            right = left + 1;
+            while left > start && token(left - 1) {
+                left -= 1;
+            }
+            while right < end && token(right) {
+                right += 1;
+            }
+        }
+        self.selection = Some((
+            (screen.first_row + left / width, left % width),
+            (
+                screen.first_row + (right - 1) / width,
+                (right - 1) % width + 1,
+            ),
+        ));
+    }
+
     fn buffer_position(&self, pos: Point<Pixels>) -> Option<GridPoint> {
         let (row, col) = self.position(pos)?;
         Some((self.snapshot.as_ref()?.first_row + row, col))

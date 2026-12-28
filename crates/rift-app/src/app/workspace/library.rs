@@ -285,10 +285,11 @@ impl RiftApp {
             .filter(self.filter.as_option(), &self.search_query);
         profiles.retain(|profile| self.ui.groups.matches(profile));
         let total = profiles.len();
-        let mut groups = BTreeMap::<Group, Vec<_>>::new();
+        let mut groups = BTreeMap::new();
+        let searching = !self.search_query.trim().is_empty();
         let pins = &self.settings.settings().pinned_profiles;
         let by_group = self.library_by_group();
-        for p in profiles {
+        for (rank, p) in profiles.into_iter().enumerate() {
             let group = if pins.contains(&p.id) {
                 Group::Pinned
             } else if by_group {
@@ -296,7 +297,13 @@ impl RiftApp {
             } else {
                 Group::Protocol(p.kind())
             };
-            groups.entry(group).or_default().push(p);
+            // The store puts the best match first. Keep each group intact
+            // and let its strongest result decide its position in a search.
+            groups
+                .entry(group)
+                .or_insert_with(|| (rank, Vec::new()))
+                .1
+                .push(p);
         }
         // Filtering already identifies a single protocol. An explicit search
         // temporarily reveals matches without changing the stored collapse state.
@@ -307,7 +314,11 @@ impl RiftApp {
         };
         let grouped = !filtered || groups.len() > 1 || groups.contains_key(&Group::Pinned);
         let mut rows = Vec::new();
-        for (group, mut profiles) in groups {
+        let mut groups: Vec<_> = groups.into_iter().collect();
+        if searching {
+            groups.sort_by_key(|(_, (rank, _))| *rank);
+        }
+        for (group, (_, mut profiles)) in groups {
             if grouped {
                 let collapsed = self.ui.library.collapsed.contains(&group)
                     && self.search_query.trim().is_empty();
@@ -316,7 +327,9 @@ impl RiftApp {
                     continue;
                 }
             }
-            profiles.sort_by_cached_key(|p| p.name.to_lowercase());
+            if !searching {
+                profiles.sort_by_cached_key(|p| p.name.to_lowercase());
+            }
             rows.extend(
                 profiles
                     .chunks(columns)

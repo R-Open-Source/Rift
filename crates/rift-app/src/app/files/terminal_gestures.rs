@@ -264,6 +264,9 @@ impl RiftApp {
         window.focus(&self.focus_handle, cx);
         let selecting_files =
             TerminalIntent::for_modifiers(e.modifiers, cx) == TerminalIntent::Select;
+        let expand_click = !selecting_files
+            && e.modifiers == gpui::Modifiers::none()
+            && (e.click_count >= 3 || (e.click_count == 2 && click.is_none()));
         self.file_ui.selection_drag = Some(if selecting_files {
             SelectionDrag::Files
         } else {
@@ -280,9 +283,11 @@ impl RiftApp {
                 },
             }
         });
-        self.terminal_view_state
-            .borrow_mut()
-            .start_selection(e.position, false);
+        let mut view = self.terminal_view_state.borrow_mut();
+        view.start_selection(e.position, false);
+        if expand_click {
+            view.expand_click(e.position, e.click_count >= 3);
+        }
         cx.stop_propagation();
         cx.notify();
     }

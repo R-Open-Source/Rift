@@ -1,5 +1,6 @@
 //! Connection and reusable credential editing. The serializable drafts never contain a
 //! password. A saved identity can only fill a host after explicit selection.
+mod address;
 mod choices;
 mod dropdown;
 mod keys;
@@ -30,6 +31,8 @@ struct ParentForm {
 #[derive(Default)]
 pub(super) struct HostForm {
     parent: Option<Box<ParentForm>>,
+    address: address::AddressFill,
+    pub(super) copy_of: Option<String>,
     pub(super) secret: Zeroizing<String>,
     pub(super) access_id: Zeroizing<String>,
     pub(super) token: Zeroizing<String>,
@@ -168,6 +171,7 @@ impl RiftApp {
         }
         self.hide_credential();
         self.draft.username.clone_from(&identity.username);
+        self.profile_field_edited(FocusedTarget::ProfileUsername);
         self.draft.key_path = identity
             .key_path
             .as_ref()
@@ -499,6 +503,216 @@ mod tests {
             .unwrap_or_else(|| panic!("missing {selector}"));
         cx.simulate_click(bounds.center(), Modifiers::none());
         cx.run_until_parked();
+    }
+
+    fn right_click(cx: &mut VisualTestContext, id: &'static str) {
+        let at = cx.debug_bounds(id).unwrap().center();
+        cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    fn replace_input(cx: &mut VisualTestContext, text: &str) {
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        });
+        cx.simulate_input(text);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn ssh_label_fills_untouched_fields_and_tracks_typing_and_paste(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let app = RiftApp::new(ProfileStore::new_in_memory(), cx);
+            window.focus(&app.focus_handle, cx);
+            app
+        });
+        cx.simulate_resize(size(px(1060.), px(780.)));
+        cx.run_until_parked();
+        click(cx, "btn-new-profile");
+        click(cx, "modal-profile-name");
+        for part in ["no", "va@192", ".0.2", ".103"] {
+            cx.simulate_input(part);
+        }
+        let check = |cx: &mut VisualTestContext, user: &str, host: &str, port: &str| {
+            view.read_with(cx, |app, _| {
+                let d = &app.draft;
+                assert_eq!(
+                    (d.username.as_str(), d.host.as_str(), d.port.as_str()),
+                    (user, host, port)
+                );
+            });
+        };
+        check(cx, "nova", "192.0.2.103", "22");
+        cx.simulate_input(":9922");
+        check(cx, "nova", "192.0.2.103", "9922");
+        cx.simulate_input("3");
+        assert!(view.read_with(cx, |app, _| app.draft.host.is_empty()
+            && app.pending_profile().is_err()));
+        cx.simulate_keystrokes("backspace");
+        check(cx, "nova", "192.0.2.103", "9922");
+        replace_input(cx, "deploy@node.example");
+        check(cx, "deploy", "node.example", "22");
+        click(cx, "modal-port");
+        replace_input(cx, "3322");
+        click(cx, "modal-username");
+        replace_input(cx, "manual");
+        click(cx, "modal-profile-name");
+        replace_input(cx, "ssh://other@[2001:db8::2]:2002");
+        check(cx, "manual", "2001:db8::2", "3322");
+        click(cx, "modal-host");
+        replace_input(cx, "manual.example");
+        click(cx, "modal-profile-name");
+        replace_input(cx, "auto@auto.example:9922");
+        check(cx, "manual", "manual.example", "3322");
+        replace_input(cx, "测试环境");
+        click(cx, "modal-save");
+        assert!(
+            view.read_with(cx, |app, _| app.store.profiles()[0].endpoint_summary()
+                == "ssh://manual@manual.example:3322")
+        );
+        click(cx, "btn-new-profile");
+        cx.update(|_, cx| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("ops@node.test:8000".into()))
+        });
+        right_click(cx, "modal-profile-name");
+        click(cx, "input-paste");
+        check(cx, "ops", "node.test", "8000");
+        right_click(cx, "modal-profile-name");
+        click(cx, "input-select-all");
+        cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("other".into())));
+        right_click(cx, "modal-profile-name");
+        click(cx, "input-copy");
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap()),
+            "ops@node.test:8000"
+        );
+        right_click(cx, "modal-profile-name");
+        click(cx, "input-cut");
+        assert!(view.read_with(cx, |app, _| app.draft.name.is_empty()));
+        right_click(cx, "modal-ssh-password");
+        click(cx, "input-paste");
+        assert!(view.read_with(cx, |app, _| app.host_form.secret.as_str()
+            == "ops@node.test:8000"));
+        right_click(cx, "modal-ssh-password");
+        assert!(cx.debug_bounds("input-copy").is_none() && cx.debug_bounds("input-cut").is_none());
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("input-paste").is_none() && cx.debug_bounds("modal-save").is_some()
+        );
+    }
+
+    #[gpui::test]
+    fn ssh_suggestions_wait_for_ime_commit_and_respect_dropdown_choices(cx: &mut TestAppContext) {
+        use gpui::EntityInputHandler;
+        let (view, cx) =
+            cx.add_window_view(|_, cx| RiftApp::new(ProfileStore::new_in_memory(), cx));
+        view.update_in(cx, |app, window, cx| {
+            app.open_new_profile_modal(Some(ProtocolKind::Ssh));
+            app.focused_target = FocusedTarget::ProfileName;
+            app.replace_and_mark_text_in_range(None, "ops@staging", None, window, cx);
+            assert!(app.draft.host.is_empty());
+            app.replace_text_in_range(None, "ops@staging", window, cx);
+            assert_eq!(app.draft.host, "staging");
+            app.pick(choices::Choice::Field(
+                FocusedTarget::ProfilePort,
+                "8899".into(),
+            ));
+            app.pick(choices::Choice::Field(
+                FocusedTarget::ProfileUsername,
+                "operator".into(),
+            ));
+            app.focused_target = FocusedTarget::ProfileName;
+            app.replace_text_in_range(Some(0..11), "git@build.example:2345", window, cx);
+            assert_eq!(app.draft.host, "build.example");
+            assert_eq!(app.draft.port, "8899");
+            assert_eq!(app.draft.username, "operator");
+            app.open_key_form();
+            app.replace_text_in_range(None, "dev@unrelated.example", window, cx);
+            assert!(app.draft.host.is_empty());
+            app.new_identity(ProtocolKind::Ssh);
+            app.replace_text_in_range(None, "dev@unrelated.example", window, cx);
+            assert!(app.draft.host.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn right_click_duplicates_settings_only_on_save_and_leaves_original_login_private(
+        cx: &mut TestAppContext,
+    ) {
+        let mut store = ProfileStore::new_in_memory();
+        store.create_group("研发").unwrap();
+        let mut src = parse_quick_uri("ssh://dev@build.example:2222").unwrap();
+        src.id = "builder".into();
+        src.name = "构建机".into();
+        src.group = Some("研发".into());
+        src.tags = vec!["build".into()];
+        src.notes = "说明".into();
+        if let ConnectionConfig::Ssh(ssh) = &mut src.config {
+            ssh.jump_host = Some("relay@gateway".into());
+            ssh.keepalive_secs = 75;
+            ssh.auth = rift_core::SshAuth::PrivateKey {
+                key_path: "/tmp/demo-key".into(),
+                has_passphrase: true,
+            };
+        }
+        store.add(src.clone()).unwrap();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let app = RiftApp::new(store, cx);
+            window.focus(&app.focus_handle, cx);
+            app.vault
+                .set_password(&LoginKey::ssh_password(&src).unwrap(), "private fixture")
+                .unwrap();
+            app
+        });
+        cx.simulate_resize(size(px(1190.), px(780.)));
+        cx.run_until_parked();
+        right_click(cx, "open-builder");
+        click(cx, "copy-address-builder");
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap()),
+            "ssh://dev@build.example:2222"
+        );
+        right_click(cx, "open-builder");
+        click(cx, "duplicate-builder");
+        assert!(view.read_with(cx, |app, _| app.draft.name == "构建机 副本"
+            && !app.is_editing_profile()
+            && app.tabs.is_empty()));
+        click(cx, "modal-cancel");
+        assert_eq!(view.read_with(cx, |app, _| app.store.profiles().len()), 1);
+        click(cx, "library-list");
+        right_click(cx, "open-builder");
+        click(cx, "duplicate-builder");
+        click(cx, "modal-save");
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.store.profiles().len(), 2);
+            assert_eq!(app.store.get("builder"), Some(&src));
+            let copy = &app.store.profiles()[1];
+            assert_ne!(copy.id, src.id);
+            assert_eq!(copy.config, src.config);
+            assert_eq!(copy.tags, src.tags);
+            assert_eq!(copy.notes, src.notes);
+            assert_eq!(copy.group, src.group);
+            assert!(app.vault.contains_profile(&src).unwrap());
+            assert!(!app.vault.contains_profile(copy).unwrap());
+        });
+        click(cx, "profile-more-builder");
+        click(cx, "duplicate-builder");
+        assert_eq!(
+            view.read_with(cx, |app, _| app.draft.name.clone()),
+            "构建机 副本 2"
+        );
+        // The suggested label is selected. Typing a new destination replaces it.
+        cx.simulate_input("ops@release.test:9922");
+        click(cx, "modal-save");
+        assert_eq!(
+            view.read_with(cx, |app, _| app.store.profiles()[2].endpoint_summary()),
+            "ssh://ops@release.test:9922"
+        );
+        assert!(view.read_with(cx, |app, _| app.tabs.is_empty()));
     }
 
     #[gpui::test]

@@ -2643,7 +2643,10 @@ fn capture_reflowed_listing(cx: &mut HeadlessAppContext) {
         window,
         398.,
         180.,
-        Modifiers::none(),
+        Modifiers {
+            shift: true,
+            ..Modifiers::none()
+        },
         gpui::MouseButton::Right,
     );
     draw(cx, "terminal-context.png", Modifiers::none());

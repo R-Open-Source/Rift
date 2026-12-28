@@ -358,38 +358,17 @@ impl ProfileStore {
         Ok(self.profiles.remove(idx))
     }
 
-    /// Filters profiles by optional protocol and case-insensitive search query.
+    /// Filter by protocol and relevance. Ties keep the original order.
     pub fn filter(&self, protocol: Option<ProtocolKind>, query: &str) -> Vec<&ConnectionProfile> {
-        let needle = query.trim().to_ascii_lowercase();
-        self.profiles
+        let search = crate::ConnectionSearch::new(query);
+        let mut matches: Vec<_> = self
+            .profiles
             .iter()
-            .filter(|profile| protocol.is_none_or(|kind| profile.kind() == kind))
-            .filter(|profile| {
-                if needle.is_empty() {
-                    return true;
-                }
-                profile.name.to_ascii_lowercase().contains(&needle)
-                    || matches!(&profile.config, ConnectionConfig::LocalTerminal(config)
-                        if Path::new(&crate::resolve_default_shell(config))
-                            .file_name().is_some_and(|name|
-                                name.to_string_lossy().to_ascii_lowercase().contains(&needle)))
-                    || (profile.id == "local-default"
-                        && profile.kind() == ProtocolKind::LocalTerminal
-                        && "本机终端 本地终端 local shell".contains(&needle))
-                    || profile
-                        .endpoint_summary()
-                        .to_ascii_lowercase()
-                        .contains(&needle)
-                    || profile
-                        .group
-                        .as_deref()
-                        .is_some_and(|g| g.to_ascii_lowercase().contains(&needle))
-                    || profile
-                        .tags
-                        .iter()
-                        .any(|t| t.to_ascii_lowercase().contains(&needle))
-            })
-            .collect()
+            .filter(|p| protocol.is_none_or(|kind| p.kind() == kind))
+            .filter_map(|p| search.profile(p).map(|rank| (rank, p)))
+            .collect();
+        matches.sort_by_key(|(rank, _)| *rank);
+        matches.into_iter().map(|(_, p)| p).collect()
     }
 
     /// Generates a unique profile ID based on a prefix and human name.

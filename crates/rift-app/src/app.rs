@@ -45,7 +45,7 @@ use crate::theme::ThemePalette;
 
 #[path = "text_input.rs"]
 mod text_input;
-use text_input::{InputText, TextEditor};
+use text_input::{EditAction, InputText, TextEditor};
 
 /// Filter selection for the connection sidebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -468,6 +468,27 @@ impl RiftApp {
         self.begin_profile_form();
     }
 
+    fn duplicate_profile(&mut self, id: &str) {
+        let Some(profile) = self.store.get(id) else {
+            return;
+        };
+        let mut draft = ConnectionDraft::from_profile(profile);
+        let base = format!("{} 副本", profile.display_name());
+        draft.name = base.clone();
+        let mut n = 2;
+        while self.store.profiles().iter().any(|p| p.name == draft.name) {
+            draft.name = format!("{base} {n}");
+            n += 1;
+        }
+        self.editing_profile_id = None;
+        self.draft = draft;
+        self.begin_profile_form();
+        self.host_form.copy_of = Some(id.to_owned());
+        self.focused_target = FocusedTarget::ProfileName;
+        self.sync_text_editor();
+        self.text_editor.select_all();
+    }
+
     pub fn is_editing_profile(&self) -> bool {
         self.editing_profile_id.is_some()
     }
@@ -491,7 +512,15 @@ impl RiftApp {
                 Some(original) => self.draft.build_updated_profile(original, &self.store),
                 None => Err(rift_core::CoreError::ProfileNotFound(id.to_string())),
             },
-            None => self.draft.build_profile(&self.store),
+            None => match self
+                .host_form
+                .copy_of
+                .as_deref()
+                .and_then(|id| self.store.get(id))
+            {
+                Some(source) => self.draft.build_copy(source, &self.store),
+                None => self.draft.build_profile(&self.store),
+            },
         }
     }
 
@@ -1098,6 +1127,13 @@ impl RiftApp {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
 
+        if self.text_editor.menu.take().is_some() {
+            cx.notify();
+            if key == "escape" {
+                cx.stop_propagation();
+                return;
+            }
+        }
         if let Some(action) = self.shortcut_capture.take() {
             self.capture_shortcut(action, event);
             cx.stop_propagation();
@@ -1205,19 +1241,7 @@ impl RiftApp {
             let is_paste =
                 (mods.platform || (mods.control && mods.shift)) && key.eq_ignore_ascii_case("v");
             if is_paste {
-                if let Some(item) = cx.read_from_clipboard()
-                    && let Some(text) = item.text()
-                {
-                    let text = if session.snapshot().bracketed_paste {
-                        format!("\x1b[200~{text}\x1b[201~")
-                    } else {
-                        text
-                    };
-                    if !self.write_terminal_input(text.as_bytes()) {
-                        self.status_message.push_str("（剪贴板内容仍保留）");
-                    }
-                    cx.notify();
-                }
+                self.paste_terminal(cx);
                 cx.stop_propagation();
                 return;
             }
@@ -1494,6 +1518,12 @@ impl RiftApp {
             .text_color(palette.text_primary)
             .cursor_text()
             .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                    this.input_context_menu(target, event, window, cx);
+                }),
+            )
+            .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                     if matches!(target, FocusedTarget::SendFrom | FocusedTarget::SendTo) {
@@ -1642,7 +1672,7 @@ impl RiftApp {
             .py(px(workspace::TERMINAL_PAD_Y))
             .bg(surface.background)
             .cursor_text()
-            .on_mouse_down(MouseButton::Right, cx.listener(Self::terminal_context_menu))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::terminal_right_click))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
@@ -2118,6 +2148,7 @@ impl RiftApp {
                 && !self
                     .editing_profile_id
                     .as_ref()
+                    .or(self.host_form.copy_of.as_ref())
                     .and_then(|id| self.store.get(id))
                     .is_some_and(|p| p.kind() == ProtocolKind::Sftp)
             {
@@ -2169,7 +2200,11 @@ impl RiftApp {
                 "modal-profile-name",
                 FocusedTarget::ProfileName,
                 &self.draft.name,
-                "可选，自动命名",
+                if self.draft.protocol == ProtocolKind::Ssh {
+                    "可选，支持 user@host:端口"
+                } else {
+                    "可选，自动命名"
+                },
                 palette,
                 cx,
             );
@@ -2408,6 +2443,8 @@ impl RiftApp {
                         "新建跳板机"
                     } else if self.is_editing_profile() {
                         "编辑连接"
+                    } else if self.host_form.copy_of.is_some() {
+                        "复制连接"
                     } else {
                         "新建连接"
                     }),
@@ -2450,6 +2487,8 @@ impl RiftApp {
                     "保存并使用"
                 } else if self.is_editing_profile() {
                     "保存修改"
+                } else if self.host_form.copy_of.is_some() {
+                    "保存副本"
                 } else {
                     "保存连接"
                 },

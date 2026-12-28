@@ -1887,10 +1887,7 @@ impl RiftApp {
                 false,
                 p,
                 cx.listener(|this, _, _, cx| {
-                    this.settings.settings_mut().embedded_font_size =
-                        rift_core::AppSettings::default().embedded_font_size;
-                    this.status_message = "已恢复默认字号".into();
-                    this.persist_settings();
+                    this.reset_terminal_font_size();
                     cx.notify();
                 }),
             ));
@@ -1945,7 +1942,30 @@ impl RiftApp {
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .child(name)
         };
-        let mut shortcuts = div().flex().flex_col().flex_shrink_0();
+        let shortcuts_on = self.settings.settings().shortcuts_enabled;
+        let shortcut_master = div()
+            .id("shortcuts-toggle")
+            .debug_selector(|| "shortcuts-toggle".into())
+            .button_motion()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .text_color(p.text_secondary)
+            .child("全部")
+            .child(workspace::motion::switch(f32::from(shortcuts_on), p))
+            .on_click(cx.listener(|app, _, _, cx| {
+                app.shortcut_capture = None;
+                let settings = app.settings.settings_mut();
+                settings.shortcuts_enabled = !settings.shortcuts_enabled;
+                app.status_message.clear();
+                app.persist_settings();
+                cx.notify();
+            }));
+        let mut shortcuts = div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .when(!shortcuts_on, |s| s.opacity(0.5));
         for (action_id, action, key) in workspace::SHORTCUTS {
             let id = format!("shortcut-{action_id}");
             let enabled = self.shortcut_enabled(action_id);
@@ -1965,26 +1985,11 @@ impl RiftApp {
                 .id(toggle_id)
                 .debug_selector(move || format!("shortcut-{action_id}-toggle"))
                 .button_motion()
-                .w(px(31.))
-                .h(px(18.))
-                .rounded(px(9.))
-                .p(px(2.))
-                .flex()
-                .items_center()
-                .justify_start()
-                .bg(if enabled { p.accent } else { p.bg_elevated })
-                .child(
-                    div()
-                        .size(px(14.))
-                        .rounded(px(7.))
-                        .bg(if enabled {
-                            p.text_on_accent
-                        } else {
-                            p.text_muted
-                        })
-                        .when(enabled, |s| s.ml(px(13.))),
-                )
+                .child(workspace::motion::switch(f32::from(enabled), p))
                 .on_click(cx.listener(move |app, _, _, cx| {
+                    if !app.settings.settings().shortcuts_enabled {
+                        return;
+                    }
                     app.shortcut_capture = None;
                     let entry = app
                         .settings
@@ -2017,6 +2022,9 @@ impl RiftApp {
                 .child(display)
                 .on_click(cx.listener(move |app, _, window, cx| {
                     window.focus(&app.focus_handle, cx);
+                    if !app.settings.settings().shortcuts_enabled {
+                        return;
+                    }
                     app.shortcut_capture = Some(capture_action.clone());
                     app.status_message = format!("正在设置「{action}」，按下新的组合键，Esc 取消");
                     cx.notify();
@@ -2083,7 +2091,14 @@ impl RiftApp {
                     .child(setting("终端光标").child(cursor_choices)),
             )
             .child(div().mt(px(8.)).h(px(1.)).bg(p.border))
-            .child(section("快捷键"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(section("快捷键"))
+                    .child(shortcut_master),
+            )
             .child(shortcuts);
         div()
             .id("terminals-manager-scroll")
@@ -2102,9 +2117,20 @@ impl RiftApp {
             .into_any_element()
     }
 
+    fn reset_terminal_font_size(&mut self) {
+        self.settings.settings_mut().embedded_font_size =
+            rift_core::AppSettings::default().embedded_font_size;
+        self.status_message = "已恢复默认字号".into();
+        self.persist_settings();
+    }
+
     fn adjust_terminal_font_size(&mut self, delta: f32) {
         let settings = self.settings.settings_mut();
-        settings.embedded_font_size = (settings.embedded_font_size + delta).clamp(8.0, 36.0);
+        let next = (settings.embedded_font_size + delta).clamp(8.0, 36.0);
+        if settings.embedded_font_size == next {
+            return;
+        }
+        settings.embedded_font_size = next;
         self.status_message = format!("终端字号已设为 {:.0}", settings.embedded_font_size);
         self.persist_settings();
     }

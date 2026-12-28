@@ -570,6 +570,9 @@ pub struct AppSettings {
     pub terminal_animations: bool,
     #[serde(default)]
     pub terminal_cursor_style: TerminalCursorStyle,
+    /// Pause all workspace bindings without losing per-action preferences.
+    #[serde(default = "default_shortcut_enabled")]
+    pub shortcuts_enabled: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub shortcuts: BTreeMap<String, ShortcutBinding>,
     /// Embedded terminal font family.
@@ -645,6 +648,7 @@ impl Default for AppSettings {
             auto_check_updates: default_auto_check_updates(),
             terminal_animations: default_terminal_animations(),
             terminal_cursor_style: TerminalCursorStyle::default(),
+            shortcuts_enabled: true,
             shortcuts: BTreeMap::new(),
             embedded_font_family: default_font_family(),
             embedded_font_size: default_font_size(),
@@ -1323,6 +1327,8 @@ has_password = true
         assert!(settings.sidebar_collapsed);
         assert!(settings.auto_check_updates);
         settings.auto_check_updates = false;
+        assert!(settings.shortcuts_enabled);
+        settings.shortcuts_enabled = false;
         assert!(settings.terminal_animations);
         settings.terminal_animations = false;
         assert_eq!(settings.terminal_cursor_style, TerminalCursorStyle::Block);

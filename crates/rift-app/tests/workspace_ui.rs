@@ -2255,6 +2255,26 @@ fn shortcut_switches_and_recordings_govern_the_actions_they_label(cx: &mut TestA
     click(cx, "shortcut-close-toggle");
     shortcut(cx, "w");
     assert_eq!(view.read_with(cx, |app, _| app.tabs().len()), 2);
+    click(cx, "shortcuts-toggle");
+    assert!(
+        !SettingsStore::load_from_path(&path)
+            .unwrap()
+            .settings()
+            .shortcuts_enabled
+    );
+    click(cx, "shortcut-search-key");
+    shortcut(cx, "j");
+    shortcut(cx, "1");
+    shortcut(cx, "o");
+    assert!(cx.debug_bounds("shortcuts-toggle").is_some());
+    assert!(cx.debug_bounds("session-search").is_none());
+    click(cx, "shortcuts-toggle");
+    shortcut(cx, "t");
+    assert!(cx.debug_bounds("session-search").is_none());
+    shortcut(cx, "j");
+    assert!(cx.debug_bounds("session-search").is_some());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
     click(cx, "shortcut-tabs-key");
     cx.simulate_keystrokes("ctrl-alt-4");
     cx.run_until_parked();
@@ -2264,11 +2284,129 @@ fn shortcut_switches_and_recordings_govern_the_actions_they_label(cx: &mut TestA
     cx.run_until_parked();
     assert!(cx.debug_bounds("terminal-viewport").is_some());
     let saved = SettingsStore::load_from_path(path).unwrap();
+    assert!(saved.settings().shortcuts_enabled);
     for id in ["new-session", "new-connection", "sidebar", "close"] {
         assert!(!saved.settings().shortcuts[id].enabled);
     }
     assert!(saved.settings().shortcuts["search"].binding.ends_with("+j"));
     assert_eq!(saved.settings().shortcuts["tabs"].binding, "ctrl+alt+1");
+}
+
+#[gpui::test]
+fn terminal_zoom_uses_the_primary_modifier_and_preserves_normal_scrolling(cx: &mut TestAppContext) {
+    use gpui::{Focusable, KeyDownEvent, Keystroke, ScrollDelta, ScrollEvent, point};
+    use rift_core::{AppSettings, SettingsStore, ShellSession};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    let settings = SettingsStore::load_or_default(&path).unwrap();
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        RiftApp::with_dependencies(
+            library_store(),
+            settings,
+            std::sync::Arc::new(rift_desktop::SystemTerminalLauncher),
+            cx,
+        )
+    });
+    cx.simulate_resize(size(px(1200.), px(1200.)));
+    cx.update(|w, cx| w.focus(&view.read(cx).focus_handle(cx), cx));
+    cx.run_until_parked();
+    click(cx, "open-project");
+    let primary = Modifiers {
+        platform: cfg!(target_os = "macos"),
+        control: !cfg!(target_os = "macos"),
+        ..Modifiers::none()
+    };
+    let original = AppSettings::default().embedded_font_size;
+    let font = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |app, _| app.settings().settings().embedded_font_size)
+    };
+    let cols = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |app, _| {
+            let TabKind::LocalTerminal { session, .. } = &app.active_tab().unwrap().kind else {
+                unreachable!()
+            };
+            session.snapshot().cols
+        })
+    };
+    let key = |cx: &mut VisualTestContext, key: &str, modifiers| {
+        cx.simulate_event(KeyDownEvent {
+            keystroke: Keystroke {
+                key: key.into(),
+                key_char: Some(key.into()),
+                modifiers,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.run_until_parked();
+    };
+    let scroll = |cx: &mut VisualTestContext, delta, modifiers| {
+        let position = cx.debug_bounds("terminal-viewport").unwrap().center();
+        cx.simulate_event(ScrollEvent {
+            position,
+            delta,
+            modifiers,
+            ..Default::default()
+        });
+        cx.run_until_parked();
+    };
+    let tick = ScrollDelta::Lines(point(0., 3.));
+    let original_cols = cols(cx);
+    scroll(cx, tick, Modifiers::none());
+    key(cx, "-", Modifiers::none());
+    key(cx, "+", Modifiers::none());
+    assert_eq!(font(cx), original);
+    key(cx, "=", primary);
+    assert_eq!(font(cx), original + 1.);
+    assert!(cols(cx) < original_cols);
+    key(
+        cx,
+        "+",
+        Modifiers {
+            shift: true,
+            ..primary
+        },
+    );
+    assert_eq!(font(cx), original + 2.);
+    key(cx, "-", primary);
+    assert_eq!(font(cx), original + 1.);
+    scroll(cx, tick, primary);
+    assert_eq!(font(cx), original + 2.);
+    let pixels = ScrollDelta::Pixels(point(px(0.), px(-20.)));
+    scroll(cx, pixels, primary);
+    assert_eq!(font(cx), original + 2.);
+    scroll(cx, pixels, primary);
+    assert_eq!(font(cx), original + 1.);
+    assert_eq!(
+        SettingsStore::load_from_path(&path)
+            .unwrap()
+            .settings()
+            .embedded_font_size,
+        original + 1.
+    );
+    key(cx, "0", primary);
+    assert_eq!(font(cx), original);
+    assert_eq!(cols(cx), original_cols);
+    click(cx, "btn-terminals");
+    key(cx, "+", primary);
+    assert_eq!(font(cx), original);
+    click(cx, "shortcut-zoom-in-key");
+    cx.simulate_keystrokes("ctrl-alt-z");
+    cx.run_until_parked();
+    shortcut(cx, "1");
+    key(cx, "=", primary);
+    assert_eq!(font(cx), original);
+    cx.simulate_keystrokes("ctrl-alt-z");
+    cx.run_until_parked();
+    assert_eq!(font(cx), original + 1.);
+    click(cx, "btn-terminals");
+    click(cx, "shortcuts-toggle");
+    click(cx, "tab-close-2");
+    scroll(cx, tick, primary);
+    key(cx, "-", primary);
+    key(cx, "0", primary);
+    cx.simulate_keystrokes("ctrl-alt-z");
+    assert_eq!(font(cx), original + 1.);
 }
 
 #[gpui::test]

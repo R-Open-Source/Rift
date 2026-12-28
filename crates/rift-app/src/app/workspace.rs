@@ -79,7 +79,7 @@ pub(super) enum Menu {
     Transfers,
 }
 
-pub(super) const SHORTCUTS: [(&str, &str, &str); 10] = [
+pub(super) const SHORTCUTS: [(&str, &str, &str); 13] = [
     ("library", "连接中心", "p"),
     ("search", "搜索连接或会话", "k"),
     ("new-session", "新建会话", "t"),
@@ -90,12 +90,16 @@ pub(super) const SHORTCUTS: [(&str, &str, &str); 10] = [
     ("tabs", "切换标签", "1"),
     ("close", "关闭当前标签", "w"),
     ("settings", "终端设置", "comma"),
+    ("zoom-in", "放大终端", "plus"),
+    ("zoom-out", "缩小终端", "minus"),
+    ("zoom-reset", "恢复默认字号", "0"),
 ];
 
 fn normalized_key(key: &str) -> &str {
     match key {
         "," => "comma",
-        "+" => "plus",
+        "+" | "add" | "numpadadd" => "plus",
+        "-" | "subtract" | "numpadsubtract" => "minus",
         _ => key,
     }
 }
@@ -122,9 +126,20 @@ pub(super) fn binding_from_event(event: &KeyDownEvent) -> String {
 fn default_binding(key: &str) -> String {
     if cfg!(target_os = "macos") {
         format!("cmd+{}", key.to_ascii_lowercase())
+    } else if matches!(key, "plus" | "minus" | "0") {
+        format!("ctrl+{key}")
     } else {
         format!("ctrl+shift+{}", key.to_ascii_lowercase())
     }
+}
+
+pub(super) fn zoom_modifier(mods: gpui::Modifiers) -> bool {
+    let primary = if cfg!(target_os = "macos") {
+        mods.platform && !mods.control
+    } else {
+        mods.control && !mods.platform
+    };
+    primary && !mods.alt
 }
 
 fn binding_parts(binding: &str) -> (bool, bool, bool, bool, &str) {
@@ -148,11 +163,13 @@ fn binding_parts(binding: &str) -> (bool, bool, bool, bool, &str) {
 
 impl RiftApp {
     pub(super) fn shortcut_enabled(&self, action: &str) -> bool {
-        self.settings
-            .settings()
-            .shortcuts
-            .get(action)
-            .is_none_or(|shortcut| shortcut.enabled)
+        self.settings.settings().shortcuts_enabled
+            && self
+                .settings
+                .settings()
+                .shortcuts
+                .get(action)
+                .is_none_or(|shortcut| shortcut.enabled)
     }
 
     pub(super) fn shortcut_binding(&self, action: &str, key: &str) -> String {
@@ -197,6 +214,7 @@ impl RiftApp {
             ("tabs", _) => "1–9",
             (_, "comma") => ",",
             (_, "plus") => "+",
+            (_, "minus") => "−",
             _ => key,
         };
         label.push_str(&key.to_ascii_uppercase());
@@ -214,6 +232,9 @@ impl RiftApp {
     }
 
     fn configured_action(&self, event: &KeyDownEvent) -> Option<&'static str> {
+        if !self.settings.settings().shortcuts_enabled {
+            return None;
+        }
         let mods = event.keystroke.modifiers;
         let actual_key = normalized_key(&event.keystroke.key);
         let default_mods = if cfg!(target_os = "macos") {
@@ -234,6 +255,14 @@ impl RiftApp {
                     (mods.platform, mods.control, mods.shift, mods.alt) == (cmd, ctrl, shift, alt),
                     normalized_key(key),
                 )
+            } else if id.starts_with("zoom-") {
+                // The main '+' key can be reported as '=', Shift+= or '+'.
+                let key = if id == "zoom-in" && matches!(actual_key, "=" | "equal") {
+                    actual_key
+                } else {
+                    default_key
+                };
+                (zoom_modifier(mods) && (!mods.shift || id == "zoom-in"), key)
             } else {
                 (default_mods, default_key)
             };
@@ -527,6 +556,21 @@ impl RiftApp {
                 ) =>
             {
                 self.toggle_command_input(window, cx);
+            }
+            Some(action @ ("zoom-in" | "zoom-out" | "zoom-reset"))
+                if matches!(
+                    self.focused_target,
+                    FocusedTarget::TerminalViewport | FocusedTarget::TerminalCommand
+                ) && matches!(
+                    self.active_tab().map(|t| &t.kind),
+                    Some(TabKind::LocalTerminal { .. })
+                ) =>
+            {
+                match action {
+                    "zoom-in" => self.adjust_terminal_font_size(1.),
+                    "zoom-out" => self.adjust_terminal_font_size(-1.),
+                    _ => self.reset_terminal_font_size(),
+                }
             }
             Some("tabs") => {
                 let n = usize::from(key.as_bytes()[0] - b'1');

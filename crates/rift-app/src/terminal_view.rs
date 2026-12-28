@@ -33,6 +33,7 @@ pub(crate) struct TerminalViewState {
     last_input_row: usize,
     selection_pointer: Option<Point<Pixels>>,
     scroll_remainder: f32,
+    zoom_remainder: f32,
 }
 
 impl TerminalViewState {
@@ -84,6 +85,7 @@ impl TerminalViewState {
     pub(crate) fn reset_motion(&mut self) {
         self.motion = motion::Motion::default();
         self.scroll_remainder = 0.;
+        self.zoom_remainder = 0.;
         self.offset_rows = 0.;
     }
 
@@ -172,7 +174,23 @@ impl TerminalViewState {
         }
     }
 
+    pub(crate) fn zoom_steps(&mut self, delta: gpui::ScrollDelta) -> i32 {
+        self.scroll_remainder = 0.;
+        // OS wheel preferences can report multiple text lines for a single tick.
+        let ticks = match delta {
+            gpui::ScrollDelta::Lines(lines) => lines.y.clamp(-1., 1.),
+            gpui::ScrollDelta::Pixels(pixels) => f32::from(pixels.y) / 40.,
+        };
+        if self.zoom_remainder * ticks < 0. {
+            self.zoom_remainder = 0.;
+        }
+        let total = self.zoom_remainder + ticks;
+        self.zoom_remainder = total.fract();
+        (total.trunc() as i32).clamp(-3, 3)
+    }
+
     pub(crate) fn scroll_lines(&mut self, delta: gpui::ScrollDelta) -> i32 {
+        self.zoom_remainder = 0.;
         // A line event already has exact cell units. Converting it to pixels
         // and back can lose an entire reverse wheel tick to rounding.
         let delta = match delta {

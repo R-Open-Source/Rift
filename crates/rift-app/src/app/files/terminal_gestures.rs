@@ -383,6 +383,26 @@ impl RiftApp {
         event: &gpui::ScrollEvent,
         cx: &mut Context<Self>,
     ) {
+        if crate::app::workspace::zoom_modifier(event.modifiers)
+            && !event.modifiers.shift
+            && self.file_ui.selection_drag.is_none()
+            && self.shortcut_enabled(if event.delta.pixel_delta(px(1.)).y > px(0.) {
+                "zoom-in"
+            } else {
+                "zoom-out"
+            })
+        {
+            let steps = self
+                .terminal_view_state
+                .borrow_mut()
+                .zoom_steps(event.delta);
+            if steps != 0 {
+                self.adjust_terminal_font_size(steps as f32);
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
         let lines = self
             .terminal_view_state
             .borrow_mut()

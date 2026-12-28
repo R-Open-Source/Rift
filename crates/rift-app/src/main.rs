@@ -50,6 +50,14 @@ fn main() {
             let bounds = Bounds::centered(None, size(px(1260.0), px(780.0)), cx);
             cx.spawn(async move |cx| {
                 let options = WindowOptions {
+                    #[cfg(target_os = "linux")]
+                    app_id: Some("io.ayasukaran.rtermx.local".into()),
+                    #[cfg(target_os = "linux")]
+                    icon: Some(std::sync::Arc::new(
+                        image::load_from_memory(include_bytes!("../icons/rift.png"))
+                            .expect("bundled Rift icon")
+                            .into_rgba8(),
+                    )),
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(500.), px(360.))),
                     // Our tab strip shares the native caption. Without this, AppKit can

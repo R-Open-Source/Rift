@@ -7268,11 +7268,13 @@ dependencies = [
 
 [[package]]
 name = "rift-app"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
+ "embed-resource",
  "gpui",
  "gpui_platform",
+ "image",
  "objc2-app-kit 0.3.2",
  "percent-encoding",
  "regex",
@@ -7297,7 +7299,7 @@ dependencies = [
 
 [[package]]
 name = "rift-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "directories",
  "serde",
@@ -7307,7 +7309,7 @@ dependencies = [
 
 [[package]]
 name = "rift-desktop"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "block2 0.6.2",
  "flate2",
@@ -7337,7 +7339,7 @@ dependencies = [
 
 [[package]]
 name = "rift-link"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7358,7 +7360,7 @@ dependencies = [
 
 [[package]]
 name = "rift-protocols"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -7380,7 +7382,7 @@ dependencies = [
 
 [[package]]
 name = "rift-server"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "iroh",
@@ -7396,7 +7398,7 @@ dependencies = [
 
 [[package]]
 name = "rift-terminal"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "percent-encoding",
  "rift-core",

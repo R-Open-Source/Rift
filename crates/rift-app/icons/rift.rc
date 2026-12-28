@@ -1,0 +1,2 @@
+// GPUI loads the first RT_GROUP_ICON for the native window.
+1 ICON "icons/rift.ico"

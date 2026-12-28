@@ -545,6 +545,11 @@ fn terminal_mouse_copy_and_right_paste_use_the_native_pty(cx: &mut TestAppContex
         cx.notify();
     });
     wait_for_terminal(&view, cx, "READY 运维 user@node:2222");
+    // The canvas slides inside the viewport on entry. Resolve the final
+    // layout before targeting exact columns from the viewport's origin.
+    cx.executor().advance_clock(Duration::from_millis(350));
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
     let screen = view.read_with(cx, |app, _| {
         let rift_app::TabKind::LocalTerminal { session, .. } = &app.active_tab().unwrap().kind
         else {

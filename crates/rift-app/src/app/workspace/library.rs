@@ -914,7 +914,14 @@ impl RiftApp {
         let name = profile.display_name().to_owned();
         let (badge, fg) = p.protocol_badge(kind);
         let label = match &profile.config {
-            ConnectionConfig::LocalTerminal(config) => shell_name(config),
+            ConnectionConfig::LocalTerminal(config) => {
+                let shell = shell_name(config);
+                if name.eq_ignore_ascii_case(&shell) {
+                    kind.short_label().to_owned()
+                } else {
+                    shell
+                }
+            }
             _ => kind.short_label().to_owned(),
         };
         let status = self.library_status(profile, p);
@@ -931,7 +938,20 @@ impl RiftApp {
             |cursor| cursor == &id,
         );
         let list = layout.list;
-        let wide = list && layout.width >= 580.;
+        let trimmed = name.trim();
+        let detail = (!address.is_empty()
+            && !trimmed.contains(&address)
+            && !trimmed.eq_ignore_ascii_case(&address)
+            && !trimmed.eq_ignore_ascii_case(&profile.endpoint_summary()))
+        .then_some(address);
+        let hover = self
+            .ssh_route_hint(profile)
+            .or_else(|| if list { None } else { detail.clone() });
+        let meters = if list {
+            self.host_meters(profile, layout.width, p)
+        } else {
+            None
+        };
         let tint = if focused {
             p.accent_soft
         } else if list {
@@ -985,10 +1005,26 @@ impl RiftApp {
             .line_height(px(16.))
             .text_color(p.text_muted)
             .min_w(px(0.))
-            .child(div().min_w(px(0.)).truncate().child(label.clone()))
-            .when_some(status, |s, (label, color)| {
-                s.child(div().text_color(color).child(label))
-            });
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .max_w(px(96.))
+                    .truncate()
+                    .text_color(if list { fg } else { p.text_muted })
+                    .child(label),
+            )
+            .when_some(detail.filter(|_| list), |s, text| {
+                s.child(
+                    element(format!("library-address-{}", profile.id))
+                        .min_w(px(0.))
+                        .truncate()
+                        .child(text),
+                )
+            })
+            .when_some(
+                status.filter(|(_, color)| !list || *color != p.success),
+                |s, (label, color)| s.child(div().flex_shrink_0().text_color(color).child(label)),
+            );
         let mut entry =
             element(format!("open-{open_id}"))
                 .min_w(px(0.))
@@ -996,13 +1032,7 @@ impl RiftApp {
                 .flex()
                 .justify_center()
                 .button_motion()
-                .when(!address.is_empty(), |s| {
-                    s.tooltip(hint(
-                        self.ssh_route_hint(profile)
-                            .unwrap_or_else(|| address.clone()),
-                        p,
-                    ))
-                })
+                .when_some(hover, |s, text| s.tooltip(hint(text, p)))
                 .bg(tint)
                 .rounded(px(if list { 7. } else { 10. }))
                 .border_1()
@@ -1041,31 +1071,8 @@ impl RiftApp {
             .gap(px(11.))
             .px(px(if list { 10. } else { 14. }))
             .child(mark);
-        if wide {
-            entry = entry
-                .child(div().w(gpui::relative(0.26)).min_w(px(0.)).child(primary))
-                .child(
-                    div()
-                        .w(px(88.))
-                        .truncate()
-                        .text_size(px(12.))
-                        .text_color(fg)
-                        .child(label),
-                )
-                .child(
-                    element(format!("library-address-{}", profile.id))
-                        .flex_1()
-                        .min_w(px(0.))
-                        .text_size(px(12.))
-                        .text_color(p.text_muted)
-                        .truncate()
-                        .child(address),
-                )
-                .when_some(status, |s, (label, color)| {
-                    s.child(div().text_size(px(11.)).text_color(color).child(label))
-                });
-        } else {
-            entry = entry.child(
+        entry = entry
+            .child(
                 div()
                     .flex_1()
                     .min_w(px(0.))
@@ -1074,9 +1081,9 @@ impl RiftApp {
                     .gap(px(1.))
                     .child(primary)
                     .child(caption),
-            );
-        }
-        entry = entry.child(options);
+            )
+            .when_some(meters, |s, meters| s.child(meters))
+            .child(options);
         entry.into_any_element()
     }
 

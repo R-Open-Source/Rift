@@ -7330,6 +7330,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "ssh-key",
+ "sysinfo 0.37.2",
  "tempfile",
  "trash",
  "uuid",

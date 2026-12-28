@@ -1500,6 +1500,65 @@ fn pinned_transfer_reuses_its_pair_and_keeps_glass_actions_out_of_the_footer(
 }
 
 #[gpui::test]
+fn list_addresses_are_unique_and_disconnected_hosts_do_not_poll(cx: &mut TestAppContext) {
+    let mut store = ProfileStore::with_starter_profiles();
+    for (id, name) in [
+        ("exact", "dev@node.example"),
+        ("alias", "开发主机"),
+        ("full", "ssh://dev@node.example:22"),
+    ] {
+        store
+            .add(ConnectionProfile::new(
+                id,
+                name,
+                ConnectionConfig::Ssh(SshConfig {
+                    host: "node.example".into(),
+                    username: "dev".into(),
+                    ..Default::default()
+                }),
+            ))
+            .unwrap();
+    }
+    let (view, cx) = cx.add_window_view(|_, cx| RiftApp::new(store, cx));
+    cx.simulate_resize(size(px(1140.), px(640.)));
+    cx.run_until_parked();
+    click(cx, "library-list");
+    assert!(cx.debug_bounds("library-address-exact").is_none());
+    assert!(cx.debug_bounds("library-address-full").is_none());
+    assert!(cx.debug_bounds("library-address-alias").is_some());
+    assert!(cx.debug_bounds("host-latency-exact").is_none());
+    assert!(cx.debug_bounds("host-cpu-alias").is_none());
+    assert!(cx.debug_bounds("host-cpu-local-default").is_some());
+    assert!(cx.debug_bounds("host-memory-local-default").is_some());
+    assert!(cx.debug_bounds("host-disk-local-default").is_some());
+    assert!(cx.debug_bounds("host-latency-local-default").is_none());
+    for width in [530., 700., 840., 920., 1000., 1300.] {
+        cx.simulate_resize(size(px(width), px(640.)));
+        cx.run_until_parked();
+        let row = cx.debug_bounds("open-local-default").unwrap();
+        let menu = cx.debug_bounds("profile-more-local-default").unwrap();
+        assert!(menu.right() <= row.right(), "{width} clipped the menu");
+        for metric in [
+            "host-cpu-local-default",
+            "host-gpu-local-default",
+            "host-memory-local-default",
+            "host-disk-local-default",
+        ] {
+            if let Some(bounds) = cx.debug_bounds(metric) {
+                assert!(
+                    bounds.right() <= menu.left() && bounds.left() > row.left() + px(120.),
+                    "{metric} at {width}"
+                );
+            }
+        }
+    }
+    click(cx, "library-grid");
+    assert!(cx.debug_bounds("host-cpu-local-default").is_none());
+    assert!(cx.debug_bounds("library-address-alias").is_none());
+    view.read_with(cx, |app, _| assert!(app.tabs().is_empty()));
+}
+
+#[gpui::test]
 fn compact_cards_show_names_and_shell_without_a_third_line(cx: &mut TestAppContext) {
     let mut store = ProfileStore::with_starter_profiles();
     let mut bucket =

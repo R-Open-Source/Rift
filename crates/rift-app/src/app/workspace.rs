@@ -8,6 +8,7 @@ use gpui::{
 pub(super) mod glass;
 mod groups;
 mod library;
+mod metrics;
 pub(super) mod motion;
 mod picker;
 mod systems;
@@ -28,6 +29,7 @@ pub(super) struct Workspace {
     blurred: Option<bool>,
     activation: Option<gpui::Subscription>,
     library: library::Library,
+    meters: metrics::Meters,
     pub(super) groups: groups::Groups,
     picker: picker::Picker,
     systems: std::collections::HashMap<u64, systems::Observation>,
@@ -736,6 +738,7 @@ impl RiftApp {
             },
             None => self.render_connection_center(available, p, cx),
         };
+        self.ui.meters.sync(cx);
         let terminal = matches!(
             self.active_tab().map(|tab| &tab.kind),
             Some(TabKind::LocalTerminal { .. })

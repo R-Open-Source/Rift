@@ -17,6 +17,7 @@ pub use credentials::{CredentialVault, LoginKey, STORE_NAME, StoredLogin};
 pub use ssh::keys::{generate_key, public_companion, read_public_key};
 pub use ssh::{SshLink, SshOptions, SshPrompt, change_forward, handle_askpass};
 mod external_terminal;
+pub mod host_stats;
 pub mod host_system;
 mod pty;
 mod storage;

@@ -830,6 +830,54 @@ fn ssh_system_icon_is_learned_once_per_login_and_cached_for_the_library(cx: &mut
         let b = app.tabs()[1].ssh_socket().unwrap();
         assert_ne!(a, b);
     });
+    assert_eq!(count("a.stats-open"), 0, "no polling while in the terminal");
+    click(cx, "show-connections");
+    assert_eq!(count("a.stats-open"), 0, "no polling in card view");
+    click(cx, "library-list");
+    let wait_for_reading = |cx: &mut gpui::VisualTestContext, id: &'static str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while cx.debug_bounds(id).is_none() {
+            cx.executor().advance_clock(Duration::from_millis(100));
+            cx.run_until_parked();
+            assert!(Instant::now() < deadline, "missing {id}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    wait_for_reading(cx, "host-cpu-machine-37%");
+    for id in [
+        "host-gpu-machine-68%",
+        "host-memory-machine-52%",
+        "host-disk-machine-84%",
+        "host-latency-machine",
+    ] {
+        assert!(cx.debug_bounds(id).is_some(), "missing {id}");
+    }
+    cx.executor().advance_clock(Duration::from_secs(6));
+    cx.run_until_parked();
+    wait_for_reading(cx, "host-cpu-machine-42%");
+    assert_eq!(
+        count("a.stats-open"),
+        1,
+        "one monitor even with duplicate tabs"
+    );
+    assert_eq!(count("a.logins"), 2);
+    assert_eq!(count("a.shells"), 2);
+    click(cx, "library-grid");
+    let end = Instant::now() + Duration::from_secs(4);
+    while count("a.stats-close") == 0 {
+        cx.run_until_parked();
+        assert!(Instant::now() < end, "monitor survived switching to cards");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    click(cx, "tab-select-2");
+    view.read_with(cx, |app, _| {
+        let TabKind::LocalTerminal { session, .. } = &app.active_tab().unwrap().kind else {
+            unreachable!()
+        };
+        assert!(session.is_alive());
+        let screen = session.snapshot().lines.join("\n");
+        assert!(!screen.contains("rift-host-stats") && !screen.contains("rift-pong"));
+    });
     click(cx, "tab-close-2");
     assert_eq!(view.read_with(cx, |app, _| app.active_tab().unwrap().id), 1);
     click(cx, "tab-close-1");

@@ -201,6 +201,29 @@ async def run(base):
                     package.add(root / "src" / filename, arcname=filename)
 
         async def command(process):
+            if (process.command or "").startswith("/bin/sh -c '# rift-host-stats-v1\n"):
+                # Emulate only the fixed telemetry protocol, never execute the requested script.
+                with (base / f"{name}.stats-open").open("a") as log:
+                    log.write("open\n")
+                process.stdout.write("rift-ready\n")
+                samples = 0
+                try:
+                    while True:
+                        request = (await process.stdin.readline()).strip()
+                        if request == "ping":
+                            process.stdout.write("rift-pong\n")
+                        elif request == "sample":
+                            samples += 1
+                            cpu = 37 if samples == 1 else 42
+                            data = f"cpu {cpu}\ngpu 12\ngpu 68\nmem 52\ndisk 84\n" if name == "a" else "cpu 14\nmem 32\ndisk 21\n"
+                            process.stdout.write(data + "rift-end\n")
+                        else:
+                            break
+                finally:
+                    with (base / f"{name}.stats-close").open("a") as log:
+                        log.write("close\n")
+                process.exit(0)
+                return
             if process.command == "uname -s && cat /etc/os-release || ver":
                 with (base / f"{name}.os-checks").open("a") as log:
                     log.write("os\n")

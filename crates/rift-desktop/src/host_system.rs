@@ -170,14 +170,9 @@ fn system_reply(text: &str) -> Option<HostSystem> {
 /// A separate, non-interactive channel on a proven active master. If it
 /// disappears, ProxyCommand=false prevents a fresh connection or login.
 #[cfg(unix)]
-pub fn from_ssh_master(socket: &std::path::Path) -> Option<HostSystem> {
-    use std::{
-        io::Read,
-        process::{Command, Stdio},
-        time::{Duration, Instant},
-    };
-    let mut child = Command::new("ssh")
-        .args(["-F", "/dev/null", "-S"])
+pub(crate) fn master_command(socket: &std::path::Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new("ssh");
+    cmd.args(["-F", "/dev/null", "-S"])
         .arg(socket)
         .args([
             "-T",
@@ -189,10 +184,21 @@ pub fn from_ssh_master(socket: &std::path::Path) -> Option<HostSystem> {
             "-oClearAllForwardings=yes",
             "--",
             "rift-session",
-            "uname -s && cat /etc/os-release || ver",
         ])
+        .stderr(std::process::Stdio::null());
+    cmd
+}
+
+#[cfg(unix)]
+pub fn from_ssh_master(socket: &std::path::Path) -> Option<HostSystem> {
+    use std::{
+        io::Read,
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+    let mut child = master_command(socket)
+        .arg("uname -s && cat /etc/os-release || ver")
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()
         .ok()?;

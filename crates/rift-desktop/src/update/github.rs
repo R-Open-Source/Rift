@@ -36,9 +36,58 @@ fn parse(bytes: &[u8], current: &str) -> Result<Check> {
     if release.draft || release.prerelease || !latest.pre.is_empty() {
         return Ok(Check::NoRelease);
     }
-    if !latest.cmp_precedence(&version(current)?).is_gt() {
+    check_asset(release, latest, &version(current)?)
+}
+
+// GitHub's /latest excludes previews, even for a plain vX.Y.Z tag. Manual
+// checks use the published list and compare semantic versions, not tag dates.
+fn parse_published(bytes: &[u8], current: &str) -> Result<Check> {
+    let releases: Vec<Release> =
+        serde_json::from_slice(bytes).map_err(|_| "无法读取 GitHub 发布列表")?;
+    let current = version(current)?;
+    let mut candidates = releases
+        .into_iter()
+        .filter(|release| !release.draft)
+        .filter_map(|release| {
+            let tag = &release.tag_name;
+            let v = version(tag.strip_prefix('v').unwrap_or(tag)).ok()?;
+            Some((v, release))
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by(|(a, ra), (b, rb)| {
+        b.cmp_precedence(a)
+            .then_with(|| ra.prerelease.cmp(&rb.prerelease))
+    });
+    let mut missing = None;
+    let name = asset_name();
+    for (v, release) in candidates {
+        if !v.cmp_precedence(&current).is_gt() {
+            return missing.map_or(Ok(Check::Current), Err);
+        }
+        // A preview limited to another architecture shouldn't hide a newer
+        // compatible version. A bad digest on a matching package is an error.
+        if !release
+            .assets
+            .iter()
+            .any(|a| a.name == name && a.state == "uploaded")
+        {
+            missing.get_or_insert_with(|| format!("GitHub v{v} 暂未提供适用于本机的更新包"));
+            continue;
+        }
+        return check_asset(release, v, &current);
+    }
+    missing.map_or(Ok(Check::NoRelease), Err)
+}
+
+fn check_asset(
+    release: Release,
+    latest: semver::Version,
+    current: &semver::Version,
+) -> Result<Check> {
+    if !latest.cmp_precedence(current).is_gt() {
         return Ok(Check::Current);
     }
+    let prerelease = release.prerelease || !latest.pre.is_empty();
     let name = asset_name();
     let mut assets = release
         .assets
@@ -59,7 +108,10 @@ fn parse(bytes: &[u8], current: &str) -> Result<Check> {
         latest,
         asset.size,
         digest,
-        Source::Github { id: Some(asset.id) },
+        Source::Github {
+            id: Some(asset.id),
+            prerelease,
+        },
     )
     .map(Check::Available)
 }
@@ -71,9 +123,12 @@ fn allowed(url: &Url) -> bool {
         && url.password().is_none()
         && match url.host_str() {
             Some("github.com") => url.path().starts_with("/R-Open-Source/Rift/releases/"),
-            Some("api.github.com") => url
-                .path()
-                .starts_with("/repos/R-Open-Source/Rift/releases/"),
+            Some("api.github.com") => {
+                url.path() == "/repos/R-Open-Source/Rift/releases"
+                    || url
+                        .path()
+                        .starts_with("/repos/R-Open-Source/Rift/releases/")
+            }
             Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com") => true,
             _ => false,
         }
@@ -165,9 +220,21 @@ fn parse_manifest(bytes: &[u8], current: &str) -> Result<Check> {
         v,
         manifest.size,
         &manifest.sha256,
-        Source::Github { id: None },
+        Source::Github {
+            id: None,
+            prerelease: false,
+        },
     )
     .map(Check::Available)
+}
+
+pub(super) fn published() -> Result<Check> {
+    published_since(VERSION)
+}
+
+fn published_since(current: &str) -> Result<Check> {
+    let response = get(format!("{RELEASES}?per_page=20"), false)?;
+    parse_published(&metadata(response)?, current)
 }
 
 pub(super) fn latest() -> Result<Check> {
@@ -236,7 +303,13 @@ mod tests {
             panic!()
         };
         assert_eq!(update.size(), 100);
-        assert!(matches!(update.source, Source::Github { id: Some(51) }));
+        assert!(matches!(
+            update.source,
+            Source::Github {
+                id: Some(51),
+                prerelease: false
+            }
+        ));
         for current in ["1.10.0", "1.10.0+local", "2.0.0"] {
             assert!(matches!(read(&release, current), Ok(Check::Current)));
         }
@@ -249,6 +322,50 @@ mod tests {
         assert!(matches!(read(&release, "0.1.0"), Ok(Check::NoRelease)));
         release["tag_name"] = json!("invalid");
         assert!(read(&release, "0.1.0").is_err());
+    }
+
+    #[test]
+    fn manual_checks_choose_the_newest_compatible_published_version() {
+        let mut preview = fixture();
+        preview["prerelease"] = json!(true);
+        let mut stable = fixture();
+        stable["tag_name"] = json!("v1.9.0");
+        let mut other = fixture();
+        other["tag_name"] = json!("v2.0.0");
+        other["assets"][1]["name"] = json!("foreign.zip");
+        let mut draft = fixture();
+        draft["tag_name"] = json!("v3.0.0");
+        draft["draft"] = json!(true);
+        let read = |items: serde_json::Value| {
+            parse_published(&serde_json::to_vec(&items).unwrap(), "1.8.0")
+        };
+        let Check::Available(update) = read(json!([stable, draft, other, preview])).unwrap() else {
+            panic!()
+        };
+        assert!(update.is_prerelease());
+        assert_eq!(update.version(), "1.10.0");
+        assert!(!update.is_local());
+        assert!(matches!(read(json!([draft])), Ok(Check::NoRelease)));
+        assert!(read(json!([other])).is_err());
+        preview["tag_name"] = json!("v1.8.0");
+        assert!(matches!(read(json!([preview])), Ok(Check::Current)));
+        preview["tag_name"] = json!("v1.10.0-rc.1");
+        preview["prerelease"] = json!(false);
+        let Check::Available(rc) = read(json!([preview])).unwrap() else {
+            panic!()
+        };
+        assert!(rc.is_prerelease());
+        preview["assets"][1]["digest"] = json!(null);
+        assert!(read(json!([preview, stable])).is_err());
+        preview["tag_name"] = json!("some-other-product");
+        let Check::Available(update) = read(json!([preview, stable])).unwrap() else {
+            panic!()
+        };
+        assert!(!update.is_prerelease());
+        assert_eq!(update.version(), "1.9.0");
+        assert!(allowed(
+            &Url::parse(&format!("{RELEASES}?per_page=20")).unwrap()
+        ));
     }
 
     #[test]
@@ -279,7 +396,10 @@ mod tests {
         assert!(matches!(
             read(&data),
             Ok(Check::Available(Update {
-                source: Source::Github { id: None },
+                source: Source::Github {
+                    id: None,
+                    prerelease: false
+                },
                 ..
             }))
         ));
@@ -290,6 +410,28 @@ mod tests {
         data["version"] = json!("2.0.0");
         data["asset"] = json!("other.zip");
         assert!(read(&data).is_err());
+    }
+
+    /// Post-publish smoke test. Fetch and verify the package in a disposable
+    /// directory without ever installing or launching the downloaded program.
+    #[test]
+    #[ignore = "requires the current release to be public on GitHub"]
+    fn published_package_passes_the_native_update_path() {
+        use crate::update::{Progress, archive};
+        let Check::Available(update) = published_since("0.0.0").unwrap() else {
+            panic!("missing public release");
+        };
+        assert_eq!(update.version(), VERSION);
+        let id = match update.source {
+            Source::Github { id, .. } => id,
+            #[cfg(target_os = "macos")]
+            Source::Local { .. } => panic!("expected a GitHub asset"),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let progress = Progress::default();
+        let stream = download(id, &update.version).unwrap();
+        archive::prepare(stream, &update, &progress, dir.path()).unwrap();
+        assert_eq!(progress.received(), update.size());
     }
 
     #[test]

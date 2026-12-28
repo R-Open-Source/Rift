@@ -20,7 +20,8 @@ pub(super) struct Updates {
     state: State,
     last_check: Option<Instant>,
     running_build: Option<String>,
-    last_local_build: Option<u64>,
+    // Development bundles can expose a staged package alongside GitHub results.
+    local: Option<Update>,
 }
 
 fn build_time(stamp: u64) -> Option<String> {
@@ -39,12 +40,13 @@ impl Updates {
             state: State::Idle,
             last_check: None,
             running_build: None,
-            last_local_build: None,
+            local: None,
         }
     }
 
     pub(super) fn badge(&self) -> bool {
         matches!(self.state, State::Available(_) | State::Installed(..))
+            || (self.local.is_some() && self.can_check())
     }
 
     fn can_check(&self) -> bool {
@@ -102,7 +104,7 @@ impl RiftApp {
                 // A local developer package may have appeared since the last
                 // network check. Never make a GitHub request on this timer.
                 if let Some(client) = check
-                    && let Ok(Some(update)) = cx
+                    && let Ok(local) = cx
                         .background_executor()
                         .spawn(async move { client.check_local() })
                         .await
@@ -110,10 +112,10 @@ impl RiftApp {
                     let _ = this.update(cx, |app, cx| {
                         if app.settings.settings().auto_check_updates
                             && app.updates.can_check()
-                            && app.updates.last_local_build != update.local_build()
+                            && app.updates.local.as_ref().and_then(Update::local_build)
+                                != local.as_ref().and_then(Update::local_build)
                         {
-                            app.updates.last_local_build = update.local_build();
-                            app.updates.state = State::Available(update);
+                            app.updates.local = local;
                             cx.notify();
                         }
                     });
@@ -132,25 +134,32 @@ impl RiftApp {
         let previous = std::mem::replace(&mut self.updates.state, State::Checking);
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = cx
+            let (local, result) = cx
                 .background_executor()
-                .spawn(async move { client.check() })
+                .spawn(async move {
+                    let local = client.check_local();
+                    let github = if automatic {
+                        client.check_stable()
+                    } else {
+                        client.check()
+                    };
+                    (local, github)
+                })
                 .await;
             let _ = this.update(cx, |app, cx| {
+                if automatic && !app.settings.settings().auto_check_updates {
+                    app.updates.state = previous;
+                    cx.notify();
+                    return;
+                }
+                if let Ok(update) = local {
+                    app.updates.local = update;
+                }
                 app.updates.state = match result {
-                    _ if automatic && !app.settings.settings().auto_check_updates => previous,
-                    Ok(Check::Available(update)) => {
-                        app.updates.last_local_build = update.local_build();
-                        State::Available(update)
-                    }
+                    Ok(Check::Available(update)) => State::Available(update),
                     _ if automatic => previous,
-                    Ok(Check::Current | Check::NoRelease)
-                        if app.updates.running_build.is_some() =>
-                    {
-                        State::Current("未发现更新的本地构建或正式版")
-                    }
-                    Ok(Check::Current) => State::Current("已是最新版本"),
-                    Ok(Check::NoRelease) => State::Current("暂无适用于本机的正式更新包"),
+                    Ok(Check::Current) => State::Current("GitHub · 已是最新版本"),
+                    Ok(Check::NoRelease) => State::Current("GitHub · 暂无发布版本"),
                     Err(err) => State::Failed(err),
                 };
                 cx.notify();
@@ -159,11 +168,17 @@ impl RiftApp {
         .detach();
     }
 
-    fn install_update(&mut self, cx: &mut Context<Self>) {
-        let State::Available(update) = &self.updates.state else {
-            return;
+    fn install_update(&mut self, local_package: bool, cx: &mut Context<Self>) {
+        let update = match &self.updates.state {
+            State::Available(update) if !local_package => update.clone(),
+            _ if local_package && self.updates.can_check() => {
+                let Some(local) = self.updates.local.clone() else {
+                    return;
+                };
+                local
+            }
+            _ => return,
         };
-        let update = update.clone();
         let client = self.updates.client.clone();
         let progress = Arc::new(Progress::default());
         self.updates.state = State::Downloading(update.clone(), progress.clone());
@@ -198,6 +213,7 @@ impl RiftApp {
             let _ = this.update(cx, |app, cx| {
                 app.updates.state = match result {
                     Ok(installed) => State::Installed(Arc::new(installed), String::new()),
+                    Err(_) if progress.cancelled() && update.is_local() => State::Idle,
                     Err(_) if progress.cancelled() => State::Available(update),
                     Err(error) => State::Failed(error),
                 };
@@ -296,12 +312,12 @@ impl RiftApp {
                 buttons = buttons.child(icon_button(
                     "update-refresh",
                     Icon::Restart,
-                    "重新检查",
+                    "重新检查 GitHub 更新",
                     p,
                     cx.listener(|app, _, _, cx| app.check_updates(false, cx)),
                 ));
-                let label = if update.is_local() {
-                    "更新本地版"
+                let label = if update.is_prerelease() {
+                    "安装预发布版"
                 } else {
                     "下载并更新"
                 };
@@ -310,21 +326,19 @@ impl RiftApp {
                     label,
                     true,
                     p,
-                    cx.listener(|app, _, _, cx| app.install_update(cx)),
+                    cx.listener(|app, _, _, cx| app.install_update(false, cx)),
                 ));
                 color = p.accent;
-                if let Some(date) = update.local_build().and_then(build_time) {
-                    format!(
-                        "可更新至本地构建 {date}  ·  {}",
-                        format_bytes(update.size())
-                    )
-                } else {
-                    format!(
-                        "正式版 v{}  ·  {}",
-                        update.version(),
-                        format_bytes(update.size())
-                    )
-                }
+                format!(
+                    "GitHub · {} v{}  ·  {}",
+                    if update.is_prerelease() {
+                        "预发布版"
+                    } else {
+                        "正式版"
+                    },
+                    update.version(),
+                    format_bytes(update.size())
+                )
             }
             State::Downloading(update, progress) => {
                 let received = progress.received();
@@ -401,7 +415,7 @@ impl RiftApp {
                         .items_center()
                         .text_size(px(12.))
                         .text_color(p.text_muted)
-                        .child("检查中…"),
+                        .child("正在检查 GitHub…"),
                 );
                 String::new()
             }
@@ -412,7 +426,9 @@ impl RiftApp {
             State::Current(label) => label.to_string(),
             State::Idle => String::new(),
         };
-        if self.updates.can_check() && !matches!(self.updates.state, State::Available(_)) {
+        let show_check =
+            self.updates.can_check() && !matches!(self.updates.state, State::Available(_));
+        if show_check {
             buttons = buttons.child(action_button(
                 "update-check",
                 "检查更新",
@@ -473,6 +489,37 @@ impl RiftApp {
                         .child(message),
                 )
             })
+            .when_some(
+                self.updates.local.as_ref().filter(|_| show_check),
+                |s, update| {
+                    let date = update
+                        .local_build()
+                        .and_then(build_time)
+                        .unwrap_or_default();
+                    s.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .text_size(px(12.))
+                            .text_color(p.text_secondary)
+                            .child(format!(
+                                "本地版 v{}  ·  {date}  ·  {}",
+                                update.version(),
+                                format_bytes(update.size())
+                            ))
+                            .child(action_button(
+                                "update-local-install",
+                                "更新本地版",
+                                false,
+                                p,
+                                cx.listener(|app, _, _, cx| app.install_update(true, cx)),
+                            )),
+                    )
+                },
+            )
             .when_some(fraction, |s, part| {
                 s.child(
                     div().h(px(3.)).rounded_full().bg(p.bg_surface_alt).child(

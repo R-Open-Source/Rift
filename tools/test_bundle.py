@@ -20,6 +20,14 @@ class MacBundleTests(unittest.TestCase):
         self.primary = self.build / "Rift.app"
         (self.build / "rift").write_bytes(b"app")
 
+    @patch("tools.bundle.subprocess.check_output")
+    def test_reject_stale_binary_even_when_build_is_skipped(self, version):
+        version.return_value = "Rift 0.0.1\n"
+        with self.assertRaises(RuntimeError):
+            bundle.verify_version(self.build)
+        version.return_value = f"Rift {bundle.VERSION}\n"
+        bundle.verify_version(self.build)
+
     @patch("tools.bundle.subprocess.run")
     @patch("tools.bundle.subprocess.check_output")
     def test_publish_beside_legacy_live_bundles(self, processes, commands):
@@ -123,10 +131,12 @@ class MacBundleTests(unittest.TestCase):
             self.assertTrue(dest.name.startswith("rift-"))
             self.assertNotIn("RiftBuildRoot", info)
             self.assertEqual(info["CFBundleShortVersionString"], bundle.VERSION)
+            self.assertEqual(info["CFBundleVersion"], bundle.VERSION)
         self.assertFalse(self.primary.exists())
         data = json.loads(dest.with_suffix(".json").read_text())
         self.assertNotIn("build", data)
         self.assertEqual(data["asset"], dest.name)
+        self.assertEqual(data["version"], bundle.VERSION)
         self.assertEqual(data["sha256"], hashlib.sha256(dest.read_bytes()).hexdigest())
 
     @patch("tools.bundle.subprocess.check_output", side_effect=OSError("no ps"))

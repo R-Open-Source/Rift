@@ -8,8 +8,34 @@ fn main() {
     if let Some(code) = rift_desktop::handle_askpass() {
         std::process::exit(code);
     }
+    let arg = std::env::args_os().nth(1);
+    if arg.as_ref().is_some_and(|a| a == "--version" || a == "-V") {
+        println!("Rift {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    if arg.as_ref().is_some_and(|a| a == "--check-update") {
+        use rift_desktop::update::{Check, Updater, VERSION};
+        match Updater::current().check() {
+            Ok(Check::Available(update)) => println!(
+                "Rift v{VERSION} · GitHub {} v{}",
+                if update.is_prerelease() {
+                    "预发布版"
+                } else {
+                    "正式版"
+                },
+                update.version()
+            ),
+            Ok(Check::Current) => println!("Rift v{VERSION} · GitHub 已是最新版本"),
+            Ok(Check::NoRelease) => println!("Rift v{VERSION} · GitHub 暂无发布版本"),
+            Err(error) => {
+                eprintln!("检查 GitHub 更新失败，{error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     #[cfg(unix)]
-    if std::env::args_os().nth(1).is_some_and(|arg| arg == "ctl") {
+    if arg.is_some_and(|arg| arg == "ctl") {
         std::process::exit(rift_desktop::control::run_cli());
     }
     gpui_platform::application()

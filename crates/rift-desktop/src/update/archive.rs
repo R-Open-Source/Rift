@@ -140,7 +140,10 @@ mod tests {
             version(VERSION).unwrap(),
             data.len() as u64,
             &format!("{:x}", Sha256::digest(data)),
-            Source::Github { id: Some(1) },
+            Source::Github {
+                id: Some(1),
+                prerelease: false,
+            },
         )
         .unwrap()
     }

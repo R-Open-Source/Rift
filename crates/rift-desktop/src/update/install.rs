@@ -117,10 +117,13 @@ impl Updater {
         Ok(None)
     }
 
+    /// A manual check always queries the official repository, including previews.
+    /// Local staging is independent and must never mask a GitHub result.
     pub fn check(&self) -> Result<Check> {
-        if let Some(local) = self.check_local()? {
-            return Ok(Check::Available(local));
-        }
+        github::published()
+    }
+
+    pub fn check_stable(&self) -> Result<Check> {
         github::latest()
     }
 
@@ -136,7 +139,7 @@ impl Updater {
             .tempdir_in(location.parent())
             .map_err(|_| "无法创建临时更新目录，请检查权限和空间")?;
         let input: Box<dyn Read> = match update.source {
-            Source::Github { id } => Box::new(github::download(id, &update.version)?),
+            Source::Github { id, .. } => Box::new(github::download(id, &update.version)?),
             #[cfg(target_os = "macos")]
             Source::Local { build } => Box::new(
                 File::open(location.local_archive(build)?).map_err(|_| "无法读取本地更新包")?,

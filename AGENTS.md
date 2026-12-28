@@ -1,3 +1,8 @@
+# 版本与交付
+
+- 按用户要求，每次交付包含改动的新版 Rift 时都递增版本号。以根目录 `Cargo.toml` 的 `workspace.package.version` 为准，同步 `Cargo.lock`。一次交付中的重试、测试和多平台构建沿用同一版本。
+- 核对设置页、`rift --version`、`rift-server --version`、macOS 应用信息和各平台更新清单。发 GitHub Release 时确认标签、版本号、发布类型和实际附件一致。报告时区分本地更新、代码推送与公开发布。
+
 # 临时工作区与构建产物
 
 - 任务完成后清理本次创建且已不再使用的临时 Git worktree，不删除主工作区、正在使用的工作区、未交付修改、分支或用户数据。

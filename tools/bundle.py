@@ -28,6 +28,14 @@ LICENSES = {
 }
 
 
+def verify_version(build):
+    """Do not label an out-of-date executable with the workspace version."""
+    binary = build / ("rift.exe" if sys.platform == "win32" else "rift")
+    version = subprocess.check_output([str(binary), "--version"], text=True, timeout=20).strip()
+    if version != f"Rift {VERSION}":
+        raise RuntimeError(f"程序版本与 Cargo.toml 中的 {VERSION} 不一致，请重新构建")
+
+
 def install(binary, dest):
     dest.parent.mkdir(parents=True, exist_ok=True)
     temp = dest.with_name(f".{dest.name}.{os.getpid()}.new")
@@ -116,7 +124,7 @@ def package_mac(build, *, stage_update=False, release_asset=False):
             CFBundleDisplayName="Rift", CFBundleExecutable="rift",
             CFBundleIdentifier=BUNDLE_ID, CFBundleName="Rift",
             CFBundlePackageType="APPL", CFBundleShortVersionString=VERSION,
-            CFBundleVersion="1", NSHighResolutionCapable=True,
+            CFBundleVersion=VERSION, NSHighResolutionCapable=True,
         )
         install(APP_ICON, app / "Resources/rift-icon.png")
         info["CFBundleIconFile"] = "rift-icon.png"
@@ -175,6 +183,7 @@ if __name__ == "__main__":
             cmd.append("--release")
         subprocess.run(cmd, cwd=ROOT, check=True)
     build_dir = ROOT / os.environ.get("CARGO_TARGET_DIR", "target") / ("release" if args.release else "debug")
+    verify_version(build_dir)
     if sys.platform == "darwin":
         print(package_mac(build_dir, stage_update=args.stage_update, release_asset=args.update_asset))
     elif args.update_asset:

@@ -37,16 +37,21 @@ jobs:
         run: |
           python - <<'PY'
           from pathlib import Path
-          import hashlib, json, zipfile
+          import hashlib, json, plistlib, tomllib, zipfile
+          version = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["version"]
           root = Path("target/release/updates")
           archive, = root.glob("rift-*.zip")
           meta = json.loads(archive.with_suffix(".json").read_bytes())
-          if (meta["asset"] != archive.name or meta["size"] != archive.stat().st_size
+          if (meta["version"] != version or meta["asset"] != archive.name or meta["size"] != archive.stat().st_size
                   or meta["sha256"] != hashlib.sha256(archive.read_bytes()).hexdigest()):
               raise SystemExit("The update manifest does not match the package")
           with zipfile.ZipFile(archive) as contents:
               if contents.testzip() is not None:
                   raise SystemExit("Damaged update archive")
+              if archive.name.startswith("rift-macos-"):
+                  info = plistlib.loads(contents.read("Rift.app/Contents/Info.plist"))
+                  if info["CFBundleShortVersionString"] != version or info["CFBundleVersion"] != version:
+                      raise SystemExit("The macOS package has a stale version")
           PY
       - uses: actions/upload-artifact@v4
         with:

@@ -7268,7 +7268,7 @@ dependencies = [
 
 [[package]]
 name = "rift-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "gpui",
@@ -7297,7 +7297,7 @@ dependencies = [
 
 [[package]]
 name = "rift-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "directories",
  "serde",
@@ -7307,7 +7307,7 @@ dependencies = [
 
 [[package]]
 name = "rift-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "block2 0.6.2",
  "flate2",
@@ -7337,7 +7337,7 @@ dependencies = [
 
 [[package]]
 name = "rift-link"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7358,7 +7358,7 @@ dependencies = [
 
 [[package]]
 name = "rift-protocols"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -7380,7 +7380,7 @@ dependencies = [
 
 [[package]]
 name = "rift-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "iroh",
@@ -7396,7 +7396,7 @@ dependencies = [
 
 [[package]]
 name = "rift-terminal"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "percent-encoding",
  "rift-core",

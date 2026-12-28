@@ -38,6 +38,7 @@ pub enum Check {
 enum Source {
     Github {
         id: Option<u64>,
+        prerelease: bool,
     },
     #[cfg(target_os = "macos")]
     Local {
@@ -82,6 +83,16 @@ impl Update {
             #[cfg(target_os = "macos")]
             Source::Local { build } => Some(build),
         }
+    }
+
+    pub fn is_prerelease(&self) -> bool {
+        matches!(
+            self.source,
+            Source::Github {
+                prerelease: true,
+                ..
+            }
+        )
     }
 
     pub fn is_local(&self) -> bool {

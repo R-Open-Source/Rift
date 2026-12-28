@@ -71,6 +71,10 @@ async fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     let command = args.next().unwrap_or_else(|| "serve".to_owned());
     match command.as_str() {
+        "--version" | "-V" => {
+            println!("RiftServer {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
         "help" | "--help" | "-h" => {
             println!("{HELP}");
             return Ok(());

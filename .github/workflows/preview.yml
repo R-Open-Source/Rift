@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm, windows-2025, macos-15, macos-15-intel]
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, windows-2025, macos-latest, macos-15-intel]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -32,6 +32,13 @@ jobs:
         run: rustup update stable --no-self-update
       - name: Build the standalone application and its update manifest
         run: python tools/bundle.py --release --update-asset
+      - name: Verify the native Mac architecture
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          expected=arm64
+          if [[ "${{ matrix.runner }}" == *-intel ]]; then expected=x86_64; fi
+          test "$(lipo -archs target/release/rift)" = "$expected"
       - name: Verify the update archive
         shell: bash
         run: |

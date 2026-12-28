@@ -1624,6 +1624,23 @@ fn terminal_edge_reveals_the_tools_without_reflowing_or_hiding_output(cx: &mut T
     cx.run_until_parked();
     let initial = cx.debug_bounds("glass-tools").unwrap();
     let viewport = cx.debug_bounds("terminal-viewport").unwrap();
+    // A plain press must not remove and recreate the floating tools, even for one frame.
+    for _ in 0..2 {
+        cx.simulate_mouse_down(
+            viewport.center(),
+            gpui::MouseButton::Left,
+            Modifiers::none(),
+        );
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("glass-tools"), Some(initial));
+        cx.simulate_mouse_up(
+            viewport.center(),
+            gpui::MouseButton::Left,
+            Modifiers::none(),
+        );
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("glass-tools"), Some(initial));
+    }
     let grid = |cx: &mut VisualTestContext| {
         view.read_with(cx, |app, _| {
             let TabKind::LocalTerminal { session, .. } = &app.active_tab().unwrap().kind else {

@@ -270,6 +270,28 @@ impl RiftApp {
         }
     }
 
+    /// Only committed text replaces a live command selection. Cursor keys,
+    /// control sequences, and IME preedit must never erase the selection.
+    fn commit_terminal_text(&mut self, text: &str) -> bool {
+        if text.is_empty() {
+            return true;
+        }
+        let bytes = text.as_bytes();
+        let edit = {
+            let view = self.terminal_view_state.borrow();
+            if view.has_text_selection()
+                && self.file_ui.picked.is_none()
+                && let Some(tab) = self.active_tab()
+                && let crate::TabKind::LocalTerminal { session, .. } = &tab.kind
+            {
+                view.selection_edit_keys(tab.id, &session.snapshot(), bytes)
+            } else {
+                None
+            }
+        };
+        self.write_terminal_input(edit.as_deref().unwrap_or(bytes))
+    }
+
     pub(super) fn paste_terminal(&mut self, cx: &mut Context<Self>) {
         let Some(crate::TabKind::LocalTerminal { session, .. }) =
             self.active_tab().map(|t| &t.kind)
@@ -290,7 +312,7 @@ impl RiftApp {
             } else {
                 text
             };
-            if !self.write_terminal_input(text.as_bytes()) {
+            if !self.commit_terminal_text(&text) {
                 self.status_message.push_str("（剪贴板内容仍保留）");
             }
             cx.notify();
@@ -607,7 +629,7 @@ impl EntityInputHandler for RiftApp {
             && self.text_editor.marked.is_some()
         {
             let text = self.text_editor.content.clone();
-            if !self.write_terminal_input(text.as_bytes()) {
+            if !self.commit_terminal_text(&text) {
                 cx.notify();
                 return;
             }
@@ -630,7 +652,7 @@ impl EntityInputHandler for RiftApp {
     ) {
         self.sync_text_editor();
         if self.focused_target == FocusedTarget::TerminalViewport {
-            if self.write_terminal_input(text.as_bytes()) {
+            if self.commit_terminal_text(text) {
                 self.text_editor.content.clear();
                 self.text_editor.selection = 0..0;
                 self.text_editor.marked = None;

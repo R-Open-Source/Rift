@@ -770,7 +770,7 @@ impl RiftApp {
             || self.file_ui.sweeping()
             || (terminal
                 && (self.file_ui.picked.is_some()
-                    || self.terminal_view_state.borrow().is_selecting()))
+                    || self.terminal_view_state.borrow().dragging_selection()))
         {
             self.ui.highlights = Default::default();
             self.ui.tool_peek = None;

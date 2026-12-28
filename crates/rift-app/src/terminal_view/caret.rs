@@ -49,11 +49,12 @@ impl TerminalViewState {
         })
     }
 
-    pub(crate) fn selection_delete_keys(
+    /// Both delete and replacement must use the same live prompt boundaries.
+    pub(crate) fn selection_edit(
         &self,
         tab_id: u64,
         live: &TerminalSnapshot,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<(isize, usize)> {
         if self.tab_id != tab_id
             || self.selecting
             || self.selection_from_listing
@@ -82,10 +83,21 @@ impl TerminalViewState {
         if erase == 0 || erase + travel.unsigned_abs() > MAX_KEYS {
             return None;
         }
-        // One PTY write, including when the real cursor is inside the selection.
-        // Never replay selected text, paste the clipboard, or submit a newline.
+        Some((travel, erase))
+    }
+
+    pub(crate) fn selection_edit_keys(
+        &self,
+        tab_id: u64,
+        live: &TerminalSnapshot,
+        insert: &[u8],
+    ) -> Option<Vec<u8>> {
+        let (travel, erase) = self.selection_edit(tab_id, live)?;
+        // Enqueue the edit in one write. If the queue is full or the remote
+        // terminal is read-only, no delete prefix is sent on its own.
         let mut keys = move_keys(travel, live.application_cursor);
         keys.resize(keys.len() + erase, 0x7f);
+        keys.extend_from_slice(insert);
         Some(keys)
     }
 }
@@ -245,7 +257,7 @@ mod tests {
         let mut view = TerminalViewState::default();
         view.update_snapshot(9, screen.clone());
         view.selection = Some((start, end));
-        view.selection_delete_keys(9, screen)
+        view.selection_edit_keys(9, screen, &[])
     }
 
     #[test]
@@ -309,13 +321,16 @@ mod tests {
         let mut view = TerminalViewState::default();
         view.update_snapshot(3, s.clone());
         view.selection = Some(((50, 2), (50, 4)));
-        assert!(view.selection_delete_keys(4, &s).is_none());
-        assert!(view.selection_delete_keys(3, &snapshot("$ xyz")).is_none());
+        assert!(view.selection_edit_keys(4, &s, &[]).is_none());
+        assert!(
+            view.selection_edit_keys(3, &snapshot("$ xyz"), &[])
+                .is_none()
+        );
         view.selecting = true;
-        assert!(view.selection_delete_keys(3, &s).is_none());
+        assert!(view.selection_edit_keys(3, &s, &[]).is_none());
         view.selecting = false;
         view.selection_from_listing = true;
-        assert!(view.selection_delete_keys(3, &s).is_none());
+        assert!(view.selection_edit_keys(3, &s, &[]).is_none());
     }
 
     #[test]

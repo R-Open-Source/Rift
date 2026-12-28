@@ -475,11 +475,16 @@ fn check_shell_click(cx: &mut TestAppContext, shell: &str, args: &[&str]) {
     cx.simulate_mouse_up(at(0, 5), MouseButton::Left, Modifiers::none());
     assert_eq!(
         cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap()),
+        "keep"
+    );
+    cx.simulate_keystrokes("cmd-c");
+    assert_eq!(
+        cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap()),
         "tar"
     );
-    cx.simulate_input("Q");
-    line.insert(insertion + 1, 'Q');
-    wait(cx, &format!("❯ {line}"), 1, 4);
+    cx.simulate_input("zip");
+    line.replace_range(..3, "zip");
+    wait(cx, &format!("❯ {line}"), 0, 5);
 
     // Drag backwards over the automatic wrap, including both wide glyphs.
     cx.simulate_mouse_down(at(1, 2), MouseButton::Left, Modifiers::none());
@@ -488,7 +493,7 @@ fn check_shell_click(cx: &mut TestAppContext, shell: &str, args: &[&str]) {
     assert!(dispatch_native_key(cx, "delete", "\u{f728}"));
     wait(
         cx,
-        &format!("❯ {prefix}{}", &line[insertion..]),
+        &format!("❯ {}{}", &line[..prefix.len()], &line[insertion..]),
         0,
         col as u16,
     );
@@ -619,6 +624,40 @@ fn terminal_mouse_copy_and_right_paste_use_the_native_pty(cx: &mut TestAppContex
 
 #[cfg(target_os = "macos")]
 #[gpui::test]
+fn command_selection_preserves_paste_and_commits_ime_once(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, MouseButton};
+    let (_root, view, cx) = editing_shell(cx, "/bin/zsh", &["-dfi"]);
+    wait_for_command(&view, cx, "❯ ", 0, 2);
+    cx.simulate_input("echo abc end");
+    let screen = wait_for_command(&view, cx, "❯ echo abc end", 0, 14);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(350));
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("xx".into())));
+    assert_eq!(drag_text(cx, &screen, (0, 10), (0, 7)), "xx");
+    let pos = cx.debug_bounds("terminal-viewport").unwrap().center();
+    cx.simulate_mouse_down(pos, MouseButton::Right, Modifiers::none());
+    cx.simulate_mouse_up(pos, MouseButton::Right, Modifiers::none());
+    wait_for_command(&view, cx, "❯ echo xx end", 0, 9);
+    assert_eq!(drag_text(cx, &screen, (0, 7), (0, 9)), "xx");
+    view.update_in(cx, |app, window, cx| {
+        app.replace_and_mark_text_in_range(None, "zhong", Some(5..5), window, cx);
+        app.replace_and_mark_text_in_range(None, "中文", Some(2..2), window, cx);
+    });
+    wait_for_command(&view, cx, "❯ echo xx end", 0, 9);
+    view.update_in(cx, |app, window, cx| {
+        app.replace_text_in_range(None, "中文", window, cx);
+        app.unmark_text(window, cx);
+    });
+    wait_for_command(&view, cx, "❯ echo 中文 end", 0, 11);
+    assert_eq!(drag_text(cx, &screen, (0, 11), (0, 7)), "xx");
+    cx.simulate_keystrokes("cmd-v");
+    wait_for_command(&view, cx, "❯ echo xx end", 0, 9);
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
 fn backspace_joins_the_unselected_ends_of_a_multiline_zsh_paste(cx: &mut TestAppContext) {
     use std::time::Duration;
 
@@ -639,7 +678,8 @@ fn backspace_joins_the_unselected_ends_of_a_multiline_zsh_paste(cx: &mut TestApp
     cx.executor().advance_clock(Duration::from_millis(350));
     view.update(cx, |_, cx| cx.notify());
     cx.run_until_parked();
-    assert_eq!(drag_text(cx, &first, (1, prefix.len()), (3, 7)), selected);
+    assert_eq!(drag_text(cx, &first, (1, prefix.len()), (3, 7)), paste);
+    cx.simulate_keystrokes("ctrl-shift-c");
     assert!(dispatch_native_key(cx, "backspace", "\x7f"));
     let expected = format!("❯ echo sample \\{prefix}\" \\  '中文'end");
     let after = wait_for_command(&view, cx, &expected, 1, prefix.len() as u16);
@@ -660,7 +700,7 @@ fn backspace_joins_the_unselected_ends_of_a_multiline_zsh_paste(cx: &mut TestApp
 
     // The caret is now above the selection. Don't count the spaces ZLE
     // used to clear the previous, longer line as part of the buffer.
-    assert_eq!(drag_text(cx, &first, (2, 7), (2, 3)), "中文");
+    assert_eq!(drag_text(cx, &first, (2, 7), (2, 3)), selected);
     assert!(dispatch_native_key(cx, "delete", "\u{f728}"));
     let edited = expected
         .replace(prefix, &format!("{prefix}OK"))
@@ -737,8 +777,8 @@ fn ssh_receives_the_edited_command_only_on_enter(cx: &mut TestAppContext) {
     });
     let prompt = "fixture@build:/src$ ";
     wait_for_terminal(&view, cx, prompt.trim_end());
-    cx.simulate_input("rift-extra-capture");
-    wait_for_terminal(&view, cx, &format!("{prompt}rift-extra-capture"));
+    cx.simulate_input("rift-extra-pture");
+    wait_for_terminal(&view, cx, &format!("{prompt}rift-extra-pture"));
     cx.executor().advance_clock(Duration::from_millis(400));
     view.update(cx, |_, cx| cx.notify());
     cx.run_until_parked();
@@ -754,11 +794,13 @@ fn ssh_receives_the_edited_command_only_on_enter(cx: &mut TestAppContext) {
     let screen = snapshot(cx);
     let row = usize::from(screen.cursor_row);
     let col = prompt.len() + "rift-".len();
-    assert_eq!(drag_text(cx, &screen, (row, col), (row, col + 6)), "extra-");
-    assert!(dispatch_native_key(cx, "backspace", "\x7f"));
+    cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("keep".into())));
+    assert_eq!(drag_text(cx, &screen, (row, col), (row, col + 6)), "keep");
+    cx.simulate_input("ca");
     wait_for_terminal(&view, cx, &format!("{prompt}rift-capture"));
     let pending = snapshot(cx);
     assert_eq!(usize::from(pending.cursor_row), row);
+    assert_eq!(usize::from(pending.cursor_col), col + 2);
     assert!(!pending.lines.iter().any(|s| s.contains("SSH_IO_OK")));
     assert!(dispatch_native_key(cx, "enter", "\r"));
     wait_for_terminal(&view, cx, "SSH_IO_OK");

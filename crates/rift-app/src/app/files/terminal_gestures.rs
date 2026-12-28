@@ -266,7 +266,14 @@ impl RiftApp {
             TerminalIntent::for_modifiers(e.modifiers, cx) == TerminalIntent::Select;
         let expand_click = !selecting_files
             && e.modifiers == gpui::Modifiers::none()
-            && (e.click_count >= 3 || (e.click_count == 2 && click.is_none()));
+            && (e.click_count >= 3
+                || (e.click_count == 2
+                    && (click.is_none()
+                        || self
+                            .terminal_view_state
+                            .borrow()
+                            .caret_move(e.position)
+                            .is_some())));
         self.file_ui.selection_drag = Some(if selecting_files {
             SelectionDrag::Files
         } else {
@@ -407,7 +414,7 @@ impl RiftApp {
                 caret: Some(caret), ..
             } if !selected => {
                 // File overlays on the current command must not steal a click
-                // or replace the clipboard. A drag still selects ordinary text.
+                // or replace the clipboard. Dragging selects the command for editing.
                 drop(view);
                 if plain_release
                     && !self.composing_text()
@@ -423,8 +430,13 @@ impl RiftApp {
                 if !selected && let Some(file) = file {
                     view.select_listing_items(std::slice::from_ref(&file));
                 }
-                if let Some(TabKind::LocalTerminal { session, .. }) =
-                    self.active_tab().map(|t| &t.kind)
+                // The user might have copied a replacement before dragging.
+                // Auto-copy only output, file links and read-only selections.
+                if let Some(tab) = self.active_tab()
+                    && let TabKind::LocalTerminal { session, .. } = &tab.kind
+                    && (!selected
+                        || session.remote().is_some_and(|s| !s.status().writable)
+                        || view.selection_edit(tab.id, &session.snapshot()).is_none())
                     && let Some(text) = view.clipboard_text(session).filter(|s| !s.is_empty())
                 {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));

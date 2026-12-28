@@ -1261,7 +1261,7 @@ impl RiftApp {
                     return;
                 }
                 if view.has_text_selection() {
-                    let keys = view.selection_delete_keys(tab.id, &session.snapshot());
+                    let keys = view.selection_edit_keys(tab.id, &session.snapshot(), &[]);
                     drop(view);
                     // Never fall through to deleting a character at the live
                     // cursor when the user has selected history or file links.

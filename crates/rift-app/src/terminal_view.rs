@@ -297,6 +297,10 @@ impl TerminalViewState {
         !self.selecting && (self.ordered_selection().is_some() || !self.additional.is_empty())
     }
 
+    pub(crate) fn dragging_selection(&self) -> bool {
+        self.selecting && self.selection_pointer.is_some() && self.ordered_selection().is_some()
+    }
+
     pub(crate) fn is_selecting(&self) -> bool {
         self.selecting
     }

@@ -60,6 +60,11 @@ jobs:
                   if info["CFBundleShortVersionString"] != version or info["CFBundleVersion"] != version:
                       raise SystemExit("The macOS package has a stale version")
           PY
+      - name: Build and test the per-user Windows installer
+        if: runner.os == 'Windows'
+        run: |
+          python -B -m unittest tools.test_windows_installer
+          python -B -m tools.windows_installer --smoke-test
       - uses: actions/upload-artifact@v4
         with:
           name: rift-${{ matrix.runner }}

@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use gpui::{
     App, AppContext, Bounds, Focusable, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, px,
     size,

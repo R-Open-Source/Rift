@@ -1,4 +1,4 @@
-# Rift
+# <img src="crates/rift-app/icons/rift.png" alt="" width="40" height="40" align="middle"> Rift
 
 基于 Rust + GPUI 的桌面终端与连接工作区，默认使用简体中文界面。**本机 Shell 与 SSH 会话全部在 Rift 标签页内运行，不启动或交接给外部终端应用。**
 
@@ -289,7 +289,11 @@ macOS 本地开发版会在「终端设置」的版本号旁显示当前运行�
 
 ### 下载预发布版
 
-在 [Releases](https://github.com/R-Open-Source/Rift/releases) 选择标有 Pre-release 的版本，下载与系统和处理器架构匹配的 ZIP。安装包旁的 JSON 和 `SHA256SUMS` 用于校验下载内容。应用内的正式更新不会自动安装预发布版。
+在 [Releases](https://github.com/R-Open-Source/Rift/releases) 选择标有 Pre-release 的版本。
+
+- **Windows x64** 首次安装请下载 `Rift-Setup-版本号-x64.exe`，按中文向导安装。默认装在当前用户的 `%LOCALAPPDATA%\Programs\Rift`，无需管理员权限。开始菜单里可以启动 Rift，也可以选择创建桌面快捷方式。卸载请使用 Windows「设置 → 应用 → 已安装的应用」，卸载会保留连接配置和系统凭据。
+- **macOS 和 Linux** 请下载与处理器架构匹配的 ZIP。Windows 也保留免安装 ZIP，应用内更新使用该压缩包。
+- `SHA256SUMS` 可校验所有下载文件。每个 ZIP 还附有同名 JSON 校验清单。应用内的自动检查不会安装预发布版。
 
 维护者可手动运行[跨平台打包任务](.github/workflows/preview.yml)，从同一提交构建并校验各平台安装包。任务只有读取源码的权限，文件核对完成后再单独发布。发布后运行 `cargo test -p rift-desktop published_package_passes_the_native_update_path -- --ignored`，可用客户端的更新流程下载并校验当前平台的公开安装包。测试仅解压到临时目录。
 
@@ -301,7 +305,9 @@ macOS 本地开发版会在「终端设置」的版本号旁显示当前运行�
 python3 tools/bundle.py --release --update-asset
 ```
 
-`target/release/updates/` 下会生成对应平台的一对文件，例如 `rift-macos-aarch64.zip` 和 `rift-macos-aarch64.json`。在 GitHub 创建与工作区版本一致的 `vX.Y.Z` 正式 Release，保持文件名不变，同时附上各平台的 ZIP 和 JSON。先准备好所有文件再发布。该命令只生成文件，不上传或发布。正式分发包不读取本地开发更新。默认 macOS 包只有本地临时签名，需要对外分发时还要完成开发者签名和公证，并以最终包生成清单。
+Windows x64 构建机安装带简体中文语言文件的 Inno Setup 6.5 或更新版本后，继续运行 `python -m tools.windows_installer` 即可用同一个 ZIP 生成安装向导，一并上传到 Release。
+
+`target/release/updates/` 下会生成对应平台的更新包和清单，例如 `rift-macos-aarch64.zip` 和 `rift-macos-aarch64.json`。在 GitHub 创建与工作区版本一致的 `vX.Y.Z` 正式 Release，保持文件名不变，同时附上各平台的 ZIP 和 JSON。先准备好所有文件再发布。该命令只生成文件，不上传或发布。正式分发包不读取本地开发更新。默认 macOS 包只有本地临时签名，需要对外分发时还要完成开发者签名和公证，并以最终包生成清单。
 
 钥匙串授权暂时不可用时，解锁后可直接在认证框里选「重新读取钥匙串」。
 

@@ -1,6 +1,8 @@
 //! SSH transport shared by native clients. A login owns the transport and any
 //! upstream jumps. Each terminal and file channel holds a separate reference.
 mod auth;
+mod identity;
+pub use identity::{certificate_companion, check_user_certificate};
 mod forward;
 mod host;
 mod terminal;
@@ -43,11 +45,33 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 /// Parse an unencrypted private key using the exact native login codec.
 pub fn public_key_from_identity(raw: &str) -> Result<String> {
-    russh::keys::decode_secret_key(raw, None)
+    auth::unprotected_key(raw)
         .map_err(|_| Error::Key)?
         .public_key()
         .to_openssh()
         .map_err(|_| Error::Key)
+}
+
+/// Validate an imported key with the same parser as SSH authentication.
+/// Return only a one-line public key, never the decrypted private key.
+pub fn import_public_key(raw: &str, passphrase: &str) -> std::result::Result<String, &'static str> {
+    let key = match auth::unprotected_key(raw) {
+        Ok(key) if passphrase.is_empty() => key,
+        Ok(_) => return Err("此私钥未加密，请将原口令留空"),
+        Err(russh::keys::Error::KeyIsEncrypted) if passphrase.is_empty() => {
+            return Err("这是加密私钥，请输入原口令");
+        }
+        Err(russh::keys::Error::KeyIsEncrypted) => {
+            russh::keys::decode_secret_key(raw, Some(passphrase))
+                .map_err(|_| "无法解锁私钥，请检查原口令和私钥内容")?
+        }
+        Err(_) => return Err("无法识别此私钥，请检查内容是否完整或格式是否受支持"),
+    };
+    // A private-key comment may contain newlines or options. Do not carry it
+    // over into a .pub file meant to be copied to authorized_keys.
+    let mut public = key.public_key().clone();
+    public.set_comment("");
+    public.to_openssh().map_err(|_| "无法生成配对公钥")
 }
 
 pub type Channel = russh::Channel<client::Msg>;

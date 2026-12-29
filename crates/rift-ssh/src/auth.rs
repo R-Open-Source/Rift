@@ -43,26 +43,40 @@ pub trait Interaction: Send + Sync {
 
 type Handle = client::Handle<host::Client>;
 
+fn expand_home(path: &Path) -> std::path::PathBuf {
+    path.strip_prefix("~/")
+        .ok()
+        .and_then(|p| std::env::home_dir().map(|home| home.join(p)))
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
 async fn key_file(
     path: &Path,
     ui: &dyn Interaction,
     explicit: bool,
 ) -> Result<(keys::PrivateKey, bool)> {
-    let path = path
-        .strip_prefix("~/")
-        .ok()
-        .and_then(|p| std::env::home_dir().map(|home| home.join(p)))
-        .unwrap_or_else(|| path.to_path_buf());
-    let meta = tokio::fs::metadata(&path).await.map_err(|_| Error::Key)?;
+    let meta = tokio::fs::metadata(path).await.map_err(|_| Error::Key)?;
     if !meta.is_file() || meta.len() > 1024 * 1024 {
         return Err(Error::Key);
     }
     let raw = Arc::new(Zeroizing::new(
-        tokio::fs::read_to_string(&path)
+        tokio::fs::read_to_string(path)
             .await
             .map_err(|_| Error::Key)?,
     ));
     decode_key(raw, ui, explicit).await
+}
+
+// An encrypted PKCS#8 envelope is not a plain PrivateKeyInfo. Recognize its
+// explicit marker before decoding so import and login both request a passphrase.
+pub(super) fn unprotected_key(raw: &str) -> std::result::Result<keys::PrivateKey, keys::Error> {
+    if raw
+        .trim_start()
+        .starts_with("-----BEGIN ENCRYPTED PRIVATE KEY-----")
+    {
+        return Err(keys::Error::KeyIsEncrypted);
+    }
+    keys::decode_secret_key(raw, None)
 }
 
 async fn decode_key(
@@ -71,7 +85,7 @@ async fn decode_key(
     explicit: bool,
 ) -> Result<(keys::PrivateKey, bool)> {
     let raw1 = raw.clone();
-    match tokio::task::spawn_blocking(move || keys::decode_secret_key(&raw1, None))
+    match tokio::task::spawn_blocking(move || unprotected_key(&raw1))
         .await
         .map_err(|_| Error::Key)?
     {
@@ -163,8 +177,21 @@ async fn public_key(handle: &mut Handle, login: &Login) -> Result<Option<(AuthRe
     }
     match &login.config.auth {
         SshAuth::PrivateKey { key_path, .. } => {
-            let (key, encrypted) = key_file(key_path, interaction, true).await?;
-            let result = sign(handle, user, key).await?;
+            let path = expand_home(key_path);
+            let (key, encrypted) = key_file(&path, interaction, true).await?;
+            let result = match super::identity::load_certificate(&path, key.public_key()).await? {
+                Some(cert) => {
+                    let hash = handle.best_supported_rsa_hash().await?.flatten();
+                    handle
+                        .authenticate_openssh_cert(
+                            user,
+                            PrivateKeyWithHashAlg::new(Arc::new(key), hash),
+                            cert,
+                        )
+                        .await?
+                }
+                None => sign(handle, user, key).await?,
+            };
             Ok(Some((result, encrypted)))
         }
         SshAuth::Agent if login.use_system_identities => {

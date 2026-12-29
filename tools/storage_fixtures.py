@@ -23,6 +23,7 @@ LOCAL = "127.0.0.1"
 PASSWORD = secrets.token_hex(18)
 LOGIN = "fixture"
 CLIENT = asyncssh.generate_private_key("ssh-ed25519")
+USER_CA = asyncssh.generate_private_key("ssh-ed25519")
 
 
 class Files(asyncssh.SFTPServer):
@@ -70,6 +71,9 @@ class Server(asyncssh.SSHServer):
 
     def public_key_auth_supported(self):
         return True
+
+    def validate_ca_key(self, username, key):
+        return username == "certuser" and key == USER_CA.convert_to_public()
 
     def validate_public_key(self, username, key):
         protected = self.root.parent / "identity-protected.pub"
@@ -166,6 +170,11 @@ async def run(base):
     key = base / "identity"
     key.write_bytes(CLIENT.export_private_key())
     key.chmod(0o600)
+    # This user accepts only a CA-signed certificate. The raw key and
+    # password can never authenticate as certuser.
+    cert = USER_CA.generate_user_certificate(CLIENT, "test-user", principals=["certuser"])
+    (base / "user-cert.pub").write_bytes(cert.export_certificate())
+    (base / "user.pub").write_bytes(CLIENT.export_public_key())
     ssh = []
 
     async def echo(reader, writer):
@@ -221,11 +230,11 @@ async def run(base):
                     log.write("once\n")
                 process.stdout.write("rift-ack\nrift-hardware\n")
                 if name == "a":
-                    process.stdout.write("cpu AMD EPYC 7763 64-Core Processor\ncpu-cores 64\ngpu NVIDIA GeForce RTX 4090\n"
+                    process.stdout.write("cpu AMD EPYC 7763 64-Core Processor\ncpu-cores 64\ncpu-sockets 1\ncpu-threads 128\ngpu NVIDIA GeForce RTX 4090\n"
                                          "gpu NVIDIA GeForce RTX 4090\nram 137438953472\nram-type DDR4\n"
-                                         "drives 2 0 0\ndrive-bytes 2000000000000 0 0 0\nraid raid1\n")
+                                         "drives 2 0 0\ndrive-bytes 2000000000000 0 0 0\ndrive ssd 1 1000000000000\ndrive ssd 1 1000000000000\narray raid1 2\n")
                 elif name == "b" and release.is_file():
-                    process.stdout.write("cpu AMD Ryzen 9 9950X 16-Core Processor\ncpu-cores 4\ngpu Device 1234:1111\n"
+                    process.stdout.write("cpu AMD Ryzen 9 9950X 16-Core Processor\ncpu-cores 4\ncpu-sockets 1\ncpu-threads 8\ngpu Device 1234:1111\n"
                                          "ram 17179869184\ndrives 0 0 1\ndrive-bytes 0 0 300000000000 0\n")
                 else:
                     process.stdout.write("cpu Apple M4 Pro\ncpu-cores 14\ngpu Apple M4 Pro\ngpu-cores 20\n"

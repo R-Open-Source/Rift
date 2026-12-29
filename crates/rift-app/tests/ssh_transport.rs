@@ -110,6 +110,59 @@ fn check_forwards(
 
 #[test]
 #[ignore = "requires local storage fixtures"]
+fn imported_key_and_user_certificate_authenticate_without_a_password() {
+    let svc = fixtures::start(false);
+    let mut form = rift_desktop::SshKeyImport::default();
+    *form.private = fs::read_to_string(svc.base.join("identity")).unwrap();
+    form.public = fs::read_to_string(svc.base.join("user.pub")).unwrap();
+    form.certificate = fs::read_to_string(svc.base.join("user-cert.pub")).unwrap();
+    let key_path = form
+        .save(&svc.base.join("imported"), "id_work", "")
+        .unwrap();
+    assert!(rift_desktop::certificate_companion(&key_path).is_file());
+    let config = SshConfig {
+        host: "127.0.0.1".into(),
+        username: "certuser".into(),
+        port: svc.ports[0],
+        auth: rift_core::SshAuth::PrivateKey {
+            key_path,
+            has_passphrase: false,
+        },
+        ..Default::default()
+    };
+    let profile =
+        ConnectionProfile::new("certificate", "certificate", ConnectionConfig::Ssh(config));
+    let link = SshLink::new(
+        profile,
+        CredentialVault::in_memory(),
+        SshOptions {
+            isolated_hosts: Some(svc.base.join("known_hosts")),
+        },
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let session = link.terminal(TerminalSize::DEFAULT).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !session.ready() {
+        if let Some(p) = link.take_prompt() {
+            assert!(
+                p.confirm && p.message.contains("SHA256:"),
+                "certificate was not accepted"
+            );
+            p.submit(String::new(), false);
+        }
+        assert!(
+            session.is_alive() && Instant::now() < deadline,
+            "{:?}",
+            session.snapshot().lines
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(link.session().is_some());
+}
+
+#[test]
+#[ignore = "requires local storage fixtures"]
 fn one_login_per_server_sftp_and_three_forward_types() {
     let svc = fixtures::start(false);
     let vault = CredentialVault::in_memory();

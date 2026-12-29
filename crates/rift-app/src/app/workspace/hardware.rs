@@ -162,32 +162,35 @@ fn cpu_specs(device: &HostHardware) -> String {
     specs.join(" ")
 }
 
+fn array_label(array: &rift_core::HostArray) -> String {
+    if array.members == 0 {
+        array.level.clone()
+    } else {
+        format!("{}  ·  {} 块成员盘", array.level, array.members)
+    }
+}
+
 fn array_text(disks: &HostDrives) -> Vec<String> {
-    let mut values = disks
-        .arrays
-        .iter()
-        .map(|array| {
-            if array.members == 0 {
-                array.level.clone()
-            } else {
-                format!("{}  ·  {} 块成员盘", array.level, array.members)
-            }
-        })
-        .collect::<Vec<_>>();
+    // A global result (e.g. Linux md or a CLI drive group) does not name
+    // a volume. Never assign it by position, size or an identical model.
+    let mut values = disks.arrays.iter().map(array_label).collect::<Vec<_>>();
     for level in &disks.raid {
-        if level != "RAID" && !disks.arrays.iter().any(|a| &a.level == level) {
+        if level != "RAID"
+            && !disks.arrays.iter().any(|a| &a.level == level)
+            && !disks
+                .devices
+                .iter()
+                .any(|d| d.array.as_ref().is_some_and(|a| &a.level == level))
+        {
             values.push(level.clone());
         }
     }
-    if values.is_empty() {
+    let per_volume = disks.devices.iter().any(|d| d.array.is_some());
+    if values.is_empty() && !per_volume {
         let hint = match disks.raid_query {
             Some(RaidQuery::Denied) => "当前账号无权读取阵列配置",
-            Some(RaidQuery::Missing) if disks.raid_controller => "检测到控制器，未找到阵列管理工具",
-            Some(RaidQuery::Incomplete) if disks.raid_controller => "控制器未返回阵列配置",
-            _ if disks.raid_controller || disks.raid.contains("RAID") => {
-                "检测到控制器，阵列级别未知"
-            }
-            _ => "系统未报告阵列信息",
+            _ if disks.raid_controller || disks.raid.contains("RAID") => "级别未知",
+            _ => return values,
         };
         values.push(hint.to_owned());
     }
@@ -227,6 +230,19 @@ fn drive_rows(disks: &HostDrives) -> Vec<(String, String)> {
             ));
         }
     } else {
+        let mut controllers = disks
+            .devices
+            .iter()
+            .filter(|d| d.kind == DriveKind::Logical)
+            .filter_map(|d| rift_desktop::host_hardware::megaraid_model(&d.model));
+        // Several volumes can report the same controller name. Group its
+        // model once but do not infer the number of controller cards.
+        let shared = controllers
+            .next()
+            .filter(|sku| controllers.all(|other| other == *sku));
+        if let Some(model) = shared {
+            rows.push(("阵列控制器".into(), format!("MegaRAID {model}")));
+        }
         let systems = disks.devices.iter().filter(|d| d.system).count();
         let mut ordinal = 0;
         for disk in &disks.devices {
@@ -255,8 +271,17 @@ fn drive_rows(disks: &HostDrives) -> Vec<(String, String)> {
             } else {
                 disk_capacity(disk.bytes).trim().to_owned()
             };
-            let mut value = format!("{medium}  ·  {capacity}");
-            if !disk.model.is_empty() {
+            let mut value = if let Some(array) = &disk.array {
+                format!("{capacity}  ·  {}", array_label(array))
+            } else if disk.kind == DriveKind::Logical {
+                format!("{capacity}  ·  {medium}")
+            } else {
+                format!("{medium}  ·  {capacity}")
+            };
+            let controller_name = shared.is_some()
+                && disk.kind == DriveKind::Logical
+                && rift_desktop::host_hardware::megaraid_model(&disk.model) == shared;
+            if !disk.model.is_empty() && !controller_name {
                 value.push_str("  ·  ");
                 value.push_str(&disk.model)
             }
@@ -433,6 +458,33 @@ impl RiftApp {
                             .child(format!("{}  ·  详细信息", profile.kind().short_label())),
                     ),
             )
+            .when_some(self.hardware_source(profile), |header, (id, obs)| {
+                if obs.pending {
+                    return header.child(
+                        div()
+                            .debug_selector(|| "details-refreshing".into())
+                            .text_size(px(11.))
+                            .text_color(p.text_muted)
+                            .child("读取中…"),
+                    );
+                }
+                header
+                    .when(obs.refresh_failed, |header| {
+                        header.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(p.text_muted)
+                                .child("刷新失败"),
+                        )
+                    })
+                    .child(icon_button(
+                        "details-refresh",
+                        Icon::Restart,
+                        "通过当前 SSH 会话刷新硬件信息",
+                        p,
+                        cx.listener(move |app, _, _, cx| app.refresh_hardware(id, cx)),
+                    ))
+            })
             .child(icon_button(
                 "details-close",
                 Icon::Close,
@@ -570,6 +622,7 @@ impl RiftApp {
             }
         }
         if profile.kind() == ProtocolKind::Ssh
+            && self.hardware_source(profile).is_none()
             && hardware.is_none_or(|h| h.drives.devices.is_empty())
         {
             body = body.child(
@@ -724,6 +777,7 @@ mod tests {
             kind,
             bytes,
             model: String::new(),
+            array: None,
         };
         let mut drives = HostDrives {
             ssd_bytes: 8_160_000_000_000,
@@ -752,7 +806,53 @@ mod tests {
         drives.raid_query = Some(RaidQuery::Denied);
         assert!(array_text(&drives)[0].contains("无权"));
         drives.raid_query = Some(RaidQuery::Missing);
-        assert!(array_text(&drives)[0].contains("未找到"));
+        assert_eq!(array_text(&drives)[0], "级别未知");
+    }
+
+    #[test]
+    fn controller_is_shown_once_and_volumes_keep_their_own_geometry() {
+        use rift_core::{HostArray, HostDrive};
+        let volume = |system, bytes, level: &str, members| HostDrive {
+            system,
+            bytes,
+            kind: DriveKind::Logical,
+            model: "MR9560-8i".into(),
+            array: Some(HostArray {
+                level: level.into(),
+                members,
+            }),
+        };
+        let mut drives = HostDrives {
+            logical_bytes: 26_158_632_534_016,
+            devices: vec![
+                volume(true, 479_559_942_144, "RAID 1", 2),
+                volume(false, 17_999_671_066_624, "RAID 5", 4),
+                volume(false, 7_679_401_525_248, "RAID 10", 0),
+            ],
+            raid_controller: true,
+            raid: ["RAID".into(), "RAID 5".into()].into(),
+            ..Default::default()
+        };
+        let rows = drive_rows(&drives);
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0].1, "26.2 TB");
+        assert_eq!(rows[1].1, "MegaRAID MR9560-8i");
+        assert_eq!(rows[2].0, "系统盘");
+        assert_eq!(rows[2].1, "480 GB  ·  RAID 1  ·  2 块成员盘");
+        assert_eq!(rows[3].1, "18 TB  ·  RAID 5  ·  4 块成员盘");
+        assert_eq!(rows[4].1, "7.68 TB  ·  RAID 10");
+        drives.devices[1].array = None;
+        drives.raid.clear();
+        let partial = drive_rows(&drives);
+        assert_eq!(partial[3].1, "18 TB  ·  逻辑卷");
+        assert_eq!(partial.len(), 5);
+        drives.devices[0].array = None;
+        drives.devices[2].array = None;
+        drives.raid_query = Some(RaidQuery::Missing);
+        let unavailable = drive_rows(&drives);
+        assert_eq!(unavailable[5].1, "级别未知");
+        assert!(unavailable.iter().all(|(_, value)| !value.contains("工具")));
+        assert!(array_text(&HostDrives::default()).is_empty());
     }
 
     #[test]

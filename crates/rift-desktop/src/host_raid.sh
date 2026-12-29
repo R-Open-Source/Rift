@@ -54,28 +54,40 @@ rift_raid_table() {
 }
 
 rift_raid_info() {
-    # Only use an existing tool in a system installation directory. Never
-    # elevate, install software or run a controller command without a timeout.
+    # Only existing system installations. Permit a second CLI for hosts with
+    # different controller families, never run the same symlink target twice.
     command -v timeout >/dev/null || { printf 'raid-query incomplete\n';return 0; }
+    result=missing
+    first=
     for cli in /opt/MegaRAID/storcli/storcli64 /opt/MegaRAID/storcli/storcli \
-        /opt/MegaRAID/storcli2/storcli2 /opt/MegaRAID/perccli/perccli64 \
-        /opt/MegaRAID/perccli/perccli /opt/MegaRAID/perccli2/perccli2 /opt/raid/storcli64 \
+        /opt/MegaRAID/storcli2/storcli2 /opt/MegaRAID/storcli2/storcli2_64 \
+        /opt/MegaRAID/perccli/perccli64 /opt/MegaRAID/perccli/perccli \
+        /opt/MegaRAID/perccli2/perccli2 /opt/dell/perccli/perccli64 /opt/raid/storcli64 \
         /opt/smartstorageadmin/ssacli/bin/ssacli /opt/hp/hpssacli/bin/hpssacli \
         /opt/MegaRAID/MegaCli/MegaCli64 /opt/MegaRAID/MegaCli/MegaCli \
         /usr/sbin/storcli64 /usr/sbin/storcli /usr/bin/storcli /usr/bin/storcli64 \
         /usr/sbin/storcli2 /usr/bin/storcli2 /usr/bin/perccli2 /usr/sbin/perccli2 \
         /usr/sbin/perccli64 /usr/bin/perccli64 /usr/sbin/perccli /usr/bin/perccli \
         /usr/local/sbin/storcli64 /usr/local/sbin/storcli /usr/local/bin/storcli64 \
+        /usr/local/bin/storcli /usr/local/bin/storcli2 /usr/local/sbin/storcli2 \
+        /usr/local/bin/perccli64 /usr/local/sbin/perccli64 /usr/local/bin/perccli \
         /usr/sbin/ssacli /usr/sbin/hpssacli /usr/bin/ssacli /usr/sbin/hpacucli \
         /usr/sbin/MegaCli64 /usr/sbin/megacli /usr/bin/megacli; do
         [ -f "$cli" ] && [ -x "$cli" ] || continue
+        [ -n "$first" ] && [ "$first" -ef "$cli" ] && continue
         case "$cli" in
             *ssacli|*hpacucli) set -- ctrl all show config ;;
             *MegaCli64|*MegaCli|*megacli) set -- -LDInfo -Lall -aALL -NoLog ;;
             *) set -- /call show nolog ;;
         esac
-        timeout -k 1 2 "$cli" "$@" </dev/null 2>&1 | rift_raid_table
-        return
+        reply=$(timeout -k 1 2 "$cli" "$@" </dev/null 2>&1 | rift_raid_table)
+        case "$reply" in
+            array\ *) printf '%s\n' "$reply";return ;;
+            'raid-query denied') result=denied ;;
+            *) [ "$result" = missing ] && result=incomplete ;;
+        esac
+        [ -z "$first" ] || break
+        first=$cli
     done
-    printf 'raid-query missing\n'
+    printf 'raid-query %s\n' "$result"
 }

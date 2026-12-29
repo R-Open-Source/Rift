@@ -75,7 +75,19 @@ case "$os" in
             devno=$(awk '$5=="/" {print $3;exit}' /proc/self/mountinfo)
             root_source=/dev/block/$devno
         fi
-        {
+        inventory=$({
+            rift_scsi_layouts
+            # Drivers such as hpsa may provide a per-volume level directly.
+            # Linux's generic RAID transport exposes a nested level attribute.
+            for dev in /sys/class/scsi_disk/*/device; do
+                for attr in "$dev/raid_level" "$dev"/raid_devices/*/level; do
+                    [ -r "$attr" ] || continue
+                    read -r level < "$attr" || continue
+                    for node in "$dev"/block/*; do
+                        [ -d "$node" ] && printf 'disk-level %s %s\n' "${node##*/}" "$level"
+                    done
+                done
+            done
             if command -v lsblk >/dev/null; then
                 lsblk -sbnro KNAME,TYPE,SIZE,ROTA,MODEL "$root_source" |
                     awk '$2=="disk" {print "root",$1;print}'
@@ -92,6 +104,14 @@ case "$os" in
                 done
             fi
         } | awk '
+            $1=="map-denied" {print "raid-query denied";next}
+            $1=="map" {geometry[$2,$3]=$4 ":" $5;next}
+            $1=="ld" {logical_id[$2]=$3 SUBSEP $4;next}
+            $1=="disk-level" {
+                level=tolower($3 $4);gsub(/[ _-]/,"",level);sub(/^raid/,"",level)
+                if(level~/^([01456]|10|50|60|0[+]1|1[+]0)$/) direct[$2]="raid" level ":0"
+                next
+            }
             $1=="root" {os[$2]=1;next}
             $2 ~ /^raid[0-9]+$/ {levels[$2]=1;next}
             $2=="disk" && $3>0 && !seen[$1]++ {
@@ -100,26 +120,35 @@ case "$os" in
                 for(i=6;i<=NF;i++) model=model " " $i
                 gsub(/\\x20/," ",model)
                 line=tolower(model)
-                if(match(line,/raid[ _-]*[0-9]+([+][01])?/)) {
-                    level=substr(line,RSTART,RLENGTH);gsub(/[ _-]/,"",level)
-                    if(level~/^raid([01456]|10|50|60|0[+]1|1[+]0)$/) levels[level]=1
-                    else levels["controller"]=1
+                layout=""
+                if ($1 in logical_id || $1 in direct) {
                     kind="logical"
-                } else if(line~/megaraid|logical volume|perc [hse][0-9]|raid volume/) {
-                    levels["controller"]=1;kind="logical"
+                    layout=direct[$1]
+                    if ($1 in logical_id && logical_id[$1] in geometry)
+                        layout=geometry[logical_id[$1]]
+                } else if(match(line,/raid[ _-]*[0-9]+([+][01])?/)) {
+                    level=substr(line,RSTART,RLENGTH);gsub(/[ _-]/,"",level)
+                    if(level~/^raid([01456]|10|50|60|0[+]1|1[+]0)$/) {
+                        levels[level]=1;layout=level ":0"
+                    }
+                    kind="logical"
+                } else if(line~/megaraid|logical volume|perc [hse][0-9]|raid volume|^mr[89][0-9][0-9][0-9]-[0-9]+[ie]/) {
+                    kind="logical"
                 } else if ($1~/^(vd|xvd)[a-z]/ || line~/qemu|vmware|virtual disk|virtual hd|vbox|virtio|elastic block store|persistentdisk/) kind="virtual"
                 else if ($4=="0") kind="ssd"
                 else if ($4=="1") kind="hdd"
                 else kind="unknown"
-                if (kind=="logical") logical+=$3
+                if (kind=="logical") {logical+=$3; levels["controller"]=1}
                 else if (kind=="ssd") {ssd++;solid+=$3}
                 else if (kind=="hdd") {hdd++;spinning+=$3}
                 else {unknown++;other+=$3}
+                if (layout!="") kind=kind ":" layout
                 if (records++<128) printf "drive %s %d %.0f %s\n",kind,os[$1]+0,$3,substr(model,1,80)
             }
             END {print "drives",ssd+0,hdd+0,unknown+0
                  printf "drive-bytes %.0f %.0f %.0f %.0f\n",solid,spinning,other,logical
-                 for(level in levels)print "raid",level}'
+                 for(level in levels)print "raid",level}')
+        printf '%s\n' "$inventory"
         # If sysfs isn't mounted (e.g. a restricted environment), mdstat
         # still records the active software layout and member slots.
         if [ -r /proc/mdstat ]; then
@@ -139,15 +168,20 @@ case "$os" in
             read -r level < "$path/level" || continue
             printf 'array %s %s\n' "$level" "$(cat "$path/raid_disks")"
         done
-        # Smart Array drivers may publish the level without a vendor utility.
-        for level in /sys/class/scsi_disk/*/device/raid_level; do
-            [ -r "$level" ] && printf 'raid %s\n' "$(cat "$level")"
-        done
-        if grep -qsE '^(megaraid_sas|aacraid|hpsa|smartpqi|3w-9xxx|mpi3mr)$' /sys/class/scsi_host/host*/proc_name ||
+        if printf '%s\n' "$inventory" | grep -q '^raid controller$' ||
+           grep -qsE '^(megaraid_sas|aacraid|hpsa|smartpqi|3w-9xxx|mpi3mr)$' /sys/class/scsi_host/host*/proc_name ||
            grep -qs '^0x0104' /sys/bus/pci/devices/*/class; then
             printf 'raid-controller yes\n'
+            # A complete per-volume map is stronger than a global CLI summary.
+            if ! printf '%s\n' "$inventory" | grep -q '^drive logical:' ||
+               printf '%s\n' "$inventory" | grep -q '^drive logical '; then
+                answer=$(rift_raid_info)
+                if [ "$answer" != 'raid-query missing' ] ||
+                   ! printf '%s\n' "$inventory" | grep -q '^raid-query denied$'; then
+                    printf '%s\n' "$answer"
+                fi
+            fi
         fi
-        rift_raid_info
         ;;
     Darwin)
         printf 'cpu %s\n' "$(sysctl -n machdep.cpu.brand_string)"

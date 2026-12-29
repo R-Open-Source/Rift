@@ -1582,33 +1582,25 @@ fn capture_host_library(cx: &mut HeadlessAppContext) {
                     gpu: gpu.into(),
                     memory: memory.into(),
                     drives: HostDrives {
-                        ssd: 2,
-                        ssd_bytes: 8_160_000_000_000,
-                        logical_bytes: 18_000_000_000_000,
-                        devices: vec![
-                            HostDrive {
-                                kind: DriveKind::Ssd,
-                                system: true,
-                                bytes: 480_000_000_000,
-                                model: String::new(),
-                            },
-                            HostDrive {
-                                kind: DriveKind::Logical,
-                                system: false,
-                                bytes: 18_000_000_000_000,
-                                model: String::new(),
-                            },
-                            HostDrive {
-                                kind: DriveKind::Ssd,
-                                system: false,
-                                bytes: 7_680_000_000_000,
-                                model: String::new(),
-                            },
-                        ],
-                        arrays: vec![HostArray {
-                            level: "RAID 5".into(),
-                            members: 4,
-                        }],
+                        raid_controller: true,
+                        logical_bytes: 26_160_000_000_000,
+                        devices: [
+                            (true, 480_000_000_000, "RAID 1", 2),
+                            (false, 18_000_000_000_000, "RAID 5", 4),
+                            (false, 7_680_000_000_000, "RAID 10", 4),
+                        ]
+                        .into_iter()
+                        .map(|(system, bytes, level, members)| HostDrive {
+                            kind: DriveKind::Logical,
+                            system,
+                            bytes,
+                            model: "MR9560-8i".into(),
+                            array: Some(HostArray {
+                                level: level.into(),
+                                members,
+                            }),
+                        })
+                        .collect(),
                         ..Default::default()
                     },
                     last_rtt_ms: Some(8),

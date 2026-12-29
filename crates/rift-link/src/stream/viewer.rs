@@ -151,6 +151,14 @@ impl RemoteTerminal {
     pub fn status(&self) -> ViewStatus {
         self.inner.view.lock().unwrap().status
     }
+    pub fn mouse_protocol(&self) -> Option<rift_terminal::MouseProtocol> {
+        let view = self.inner.view.lock().ok()?;
+        if !view.status.writable || !matches!(view.status.route, Route::Relay | Route::Direct) {
+            return None;
+        }
+        view.screen.mouse_protocol()
+    }
+
     pub fn scroll(&self, lines: i32) {
         self.inner.view.lock().unwrap().screen.scroll(lines);
     }

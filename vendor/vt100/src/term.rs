@@ -594,6 +594,7 @@ impl BufWrite for MouseProtocolEncoding {
                 crate::MouseProtocolEncoding::Utf8 => {
                     writer.write_str("\x1b[?1005l")
                 }
+                crate::MouseProtocolEncoding::Urxvt => writer.write_str("\x1b[?1015l"),
                 crate::MouseProtocolEncoding::Sgr => {
                     writer.write_str("\x1b[?1006l")
                 }
@@ -601,6 +602,7 @@ impl BufWrite for MouseProtocolEncoding {
             crate::MouseProtocolEncoding::Utf8 => {
                 writer.write_str("\x1b[?1005h")
             }
+            crate::MouseProtocolEncoding::Urxvt => writer.write_str("\x1b[?1015h"),
             crate::MouseProtocolEncoding::Sgr => {
                 writer.write_str("\x1b[?1006h")
             }

@@ -48,7 +48,8 @@ pub enum MouseProtocolEncoding {
 
     /// SGR-like encoding.
     Sgr,
-    // Urxvt,
+    /// Decimal coordinates with a legacy button byte (xterm mode 1015).
+    Urxvt,
 }
 
 /// The cursor's visual style.
@@ -1412,6 +1413,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
                 [1005] => {
                     screen.set_mouse_encoding(MouseProtocolEncoding::Utf8);
                 }
+                [1015] => screen.set_mouse_encoding(MouseProtocolEncoding::Urxvt),
                 [1006] => {
                     screen.set_mouse_encoding(MouseProtocolEncoding::Sgr);
                 }
@@ -1459,6 +1461,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
                 [1005] => {
                     screen.clear_mouse_encoding(MouseProtocolEncoding::Utf8);
                 }
+                [1015] => screen.clear_mouse_encoding(MouseProtocolEncoding::Urxvt),
                 [1006] => {
                     screen.clear_mouse_encoding(MouseProtocolEncoding::Sgr);
                 }

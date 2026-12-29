@@ -329,7 +329,15 @@ impl LocalPtySession {
         }
     }
 
-    /// Moves through terminal history; positive deltas reveal older output.
+    /// Return the mouse reporting mode requested by the running application.
+    pub fn mouse_protocol(&self) -> Option<rift_terminal::MouseProtocol> {
+        if !self.alive.load(Ordering::Acquire) {
+            return None;
+        }
+        self.state.lock().ok()?.emulator.mouse_protocol()
+    }
+
+    /// Positive deltas reveal older output in terminal history.
     pub fn scroll(&self, delta: i32) {
         if let Ok(mut guard) = self.state.lock() {
             guard.emulator.scroll(delta);

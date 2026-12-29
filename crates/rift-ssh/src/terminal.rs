@@ -182,6 +182,14 @@ impl Terminal {
         }
         (self.wake)();
     }
+    pub fn mouse_protocol(&self) -> Option<rift_terminal::MouseProtocol> {
+        let screen = self.screen.lock().ok()?;
+        if !screen.ready || screen.exit.is_some() {
+            return None;
+        }
+        screen.vt.mouse_protocol()
+    }
+
     pub fn scroll(&self, delta: i32) {
         self.screen.lock().unwrap().vt.scroll(delta);
         (self.wake)();

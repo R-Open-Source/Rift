@@ -13,6 +13,9 @@ use rift_core::{
     TerminalSnapshot, resolve_default_shell,
 };
 
+mod mouse;
+pub use mouse::{MouseAction, MouseButton, MouseModifiers, MouseProtocol};
+
 /// Default scrollback history capacity (lines) for embedded terminal emulators.
 pub const DEFAULT_SCROLLBACK_CAPACITY: usize = 2_000;
 
@@ -34,6 +37,9 @@ pub trait TerminalEmulator: Send {
     fn scroll(&mut self, delta: i32);
     fn scroll_to_bottom(&mut self);
     fn size(&self) -> TerminalSize;
+    fn mouse_protocol(&self) -> Option<MouseProtocol> {
+        None
+    }
     fn snapshot(&self, alive: bool, exit_status: Option<String>) -> TerminalSnapshot;
     /// Copy a half-open range of columns between two absolute buffer rows.
     fn selection_text(&self, start: (usize, usize), end: (usize, usize)) -> Option<String>;
@@ -129,6 +135,10 @@ impl Vt100Emulator {
 }
 
 impl TerminalEmulator for Vt100Emulator {
+    fn mouse_protocol(&self) -> Option<MouseProtocol> {
+        MouseProtocol::from_screen(self.parser.screen())
+    }
+
     fn backend_kind(&self) -> TerminalBackendKind {
         TerminalBackendKind::Vt100
     }

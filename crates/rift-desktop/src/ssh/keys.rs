@@ -124,19 +124,11 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
-            let out = std::process::Command::new("ssh-keygen")
-                .args(["-y", "-P", "", "-f"])
-                .arg(&path)
-                .output()
-                .unwrap();
-            assert!(out.status.success());
-            assert_eq!(
-                String::from_utf8(out.stdout)
-                    .unwrap()
-                    .split_whitespace()
-                    .nth(1),
-                read_public_key(&path).unwrap().split_whitespace().nth(1)
-            );
+            // Exercise the same parser the built-in transport uses.
+            let parsed =
+                rift_ssh::public_key_from_identity(fs::read_to_string(&path).unwrap().as_str())
+                    .unwrap();
+            assert_eq!(parsed, read_public_key(&path).unwrap());
         }
     }
 

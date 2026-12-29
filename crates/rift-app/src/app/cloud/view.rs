@@ -309,7 +309,7 @@ impl RiftApp {
                 };
                 if session.remote().is_some()
                     || !session.is_alive()
-                    || (tab.protocol() == ProtocolKind::Ssh && tab.ssh_socket().is_none())
+                    || (tab.protocol() == ProtocolKind::Ssh && tab.ssh_session().is_none())
                 {
                     continue;
                 }

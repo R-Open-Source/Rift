@@ -429,7 +429,7 @@ impl RiftApp {
             if compact {
                 "选择或输入路径"
             } else {
-                "可选，留空使用 OpenSSH 默认身份"
+                "可选，留空使用本机默认密钥或密码"
             },
             p,
             cx,
@@ -471,7 +471,7 @@ impl RiftApp {
                 fields = fields.child(self.gateway_field(false, p, cx));
             }
         }
-        if !identity && cfg!(unix) {
+        if !identity {
             return fields;
         }
         fields.child(
@@ -482,7 +482,7 @@ impl RiftApp {
                 .child(if identity {
                     "可在多个 SSH 连接中选用。"
                 } else {
-                    "通过系统 OpenSSH 连接，密码在终端中输入。"
+                    "通过内置 SSH 连接，登录时可以输入密码。"
                 }),
         )
     }

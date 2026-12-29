@@ -138,7 +138,7 @@ fn built_in_s3_retry_preserves_the_file_session(cx: &mut TestAppContext) {
 
 #[cfg(unix)]
 #[gpui::test]
-fn embedded_ssh_keeps_original_profile_and_uses_argv_without_a_shell(cx: &mut TestAppContext) {
+fn embedded_ssh_keeps_original_profile_and_never_spawns_a_process(cx: &mut TestAppContext) {
     use rift_core::SshAuth;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let config = SshConfig {
@@ -159,23 +159,21 @@ fn embedded_ssh_keeps_original_profile_and_uses_argv_without_a_shell(cx: &mut Te
     let (view, cx) = cx.add_window_view(|_, cx| RiftApp::new(ProfileStore::new_in_memory(), cx));
     view.update(cx, |app, _| {
         app.open_profile(profile.clone());
-        let tab = app.active_tab().expect("system ssh should launch in a PTY");
+        let tab = app.active_tab().expect("native SSH should open a tab");
         assert_eq!(tab.protocol(), ProtocolKind::Ssh);
         assert_eq!(tab.source_profile.as_ref(), Some(&profile));
         let TabKind::LocalTerminal {
-            config: launched, ..
+            config: launched,
+            session,
+            ssh,
+            ..
         } = &tab.kind
         else {
             panic!("SSH must be an interactive terminal")
         };
-        assert_eq!(launched.shell.as_deref(), Some("ssh"));
-        assert_eq!(launched.args, rift_core::build_ssh_argv(&config)[1..]);
-        assert!(
-            launched
-                .args
-                .iter()
-                .any(|arg| arg == "/tmp/key with spaces")
-        );
+        assert!(launched.shell.is_none() && launched.args.is_empty());
+        assert!(session.process_id().is_none());
+        assert!(ssh.is_some());
         app.close_tab(0);
     });
 }

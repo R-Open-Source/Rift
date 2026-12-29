@@ -171,7 +171,7 @@ impl RiftApp {
                         .as_ref()
                         .is_none_or(|src| src.id != profile.id)
                         || (tab.protocol() == ProtocolKind::Ssh
-                            && pane.ssh_socket.as_deref() != tab.ssh_socket())
+                            && pane.ssh_session.as_ref() != tab.ssh_session())
                 }
                 None => tab.protocol() == ProtocolKind::Ssh,
             };

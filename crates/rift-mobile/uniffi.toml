@@ -1,0 +1,8 @@
+[bindings.kotlin]
+package_name = "org.ropensource.rift.core"
+cdylib_name = "rift_mobile"
+android = true
+
+[bindings.swift]
+module_name = "RiftKit"
+ffi_module_name = "RiftKitFFI"

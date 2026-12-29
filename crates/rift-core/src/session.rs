@@ -53,8 +53,6 @@ pub struct SessionAuth {
     pub password: String,
     pub token: String,
     pub trusted_fingerprint: String,
-    /// Ephemeral OpenSSH master socket, only accepted by the built-in SFTP client.
-    pub ssh_control: Option<std::path::PathBuf>,
 }
 
 /// Public routing metadata. Never send a config, secret or local key path to a peer.

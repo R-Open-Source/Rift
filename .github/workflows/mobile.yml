@@ -1,0 +1,101 @@
+name: Mobile SSH
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ios:
+    name: iOS · device and simulator
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ios
+      - name: Build Swift bindings and both Rust libraries
+        run: |
+          xcodebuild -version
+          tools/mobile.sh ios
+      - name: Build the device app without a signing identity
+        run: |
+          set -euo pipefail
+          xcodebuild -project apps/ios/Rift.xcodeproj -scheme Rift -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/Device" \
+            CODE_SIGNING_ALLOWED=NO -quiet build
+          app="$RUNNER_TEMP/Device/Build/Products/Release-iphoneos/Rift.app"
+          lipo -verify_arch arm64 "$app/Rift"
+          /usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Info.plist"
+      - name: Verify direct SSH and saved login in the iOS Simulator
+        run: |
+          set -euo pipefail
+          python3 -m pip install --disable-pip-version-check asyncssh==2.24.2
+          device=$(xcrun simctl list devices available --json | python3 -c 'import sys,json; print(next(d["udid"] for version,devices in json.load(sys.stdin)["devices"].items() if "iOS" in version for d in devices if d["name"].startswith("iPhone") and "SE" not in d["name"]))')
+          python3 -u tools/mobile_fixture.py &
+          server=$!
+          trap 'kill "$server" || true' EXIT
+          xcrun simctl bootstatus "$device" -b
+          xcodebuild -project apps/ios/Rift.xcodeproj -scheme Rift -configuration Debug \
+            -destination "platform=iOS Simulator,id=$device" -derivedDataPath "$RUNNER_TEMP/Simulator" \
+            -parallel-testing-enabled NO -resultBundlePath "$RUNNER_TEMP/Rift.xcresult" test
+          mkdir -p "$RUNNER_TEMP/ios-proof"
+          xcrun xcresulttool export attachments --path "$RUNNER_TEMP/Rift.xcresult" --output-path "$RUNNER_TEMP/ios-proof"
+          app="$RUNNER_TEMP/Simulator/Build/Products/Debug-iphonesimulator/Rift.app"
+          ditto -c -k --keepParent "$app" "$RUNNER_TEMP/Rift-Simulator.zip"
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: rift-ios-simulator
+          path: |
+            ${{ runner.temp }}/Rift-Simulator.zip
+            ${{ runner.temp }}/ios-proof/*.png
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: ios-test-result
+          path: ${{ runner.temp }}/Rift.xcresult
+          if-no-files-found: ignore
+          retention-days: 2
+
+  android:
+    name: Android · ARM64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+      - name: Assemble and test the APK
+        run: |
+          set -euo pipefail
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;29.0.14206865"
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865"
+          tools/mobile.sh android
+          gradle --no-daemon -p apps/android :app:testDebugUnitTest :app:assembleDebug
+          apk=apps/android/app/build/outputs/apk/debug/app-debug.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$apk"
+          unzip -l "$apk" | grep -F 'lib/arm64-v8a/librift_mobile.so'

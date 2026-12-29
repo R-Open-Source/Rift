@@ -9,6 +9,9 @@ authors.workspace = true
 
 [dependencies]
 portable-pty.workspace = true
+async-trait = "0.1"
+tokio = { workspace = true, features = ["io-util", "sync"] }
+rift-ssh.workspace = true
 rift-core.workspace = true
 rift-protocols.workspace = true
 rift-terminal.workspace = true

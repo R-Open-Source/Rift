@@ -1,0 +1,27 @@
+[package]
+name = "rift-ssh"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+rift-core.workspace = true
+rift-terminal.workspace = true
+tokio = { workspace = true, features = ["macros", "sync", "io-util", "fs"] }
+russh = { version = "0.67.1", default-features = false, features = ["ring", "cipher-aes-ctr", "cipher-aes-gcm", "kex-ecdh", "kex-mlkem", "key-rsa", "key-ecdsa", "key-encryption", "hash-sha1"] }
+thiserror.workspace = true
+async-trait = "0.1"
+zeroize.workspace = true
+directories.workspace = true
+hmac = "0.13"
+sha1 = "0.11"
+glob = "0.3"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

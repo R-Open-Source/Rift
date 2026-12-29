@@ -2,6 +2,20 @@
 /target
 **/*.rs.bk
 
+# Generated mobile bindings and app build directories
+/apps/generated/
+/apps/android/.gradle/
+/apps/android/.kotlin/
+/apps/android/local.properties
+/apps/android/build/
+/apps/android/app/build/
+/apps/ios/build/
+**/xcuserdata/
+*.jks
+*.keystore
+*.p12
+*.mobileprovision
+
 # OS files
 .DS_Store
 Thumbs.db

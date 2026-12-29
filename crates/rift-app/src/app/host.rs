@@ -112,7 +112,7 @@ impl LoginRollback {
     }
 }
 
-// The first saved gateway may itself use a literal OpenSSH -J prefix.
+// The first saved gateway may itself use a manually specified jump chain.
 fn route_labels(saved: &[ConnectionProfile], target: &ConnectionProfile) -> Vec<String> {
     let mut labels = Vec::new();
     if let ConnectionConfig::Ssh(config) = &saved.first().unwrap_or(target).config

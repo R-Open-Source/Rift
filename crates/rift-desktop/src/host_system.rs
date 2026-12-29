@@ -103,7 +103,6 @@ impl HostSystem {
     }
 }
 
-#[cfg(any(unix, test))]
 fn linux(text: &str) -> HostSystem {
     // Keep the most specific known icon. ID_LIKE lists the closest family first.
     fn distro(id: &str) -> Option<HostSystem> {
@@ -124,7 +123,6 @@ fn linux(text: &str) -> HostSystem {
 
 // Read literal os-release identifiers only, including a quoted list of parents.
 // Later definitions override earlier ones. Never evaluate shell expressions.
-#[cfg(any(unix, test))]
 fn release_ids<'a>(text: &'a str, prefix: &str) -> &'a str {
     let Some(value) = text
         .lines()
@@ -148,7 +146,6 @@ fn release_ids<'a>(text: &'a str, prefix: &str) -> &'a str {
     }
 }
 
-#[cfg(any(unix, test))]
 pub(crate) fn system_reply(text: &str) -> Option<HostSystem> {
     for line in text.lines().map(str::trim) {
         match line {
@@ -165,33 +162,6 @@ pub(crate) fn system_reply(text: &str) -> Option<HostSystem> {
         }
     }
     None
-}
-
-/// A separate, non-interactive channel on a proven active master. If it
-/// disappears, ProxyCommand=false prevents a fresh connection or login.
-#[cfg(unix)]
-pub(crate) fn master_command(socket: &std::path::Path) -> std::process::Command {
-    let mut cmd = std::process::Command::new("ssh");
-    cmd.args(["-F", "/dev/null", "-S"])
-        .arg(socket)
-        .args([
-            "-T",
-            "-oControlMaster=no",
-            "-oBatchMode=yes",
-            "-oProxyCommand=false",
-            "-oForwardAgent=no",
-            "-oForwardX11=no",
-            "-oClearAllForwardings=yes",
-            "--",
-            "rift-session",
-        ])
-        .stderr(std::process::Stdio::null());
-    cmd
-}
-
-#[cfg(unix)]
-pub fn from_ssh_master(socket: &std::path::Path) -> Option<HostSystem> {
-    crate::host_hardware::from_ssh_master(socket)?.system
 }
 
 #[cfg(test)]
@@ -297,12 +267,5 @@ mod tests {
             HostSystem::login_banner("Welcome to Ubuntu 24.04 LTS"),
             Some(HostSystem::Ubuntu)
         );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn missing_mux_is_not_a_new_login() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(from_ssh_master(&dir.path().join("missing")).is_none());
     }
 }

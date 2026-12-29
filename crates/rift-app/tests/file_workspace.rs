@@ -1,5 +1,3 @@
-#[cfg(unix)]
-mod common;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -921,7 +919,7 @@ fn wait_for_control(
             eprintln!(
                 "tab {} ready {}, loading {:?}, pane {:?}",
                 t.id,
-                t.ssh_socket().is_some(),
+                t.ssh_session().is_some(),
                 t.loading,
                 t.files().map(|f| (
                     &f.panes[1].last_error,
@@ -946,7 +944,6 @@ fn file_only_ssh_failure_keeps_the_chooser_and_never_opens_a_terminal(cx: &mut T
     cx.simulate_resize(size(px(1190.), px(690.)));
     view.update(cx, |app, _| {
         app.set_ssh_options(rift_desktop::SshOptions {
-            helper: Some(common::binary()),
             isolated_hosts: Some(tmp.path().join("known_hosts")),
         })
     });
@@ -986,7 +983,6 @@ fn file_only_ssh_quick_connect_can_cancel_retry_share_and_edit(cx: &mut TestAppC
     cx.update(|w, cx| w.focus(&view.read(cx).focus_handle(cx), cx));
     view.update(cx, |app, _| {
         app.set_ssh_options(rift_desktop::SshOptions {
-            helper: Some(common::binary()),
             isolated_hosts: Some(svc.base.join("pretrusted")),
         })
     });
@@ -1105,7 +1101,6 @@ fn file_only_ssh_drop_uses_saved_jump_chain_and_never_opens_a_shell(cx: &mut Tes
     cx.simulate_resize(size(px(1190.), px(690.)));
     view.update(cx, |app, cx| {
         app.set_ssh_options(rift_desktop::SshOptions {
-            helper: Some(common::binary()),
             isolated_hosts: Some(svc.base.join("pretrusted")),
         });
         app.open_embedded_local_terminal(
@@ -1144,7 +1139,7 @@ fn file_only_ssh_drop_uses_saved_jump_chain_and_never_opens_a_shell(cx: &mut Tes
             "login\n"
         );
     }
-    // Direct transfer still uses the file-owned control socket, without
+    // Direct transfer still uses the file-owned login, without
     // falling back to a local relay or opening a terminal for either side.
     view.update(cx, |app, cx| {
         app.navigate_active_dir_async("/dst".into(), cx)
@@ -1203,7 +1198,6 @@ fn closing_ssh_moves_the_panel_job_to_files_without_changing_its_location(cx: &m
     cx.simulate_resize(size(px(1210.), px(700.)));
     view.update(cx, |app, cx| {
         app.set_ssh_options(rift_desktop::SshOptions {
-            helper: Some(common::binary()),
             isolated_hosts: Some(svc.base.join("pretrusted")),
         });
         app.open_profile_async(profile, cx);
@@ -1274,7 +1268,6 @@ fn closing_ssh_mid_transfer_keeps_the_same_files_and_editor_online(cx: &mut Test
     cx.update(|w, cx| w.focus(&view.read(cx).focus_handle(cx), cx));
     view.update(cx, |app, cx| {
         app.set_ssh_options(rift_desktop::SshOptions {
-            helper: Some(common::binary()),
             isolated_hosts: Some(svc.base.join("pretrusted")),
         });
         app.open_saved_profile_async("shared", cx);
@@ -1297,7 +1290,7 @@ fn closing_ssh_mid_transfer_keeps_the_same_files_and_editor_online(cx: &mut Test
         (
             pane.fs.clone(),
             pane.selected_entry().unwrap().clone(),
-            app.tabs()[0].ssh_socket().unwrap().to_owned(),
+            app.tabs()[0].ssh_session().unwrap().to_owned(),
         )
     });
     let output = svc.base.join("share");
@@ -1336,7 +1329,7 @@ fn closing_ssh_mid_transfer_keeps_the_same_files_and_editor_online(cx: &mut Test
     resume.send(()).unwrap();
     assert_eq!(copy.join().unwrap().unwrap().bytes, data.len() as u64);
     assert_eq!(fs::read(output.join("blob.bin")).unwrap(), data);
-    assert!(socket.exists());
+    assert!(socket.is_open());
     assert!(
         svc.base.join("a.shell_exits").is_file(),
         "remote shell is still open"
@@ -1377,7 +1370,7 @@ fn closing_ssh_mid_transfer_keeps_the_same_files_and_editor_online(cx: &mut Test
         );
         std::thread::sleep(Duration::from_millis(40));
     }
-    assert!(!socket.exists());
+    assert!(!socket.is_open());
     assert_eq!(
         fs::read_to_string(svc.base.join("a.logins")).unwrap(),
         "login\n"
@@ -1415,7 +1408,6 @@ fn file_picker_never_starts_a_shell_and_explicit_ssh_still_shares_one_login(
     cx.simulate_resize(size(px(1260.), px(780.)));
     view.update(cx, |app, cx| {
         app.set_ssh_options(rift_desktop::SshOptions {
-            helper: Some(common::binary()),
             isolated_hosts: Some(svc.base.join("known_hosts")),
         });
         app.open_local_files_tab(LocalFs::new(svc.base.join("share")));
@@ -2041,7 +2033,6 @@ fn terminal_listing_ssh_to_ssh_s3_and_smb_with_one_login(cx: &mut TestAppContext
     cx.simulate_resize(size(px(1250.), px(720.)));
     view.update(cx, |app, cx| {
         app.set_ssh_options(rift_desktop::SshOptions {
-            helper: Some(common::binary()),
             isolated_hosts: Some(svc.base.join("pretrusted")),
         });
         app.open_saved_profile_async("dest", cx);
@@ -2052,7 +2043,7 @@ fn terminal_listing_ssh_to_ssh_s3_and_smb_with_one_login(cx: &mut TestAppContext
             .advance_clock(std::time::Duration::from_millis(32));
         cx.run_until_parked();
         if view.read_with(cx, |app, _| {
-            app.tabs().iter().all(|t| t.ssh_socket().is_some())
+            app.tabs().iter().all(|t| t.ssh_session().is_some())
         }) {
             break;
         }
@@ -3371,7 +3362,7 @@ fn windows_and_mac_file_gestures_are_decided_when_pressed(cx: &mut TestAppContex
 
 #[cfg(unix)]
 #[gpui::test]
-#[ignore = "requires a loopback OpenSSH master"]
+#[ignore = "requires a loopback native SSH fixture"]
 fn local_editor_saves_return_to_the_origin_over_one_ssh_login(cx: &mut TestAppContext) {
     use gpui::Focusable;
     use rift_core::{ConnectionConfig, ConnectionProfile, SshAuth, SshConfig};
@@ -3404,7 +3395,6 @@ fn local_editor_saves_return_to_the_origin_over_one_ssh_login(cx: &mut TestAppCo
     cx.update(|w, cx| w.focus(&view.read(cx).focus_handle(cx), cx));
     view.update(cx, |app, cx| {
         app.set_ssh_options(rift_desktop::SshOptions {
-            helper: Some(common::binary()),
             isolated_hosts: Some(svc.base.join("pretrusted")),
         });
         app.open_saved_profile_async("origin", cx);
@@ -3416,7 +3406,7 @@ fn local_editor_saves_return_to_the_origin_over_one_ssh_login(cx: &mut TestAppCo
     let online = |cx: &mut VisualTestContext| {
         let deadline = std::time::Instant::now() + Duration::from_secs(7);
         while !view.read_with(cx, |a, _| {
-            a.active_tab().is_some_and(|t| t.ssh_socket().is_some())
+            a.active_tab().is_some_and(|t| t.ssh_session().is_some())
         }) {
             tick(cx);
             assert!(
@@ -4055,7 +4045,6 @@ fn closing_ssh_chosen_from_picker_returns_to_original_shell_over_pinned_transfer
     cx.simulate_resize(size(px(1260.), px(780.)));
     view.update(cx, |app, cx| {
         app.set_ssh_options(rift_desktop::SshOptions {
-            helper: Some(common::binary()),
             isolated_hosts: Some(svc.base.join("pretrusted")),
         });
         app.open_embedded_local_terminal(

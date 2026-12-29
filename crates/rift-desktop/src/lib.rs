@@ -14,8 +14,9 @@ pub use recycle::{TRASH_LABEL, move_to_trash};
 pub mod remote_edit;
 mod ssh;
 pub use credentials::{CredentialVault, LoginKey, STORE_NAME, StoredLogin};
+pub use rift_ssh::{SessionRef as SshSessionRef, Terminal as SshTerminal};
 pub use ssh::keys::{generate_key, public_companion, read_public_key};
-pub use ssh::{SshLink, SshOptions, SshPrompt, change_forward, handle_askpass};
+pub use ssh::{PendingLogin, SshLink, SshOptions, SshPrompt, change_forward};
 mod external_terminal;
 pub mod host_hardware;
 pub mod host_system;
@@ -165,7 +166,7 @@ mod tests {
     }
 
     #[test]
-    fn launches_local_and_ssh_profiles_in_ghostty_via_launcher_trait() {
+    fn external_launcher_cannot_send_ssh_to_an_external_client() {
         let launcher = RecordingLauncher::default();
         let presets = builtin_terminal_presets_for_os("macos");
         let ghostty = presets.iter().find(|t| t.id == "ghostty").unwrap();
@@ -197,10 +198,8 @@ mod tests {
                 ..SshConfig::default()
             }),
         );
-        let ssh_spec = launch_profile_in_terminal(&ssh_profile, ghostty, &launcher).unwrap();
-        assert!(ssh_spec.args.contains(&"ssh".to_string()));
-        assert!(ssh_spec.args.contains(&"ops@10.0.0.10".to_string()));
-        assert_eq!(launcher.specs.lock().unwrap().len(), 2);
+        assert!(launch_profile_in_terminal(&ssh_profile, ghostty, &launcher).is_err());
+        assert_eq!(launcher.specs.lock().unwrap().len(), 1);
     }
 
     #[test]

@@ -1,12 +1,8 @@
 //! Checked replacement is separate from the normal no-clobber copy path.
 //! Only the SFTP protocol is used. Both files live on the same filesystem.
 use super::*;
-use bytes::Bytes;
 use rift_core::{EditCommit, EditResult};
-use russh_sftp::{
-    extensions::{POSIX_RENAME, PosixRenameExtension},
-    protocol::{Extended, Init, Packet, StatusCode},
-};
+use sha2::{Digest, Sha256};
 
 pub(super) fn unsupported() -> Error {
     Error::InvalidConfig("服务器不支持原子替换，已保留远端原文件和本地修改".into())
@@ -92,82 +88,4 @@ pub(super) fn same_owner(
         ));
     }
     Ok(())
-}
-
-// ssh2's safe Sftp::rename wrapper uses v3 RENAME, which cannot replace
-// an existing file. Negotiate OpenSSH's atomic extension on a subsystem
-// channel of the same authenticated session, using the SFTP packet codec.
-fn exchange(channel: &mut ssh2::Channel, packet: Packet) -> Result<Packet> {
-    let data: Bytes = packet.try_into().map_err(io)?;
-    channel.write_all(&data).map_err(io)?;
-    channel.flush().map_err(io)?;
-    let mut length = [0u8; 4];
-    channel.read_exact(&mut length).map_err(io)?;
-    let size = u32::from_be_bytes(length);
-    if !(1..=256 * 1024).contains(&size) {
-        return Err(io("SFTP 回传响应长度无效"));
-    }
-    let mut data = vec![0; size as usize];
-    channel.read_exact(&mut data).map_err(io)?;
-    Packet::try_from(&mut Bytes::from(data)).map_err(io)
-}
-
-pub(super) fn commit(storage: &Storage, change: &EditCommit) -> Result<EditResult> {
-    let mut channel = storage.session.channel_session().map_err(remote)?;
-    channel.subsystem("sftp").map_err(remote)?;
-    let Packet::Version(v) = exchange(&mut channel, Init::new().into())? else {
-        return Err(io("无效的 SFTP 版本响应"));
-    };
-    if !v.extensions.get(POSIX_RENAME).is_some_and(|v| v == "1") {
-        return Err(unsupported());
-    }
-    checked_replace(storage, change, |original, mode| {
-        let path = Path::new(&change.staged);
-        let before = storage
-            .sftp
-            .lstat(Path::new(&change.target))
-            .map_err(remote)?;
-        let stage = storage.sftp.lstat(path).map_err(remote)?;
-        if !stage.is_file() || !before.is_file() {
-            return Err(io("只能回传普通文件"));
-        }
-        same_owner((before.uid, before.gid), (stage.uid, stage.gid))?;
-        storage
-            .sftp
-            .setstat(
-                path,
-                FileStat {
-                    perm: Some(mode),
-                    size: None,
-                    uid: None,
-                    gid: None,
-                    atime: None,
-                    mtime: None,
-                },
-            )
-            .map_err(remote)?;
-        if storage.stat(&change.target)? != *original {
-            return Err(io("回传期间远端文件已改变"));
-        }
-        let data = PosixRenameExtension {
-            oldpath: change.staged.as_str().into(),
-            newpath: change.target.as_str().into(),
-        }
-        .try_into()
-        .map_err(io)?;
-        let request = Extended {
-            id: 1,
-            request: POSIX_RENAME.into(),
-            data,
-        };
-        match exchange(&mut channel, request.into())? {
-            Packet::Status(status) if status.id == 1 && status.status_code == StatusCode::Ok => {
-                Ok(())
-            }
-            Packet::Status(status) if status.status_code == StatusCode::PermissionDenied => {
-                Err(Error::PermissionDenied("无法替换远端文件".into()))
-            }
-            _ => Err(io("SFTP 原子替换失败，请核对远端文件")),
-        }
-    })
 }

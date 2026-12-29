@@ -114,7 +114,7 @@ impl Detail {
                     .debug_selector(move || selector.clone())
                     .min_w(px(0.))
                     .truncate()
-                    .text_size(px(12.))
+                    .text_size(px(11.))
                     .line_height(px(18.))
                     .text_color(palette.text_secondary)
                     .child(self.label),

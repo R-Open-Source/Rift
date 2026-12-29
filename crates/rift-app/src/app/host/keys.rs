@@ -1,6 +1,6 @@
 //! A key entry is a local reference, never an exported copy of a private key.
 //! Automatic discovery considers only paired public files, and reads their
-//! algorithm name. OpenSSH opens the private key when the host connects.
+//! algorithm name. The native client opens the private key when the host connects.
 use super::*;
 use rift_desktop::public_companion;
 use std::{collections::BTreeMap, fs, io::Read, path::Path};

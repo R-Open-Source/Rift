@@ -8,8 +8,6 @@
 #[path = "../../../tools/storage_fixtures.rs"]
 mod fixtures;
 
-#[cfg(unix)]
-mod common;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -1922,7 +1920,6 @@ fn capture_live_ssh(cx: &mut HeadlessAppContext, fixture: &fixtures::Fixture) {
     };
     cx.update_entity(&view, |app, cx| {
         app.set_ssh_options(SshOptions {
-            helper: Some(common::binary()),
             isolated_hosts: Some(fixture.base.join("pretrusted")),
         });
         app.open_embedded_profile(app.store().get("lab-0").unwrap().clone());
@@ -1932,7 +1929,7 @@ fn capture_live_ssh(cx: &mut HeadlessAppContext, fixture: &fixtures::Fixture) {
     loop {
         cx.advance_clock(Duration::from_millis(40));
         cx.run_until_parked();
-        if cx.read_entity(&view, |app, _| app.tabs()[0].ssh_socket().is_some()) {
+        if cx.read_entity(&view, |app, _| app.tabs()[0].ssh_session().is_some()) {
             break;
         }
         assert!(Instant::now() < end, "SSH fixture login timed out");
@@ -2049,7 +2046,6 @@ fn capture_terminal_drag(
     let view = window.entity(cx).unwrap();
     cx.update_entity(&view, |app, cx| {
         app.set_ssh_options(rift_desktop::SshOptions {
-            helper: Some(common::binary()),
             isolated_hosts: Some(fixture.base.join("pretrusted")),
         });
         app.open_embedded_profile(ConnectionProfile::new(
@@ -2075,7 +2071,7 @@ fn capture_terminal_drag(
         cx.run_until_parked();
         let found = cx.read_entity(&view, |app, cx| {
             let tab = app.active_tab()?;
-            if tab.ssh_socket().is_some() && !sent {
+            if tab.ssh_session().is_some() && !sent {
                 tab.write_terminal_bytes(b"ll-demo\r").unwrap();
                 sent = true;
             }

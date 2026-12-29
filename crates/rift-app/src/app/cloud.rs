@@ -440,7 +440,7 @@ impl RiftApp {
             return;
         };
         let title = tab.display_title();
-        let authenticated = tab.protocol() != ProtocolKind::Ssh || tab.ssh_socket().is_some();
+        let authenticated = tab.protocol() != ProtocolKind::Ssh || tab.ssh_session().is_some();
         let TabKind::LocalTerminal { session, .. } = &mut tab.kind else {
             return;
         };

@@ -36,6 +36,6 @@ pub use store::{
 };
 pub use terminal::{
     ExternalTerminalProfile, LaunchSpec, TerminalBackendKind, TerminalPreset, TerminalTarget,
-    build_local_launch_spec, build_ssh_argv, build_ssh_launch_spec, builtin_terminal_presets,
-    builtin_terminal_presets_for_os, resolve_default_shell, resolve_default_shell_for_os,
+    build_local_launch_spec, builtin_terminal_presets, builtin_terminal_presets_for_os,
+    resolve_default_shell, resolve_default_shell_for_os,
 };

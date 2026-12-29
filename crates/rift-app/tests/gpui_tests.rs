@@ -161,11 +161,13 @@ fn legacy_external_defaults_and_uri_overrides_keep_sessions_embedded(cx: &mut Te
             assert_eq!(app.tabs().len(), 3);
             let tab = app.active_tab().unwrap();
             assert_eq!(tab.protocol(), ProtocolKind::Ssh);
-            let TabKind::LocalTerminal { config, .. } = &tab.kind else {
-                panic!("SSH URI must open an embedded PTY");
+            let TabKind::LocalTerminal { config, session, ssh, .. } = &tab.kind else {
+                panic!("SSH URI must open an embedded channel");
             };
-            assert_eq!(config.shell.as_deref(), Some("ssh"));
-            assert!(config.args.contains(&"ops@127.0.0.1".to_string()));
+            assert!(config.shell.is_none() && config.args.is_empty());
+            assert!(session.process_id().is_none());
+            assert!(ssh.is_some());
+            assert!(matches!(&tab.source_profile.as_ref().unwrap().config, ConnectionConfig::Ssh(c) if c.username=="ops" && c.port==port));
         }
         assert!(
             launcher.specs().is_empty(),

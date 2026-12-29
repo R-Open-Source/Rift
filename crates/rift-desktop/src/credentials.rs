@@ -89,7 +89,7 @@ impl LoginKey {
     }
 
     /// The password and key passphrase are distinct even when the login uses
-    /// an implicit identity file discovered by OpenSSH.
+    /// a default identity file selected by the SSH client.
     pub(crate) fn for_ssh_prompt(p: &ConnectionProfile, kind: &str) -> Option<Self> {
         let mut key = Self::for_profile(p)?;
         if kind == "key"
@@ -486,7 +486,6 @@ mod tests {
             password: "secret".into(),
             token: "short-term".into(),
             trusted_fingerprint: "never-trust-on-load".into(),
-            ..Default::default()
         };
         vault.save(&key, &auth).unwrap();
         p.name = "renamed".into();

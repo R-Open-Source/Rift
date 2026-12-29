@@ -54,7 +54,7 @@ jobs:
 
       - name: Verify platform-agnostic core has no UI or desktop PTY deps
         run: |
-          for crate in rift-core rift-terminal rift-protocols rift-link rift-server; do
+          for crate in rift-core rift-terminal rift-ssh rift-mobile rift-protocols rift-link rift-server; do
             tree="$(cargo tree -p "$crate")"
             if echo "$tree" | grep -E '\b(gpui|portable-pty)\b'; then
               echo "ERROR: $crate must not depend on gpui or portable-pty"

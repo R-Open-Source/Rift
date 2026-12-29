@@ -100,7 +100,7 @@ impl RiftApp {
                 let mut list = String::new();
                 for tab in &self.tabs {
                     if let TabKind::LocalTerminal { session, .. } = &tab.kind
-                        && let Some(pid) = session.process_id()
+                        && let Some(pid) = session.control_id()
                     {
                         let marker = if Some(tab.id) == self.active_tab().map(|t| t.id) {
                             "*"
@@ -136,7 +136,7 @@ impl RiftApp {
                 else {
                     return Err("未能打开本地终端".into());
                 };
-                let pid = session.process_id().ok_or("未能确定终端进程")?;
+                let pid = session.control_id().ok_or("未能确定终端进程")?;
                 cx.notify();
                 return Ok(Reply::Text(format!("{pid}\n")));
             }
@@ -146,12 +146,12 @@ impl RiftApp {
             | Command::Events(id)
             | Command::Follow(id) => *id,
         };
-        let tab=self.tabs.iter().find(|tab|matches!(&tab.kind,TabKind::LocalTerminal{session,..} if session.process_id()==Some(pid)))
+        let tab=self.tabs.iter().find(|tab|matches!(&tab.kind,TabKind::LocalTerminal{session,..} if session.control_id()==Some(pid)))
             .ok_or("未找到指定会话，请用 rift ctl sessions 查看在线终端")?;
         let TabKind::LocalTerminal { session, ssh, .. } = &tab.kind else {
             return Err("不是终端会话".into());
         };
-        if !session.is_alive() || ssh.as_ref().is_some_and(|s| s.socket().is_none()) {
+        if !session.is_alive() || ssh.as_ref().is_some_and(|s| s.session().is_none()) {
             return Err("终端尚未通过 SSH 认证或已断开".into());
         }
         let payload = match command {

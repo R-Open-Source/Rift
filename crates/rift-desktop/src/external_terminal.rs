@@ -4,7 +4,7 @@ use std::thread;
 
 use rift_core::{
     ConnectionConfig, ConnectionProfile, ExternalTerminalProfile, LaunchSpec, ProtocolError,
-    build_local_launch_spec, build_ssh_launch_spec,
+    build_local_launch_spec,
 };
 
 /// Result of probing whether an external/custom terminal is installed on the current machine.
@@ -93,7 +93,7 @@ impl TerminalLauncher for SystemTerminalLauncher {
     }
 }
 
-/// Builds the launch specification for a Local Terminal or SSH profile, resolves macOS `.app`
+/// Builds the launch specification for a local profile, resolves macOS `.app`
 /// bundle executables when the CLI binary isn't on `$PATH`, and invokes `launcher`.
 pub fn launch_profile_in_terminal(
     profile: &ConnectionProfile,
@@ -110,9 +110,8 @@ pub fn launch_profile_in_terminal(
             build_local_launch_spec(&effective_terminal, cfg, Some(&profile.name))
                 .map_err(|err| ProtocolError::InvalidConfig(err.to_string()))?
         }
-        ConnectionConfig::Ssh(cfg) => {
-            build_ssh_launch_spec(&effective_terminal, cfg, Some(&profile.name))
-                .map_err(|err| ProtocolError::InvalidConfig(err.to_string()))?
+        ConnectionConfig::Ssh(_) => {
+            return Err(ProtocolError::InvalidConfig("SSH 请使用内置终端".into()));
         }
         other => {
             return Err(ProtocolError::InvalidConfig(format!(

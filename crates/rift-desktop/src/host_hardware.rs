@@ -248,7 +248,6 @@ pub fn local() -> &'static HostHardware {
     LOCAL.get_or_init(|| read_local().unwrap_or_default())
 }
 
-#[cfg(unix)]
 const SCRIPT: &str = include_str!("host_hardware.sh");
 
 #[cfg(unix)]
@@ -294,15 +293,48 @@ fn read_local() -> Option<HostHardware> {
     }
 }
 
-#[cfg(unix)]
-pub fn from_ssh_master(socket: &std::path::Path) -> Option<Identification> {
-    let mut command = crate::host_system::master_command(socket);
-    // Only fixed code is sent. A disappearing control socket cannot trigger a new login.
-    command.arg(format!(
+/// The reference only upgrades an already authenticated connection. The fixed
+/// script runs on the target; it never enters the visible terminal or history.
+pub fn from_ssh(session: &rift_ssh::SessionRef) -> Option<Identification> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let connection = session.upgrade().ok()?;
+    let command = format!(
         "/bin/sh -c '{}' rift login || ver",
         SCRIPT.replace('\'', "'\\''")
-    ));
-    identify(command, true)
+    );
+    rift_ssh::runtime().ok()?.block_on(async {
+        let mut buffer = [0u8; 8192];
+        let mut len = 0;
+        let mut initial_rtt = None;
+        let mut sent = None;
+        let receive = async {
+            let mut stream = connection.exec(&command).await.ok()?.into_stream();
+            while len < buffer.len() {
+                let n = stream.read(&mut buffer[len..]).await.ok()?;
+                if n == 0 {
+                    break;
+                }
+                len += n;
+                let body = &buffer[..len];
+                if sent.is_none() && body.ends_with(b"rift-ready\n") {
+                    sent = Some((Instant::now(), len));
+                    stream.write_all(b"info\n").await.ok()?;
+                    stream.flush().await.ok()?;
+                } else if let Some((start, offset)) = sent
+                    && initial_rtt.is_none()
+                    && body[offset..].starts_with(b"rift-ack\n")
+                {
+                    initial_rtt = Some(start.elapsed());
+                }
+                if body.ends_with(b"rift-end\n") {
+                    break;
+                }
+            }
+            Some(())
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(8), receive).await;
+        reply(&buffer[..len], true, initial_rtt)
+    })
 }
 
 #[cfg(unix)]
@@ -365,7 +397,11 @@ fn identify(mut command: Command, remote: bool) -> Option<Identification> {
     }
     let _ = child.kill();
     let _ = child.wait();
-    let reply = String::from_utf8_lossy(&buffer[..len]);
+    reply(&buffer[..len], remote, initial_rtt)
+}
+
+fn reply(buffer: &[u8], remote: bool, initial_rtt: Option<Duration>) -> Option<Identification> {
+    let reply = String::from_utf8_lossy(buffer);
     let (os, raw) = reply.split_once("rift-hardware\n").unwrap_or((&reply, ""));
     let system = crate::host_system::system_reply(os);
     if system.is_none() && remote {
@@ -537,10 +573,16 @@ DRIVES
     }
 
     #[test]
-    #[cfg(unix)]
-    fn failed_socket_cannot_reconnect() {
-        let tmp = tempfile::tempdir().unwrap();
-        assert!(from_ssh_master(&tmp.path().join("gone")).is_none());
+    fn partial_or_failed_ssh_reply_cannot_replace_hardware() {
+        assert!(reply(b"", true, None).is_none());
+        let result = reply(
+            b"Linux\nID=ubuntu\nrift-hardware\ncpu damaged",
+            true,
+            Some(Duration::from_millis(33)),
+        )
+        .unwrap();
+        assert_eq!(result.hardware, HostHardware::default());
+        assert_eq!(result.initial_rtt, Some(Duration::from_millis(33)));
     }
 
     #[test]

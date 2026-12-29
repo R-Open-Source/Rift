@@ -91,13 +91,13 @@ impl RiftApp {
         if session.remote().is_some()
             || screen.alternate_screen
             || !screen.alive
-            || (tab.protocol() == ProtocolKind::Ssh && tab.ssh_socket().is_none())
+            || (tab.protocol() == ProtocolKind::Ssh && tab.ssh_session().is_none())
         {
             return None;
         }
         let names = if tab.protocol() == ProtocolKind::Ssh
             && let Some(panel) = tab.files().map(|b| &b.panes[RIGHT])
-            && panel.ssh_socket.as_deref() == tab.ssh_socket()
+            && panel.ssh_session.as_ref() == tab.ssh_session()
             && !panel.choose_server
             && screen
                 .reported_directory

@@ -1,5 +1,5 @@
 //! SSH tools use an existing authenticated session. Only the rule definition
-//! is persisted. A socket or an "active" status never survives an app restart.
+//! is persisted. A login_ref or an "active" status never survives an app restart.
 mod forward_view;
 mod keychain;
 mod personal;
@@ -43,7 +43,7 @@ struct Running {
 
 impl Running {
     fn attached(&self, tabs: &[WorkspaceTab]) -> bool {
-        self.link.socket().is_some()
+        self.link.session().is_some()
             && tabs.iter().any(|t| {
                 t.id == self.tab
                     && t.ssh_transport()
@@ -184,7 +184,7 @@ impl RiftApp {
         let mut hosts: Vec<_> = self
             .tabs
             .iter()
-            .filter(|t| t.ssh_socket().is_some())
+            .filter(|t| t.ssh_session().is_some())
             .filter_map(|t| {
                 Some(Gateway {
                     profile: t.source_profile.clone()?,
@@ -356,11 +356,11 @@ impl RiftApp {
                 .iter()
                 .find(|t| t.id == tab)
                 .and_then(WorkspaceTab::ssh_transport)
-                .filter(|s| s.socket().is_some())
+                .filter(|s| s.session().is_some())
                 .cloned()
         {
             self.execute_forward(Running { tab, link, rule }, true, cx);
-        } else if cfg!(unix) {
+        } else {
             // Only a deliberate “连接并启动” click queues an offline rule.
             let previous = self.active_tab().map(|t| t.id);
             self.open_embedded_profile(host.profile);
@@ -372,8 +372,6 @@ impl RiftApp {
             } else {
                 self.management.error = Some(self.status_message.clone());
             }
-        } else {
-            self.management.error = Some("此平台的 OpenSSH 不支持会话复用".into());
         }
         cx.notify();
     }
@@ -386,8 +384,10 @@ impl RiftApp {
             let (run, result) = cx
                 .background_executor()
                 .spawn(async move {
-                    let result = match run.link.socket() {
-                        Some(socket) => rift_desktop::change_forward(socket, &run.rule, start),
+                    let result = match run.link.session() {
+                        Some(login_ref) => {
+                            rift_desktop::change_forward(login_ref, &run.rule, start)
+                        }
                         None if !start => Ok(()),
                         None => Err("SSH 会话已断开，转发未启动".into()),
                     };
@@ -425,7 +425,7 @@ impl RiftApp {
         self.sync_personal_login(cx);
         self.sync_credential_visibility();
         // A terminal owns its forwards, not the entire transport. Cancel
-        // each rule on the exact original socket before releasing the link.
+        // each rule on the exact original login_ref before releasing the link.
         let stopped: Vec<_> = self
             .management
             .running
@@ -447,7 +447,7 @@ impl RiftApp {
             };
             let Some(link) = tab
                 .ssh_transport()
-                .filter(|link| link.socket().is_some())
+                .filter(|link| link.session().is_some())
                 .cloned()
             else {
                 self.management.waiting.insert(id, source);

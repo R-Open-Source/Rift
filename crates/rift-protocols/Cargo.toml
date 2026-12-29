@@ -15,19 +15,19 @@ chrono.workspace = true
 directories.workspace = true
 sha2.workspace = true
 tokio.workspace = true
-ssh2 = { version = "0.9.7", features = ["vendored-openssl"] }
-smb = { version = "0.12.1", default-features = false, features = ["async", "sign", "encrypt", "netbios-transport"] }
+rift-ssh.workspace = true
+async-trait = "0.1"
+# Pinned upstream revision with sspi 0.24, compatible with russh's stable RSA dependencies.
+smb = { git = "https://github.com/afiffon/smb-rs", rev = "d5ec600ab09d08611ad30bd87c8144f19231002c", default-features = false, features = ["async", "sign", "encrypt", "netbios-transport"] }
 rust-s3 = { version = "0.39.0", default-features = false, features = ["tokio-rustls-tls-ring", "fail-on-err"] }
 futures-util = "0.3"
 zeroize = "1.9"
 # All SFTP transports use the packet codec for checked edits.
-bytes = "1"
 russh-sftp = { version = "4", features = ["raw-string"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }
 libc = "0.2"
-tokio = { workspace = true, features = ["process", "io-util"] }
 
 [lints]
 workspace = true

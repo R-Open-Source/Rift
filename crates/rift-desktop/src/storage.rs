@@ -14,7 +14,7 @@ pub fn open_saved_storage(
         .validate()
         .map_err(|e| ProtocolError::InvalidConfig(e.to_string()))?;
     let manual = !auth.password.is_empty();
-    let key = LoginKey::for_profile(profile).filter(|_| auth.ssh_control.is_none());
+    let key = LoginKey::for_profile(profile);
     if let Some(k) = &key
         && !manual
     {

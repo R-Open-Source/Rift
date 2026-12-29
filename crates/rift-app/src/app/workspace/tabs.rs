@@ -76,7 +76,7 @@ impl RiftApp {
             .map(|s| s.restart(self.make_wake()).map(Arc::new))
             .transpose();
         // Copy launch settings, never live PTYs, pending input, forwarded ports
-        // or file panels. OpenSSH retains the original route and vault scope.
+        // or file panels. Rift retains the original route and vault scope.
         match link.and_then(|link| {
             WorkspaceTab::open_shell(
                 next,

@@ -50,14 +50,6 @@ fn storage_loopback() {
         Err(ProtocolError::AuthRequired(_))
     ));
     assert!(empty.password.is_empty() && empty.username.is_empty());
-    let handle = SessionAuth {
-        ssh_control: Some(svc.base.join("unavailable.sock")),
-        ..Default::default()
-    };
-    assert!(matches!(
-        open_storage(&profile, &handle),
-        Err(ProtocolError::PermissionDenied(_))
-    ));
     let saved = open_saved_storage(&profile, &mut empty, &vault, true, &mut warning).unwrap();
     assert!(
         empty.username == auth.username && empty.password == auth.password && warning.is_none()

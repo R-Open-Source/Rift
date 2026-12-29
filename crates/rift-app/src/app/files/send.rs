@@ -186,20 +186,14 @@ pub(in crate::app) fn cwd_for_pid(pid: u32) -> Option<String> {
 
 enum Source {
     Mounted(Arc<dyn RemoteFs>),
-    Ssh(Box<ConnectionProfile>, PathBuf),
+    Ssh(Box<ConnectionProfile>, rift_desktop::SshSessionRef),
 }
 
 impl Source {
     fn open(self) -> Result<Arc<dyn RemoteFs>, ProtocolError> {
         Ok(match self {
             Self::Mounted(fs) => fs,
-            Self::Ssh(profile, socket) => Arc::from(rift_protocols::open_storage(
-                &profile,
-                &SessionAuth {
-                    ssh_control: Some(socket),
-                    ..Default::default()
-                },
-            )?),
+            Self::Ssh(profile, login) => Arc::from(rift_protocols::open_sftp(&profile, &login)?),
         })
     }
 
@@ -293,13 +287,13 @@ impl RiftApp {
         if ssh.is_none() && source.protocol() == ProtocolKind::LocalTerminal {
             return Some(Source::Mounted(Arc::new(LocalFs::user_home())));
         }
-        let master = source.ssh_socket()?;
+        let master = source.ssh_session()?;
         if let Some(existing) = self
             .tabs
             .iter()
             .filter_map(WorkspaceTab::files)
             .flat_map(|b| &b.panes)
-            .find(|p| !p.choose_server && p.ssh_socket.as_deref() == Some(master))
+            .find(|p| !p.choose_server && p.ssh_session.as_ref() == Some(master))
         {
             return Some(Source::Mounted(existing.fs.clone()));
         }
@@ -318,8 +312,8 @@ impl RiftApp {
             && tab.protocol() == ProtocolKind::Ssh
             && let Some(pane) = tab.files().map(|b| &b.panes[RIGHT])
             && !pane.choose_server
-            && pane.ssh_socket.is_some()
-            && pane.ssh_socket.as_deref() == tab.ssh_socket()
+            && pane.ssh_session.is_some()
+            && pane.ssh_session.as_ref() == tab.ssh_session()
         {
             pick.update_directory(Some(&pane.current_path));
         }
@@ -445,7 +439,7 @@ impl RiftApp {
         {
             let pane = &files.panes[RIGHT];
             if ssh.is_some()
-                && (pane.ssh_socket.is_none() || pane.ssh_socket.as_deref() != tab.ssh_socket())
+                && (pane.ssh_session.is_none() || pane.ssh_session.as_ref() != tab.ssh_session())
             {
                 self.mount_ssh(target, RIGHT, target, cx);
             } else if ssh.is_none() && pane.fs.protocol() != ProtocolKind::LocalTerminal {

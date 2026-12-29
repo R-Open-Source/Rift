@@ -117,8 +117,7 @@ impl RiftApp {
             {
                 continue;
             }
-            #[cfg(unix)]
-            let Some(socket) = link.socket().map(std::path::Path::to_owned) else {
+            let Some(login) = link.session().cloned() else {
                 continue;
             };
             self.ui.systems.insert(
@@ -130,23 +129,12 @@ impl RiftApp {
             );
             let started = std::time::Instant::now();
             cx.spawn(async move |this, cx| {
-                #[cfg(unix)]
                 let detected = cx
                     .background_executor()
-                    .spawn(async move { rift_desktop::host_hardware::from_ssh_master(&socket) })
+                    .spawn(async move { rift_desktop::host_hardware::from_ssh(&login) })
                     .await;
-                #[cfg(not(unix))]
-                let detected: Option<rift_desktop::host_hardware::Identification> = None;
-                // Windows OpenSSH has no control socket. Shell-only servers
-                // may also reject exec. Inspect only the initial login banner.
-                let attempts = if cfg!(unix) { 1 } else { 60 };
-                for n in 0..attempts {
-                    if n > 0 {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(500))
-                            .await;
-                    }
-                    let done = this.update(cx, |app, cx| {
+                let _ =
+                    this.update(cx, |app, cx| {
                         let Some(tab) = app.tabs.iter().find(|t| t.id == id) else {
                             return true;
                         };
@@ -212,10 +200,6 @@ impl RiftApp {
                         cx.notify();
                         true
                     });
-                    if !matches!(done, Ok(false)) {
-                        break;
-                    }
-                }
             })
             .detach();
         }

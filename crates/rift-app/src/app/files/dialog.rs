@@ -192,7 +192,7 @@ impl RiftApp {
             let Some(profile) = tab
                 .source_profile
                 .as_ref()
-                .filter(|_| tab.ssh_socket().is_some())
+                .filter(|_| tab.ssh_session().is_some())
             else {
                 continue;
             };
@@ -238,7 +238,7 @@ impl RiftApp {
                     opened = true;
                 }
                 let fs = pane.fs.clone();
-                let socket = pane.ssh_socket.clone();
+                let login_ref = pane.ssh_session.clone();
                 let link = pane.file_link.clone();
                 let path = pane.current_path.clone();
                 list = list.child(
@@ -251,7 +251,7 @@ impl RiftApp {
                     .tooltip(hint(profile.endpoint_summary(), p))
                     .on_click(cx.listener(move |app, _, _, cx| {
                         let mut new = FilePane::new(fs.clone(), Some(profile.clone()));
-                        new.ssh_socket = socket.clone();
+                        new.ssh_session = login_ref.clone();
                         new.file_link = link.clone();
                         new.current_path = path.clone();
                         app.switch_pane(side, new, cx);
@@ -674,7 +674,7 @@ impl RiftApp {
                         if !host_question {
                             "请核对以下 SSH 请求后再继续。"
                         } else if a.ssh.is_some() {
-                            "请核对主机指纹。确认后将由 OpenSSH 记录该主机。"
+                            "请核对主机指纹，确认后由 Rift 在本机记住。"
                         } else {
                             "首次连接，请与服务器管理员核对指纹。此次确认仅用于当前连接。"
                         },

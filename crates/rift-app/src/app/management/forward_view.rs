@@ -118,9 +118,6 @@ impl RiftApp {
             .gap(px(10.))
             .p(px(padding))
             .pr(px(workspace::glass::TOOL_CLEARANCE));
-        if !cfg!(unix) {
-            list = list.child(warning("此平台的 OpenSSH 暂不支持会话复用".into(), p));
-        }
         if let Some(error) = &self.management.error {
             list = list.child(warning(error.clone(), p));
         }
@@ -663,7 +660,7 @@ impl RiftApp {
         if let Some(e) = &self.management.error {
             footer = footer.child(warning(e.clone(), p));
         }
-        let can_start = cfg!(unix) && selected.is_some_and(|g| g.session.is_some());
+        let can_start = selected.is_some_and(|g| g.session.is_some());
         let mut buttons = div()
             .flex()
             .items_center()

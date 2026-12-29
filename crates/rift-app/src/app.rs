@@ -683,8 +683,7 @@ impl RiftApp {
         }
     }
 
-    /// Executes a local shell or the system OpenSSH client directly in a PTY.
-    /// The SSH command is passed as argv, never evaluated by a shell.
+    /// A local PTY or an in-process SSH channel backs the same terminal surface.
     pub fn open_embedded_profile(&mut self, profile: ConnectionProfile) {
         if let Err(err) = profile.validate() {
             self.status_message = format!("连接配置无效：{err}");
@@ -692,14 +691,7 @@ impl RiftApp {
         }
         let config = match &profile.config {
             ConnectionConfig::LocalTerminal(config) => config.clone(),
-            ConnectionConfig::Ssh(config) => {
-                let mut argv = rift_core::build_ssh_argv(config).into_iter();
-                LocalTerminalConfig {
-                    shell: argv.next(),
-                    args: argv.collect(),
-                    ..LocalTerminalConfig::default()
-                }
-            }
+            ConnectionConfig::Ssh(_) => LocalTerminalConfig::default(),
             _ => return,
         };
         let id = self.alloc_tab_id();
@@ -763,9 +755,12 @@ impl RiftApp {
         }
     }
 
-    /// Launches a Local Terminal or SSH profile inside a specific external/custom terminal
-    /// (such as Ghostty).
+    /// Legacy launch preferences never redirect SSH to an external program.
     pub fn launch_in_external_terminal(&mut self, profile: &ConnectionProfile, terminal_id: &str) {
+        if profile.kind() == ProtocolKind::Ssh {
+            self.open_embedded_profile(profile.clone());
+            return;
+        }
         let Some(terminal) = self.settings.settings().find_terminal(terminal_id) else {
             self.status_message = format!("尚未配置外部终端「{terminal_id}」");
             return;

@@ -7,9 +7,6 @@ use gpui::{
 use rift_app::RiftApp;
 
 fn main() {
-    if let Some(code) = rift_desktop::handle_askpass() {
-        std::process::exit(code);
-    }
     let arg = std::env::args_os().nth(1);
     if arg.as_ref().is_some_and(|a| a == "--version" || a == "-V") {
         println!("Rift {}", env!("CARGO_PKG_VERSION"));

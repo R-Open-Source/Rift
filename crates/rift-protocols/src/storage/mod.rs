@@ -2,15 +2,13 @@
 //! background workers. Async protocols share a single I/O runtime across tabs.
 mod s3;
 mod sftp;
-#[cfg(unix)]
-pub use sftp::PendingSftp;
+pub(crate) use sftp::connect as connect_ssh;
+pub use sftp::open_sftp;
 mod smb;
 
 use std::sync::OnceLock;
 
-use rift_core::{
-    ConnectionConfig, ConnectionProfile, ProtocolError, ProtocolKind, RemoteFs, SessionAuth,
-};
+use rift_core::{ConnectionConfig, ConnectionProfile, ProtocolError, RemoteFs, SessionAuth};
 use tokio::runtime::{Builder, Runtime};
 
 fn runtime() -> Result<&'static Runtime, ProtocolError> {
@@ -27,7 +25,7 @@ fn runtime() -> Result<&'static Runtime, ProtocolError> {
         .map_err(|e| ProtocolError::Io(format!("启动文件服务失败，{e}")))
 }
 
-/// Only trusted, in-memory session state can supply a master socket.
+/// Open a new file connection. Existing SSH logins use open_sftp.
 pub fn open_storage(
     profile: &ConnectionProfile,
     auth: &SessionAuth,
@@ -35,11 +33,6 @@ pub fn open_storage(
     profile
         .validate()
         .map_err(|e| ProtocolError::InvalidConfig(e.to_string()))?;
-    if auth.ssh_control.is_some() && (profile.kind() != ProtocolKind::Sftp || !cfg!(unix)) {
-        return Err(ProtocolError::PermissionDenied(
-            "仅 SFTP 支持复用当前 SSH 会话".into(),
-        ));
-    }
     match &profile.config {
         ConnectionConfig::Sftp(config) => sftp::open(config.clone(), auth),
         ConnectionConfig::Smb(config) => smb::open(config.clone(), auth),

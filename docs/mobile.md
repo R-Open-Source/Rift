@@ -1,0 +1,48 @@
+# Rift 移动端
+
+安卓和 iOS 使用相同的 Rust SSH 客户端和 VT 终端。连接直接从手机发起，只需能访问目标 SSH 服务。手机无需安装命令行客户端，无需运行桌面版或 RiftServer。
+
+## 连接与输入
+
+1. 填入主机地址、端口与用户名。也可粘贴 `demo@host.example:2222`。登录密码和私钥按需提供，选择加密私钥后，连接时会另行询问私钥口令。
+2. 首次连接时，将公钥指纹和从管理员处获得的指纹核对。只有指纹一致时才选择「信任并连接」。已知主机的密钥变化会中断登录。
+3. 轻触终端调出键盘，滑动查看历史。快捷栏支持 Esc、Tab、方向键、粘贴和单次 Ctrl 组合。例如轻触 Ctrl 再输入 c 可发送中断。右上角菜单可复制当前屏幕、重新连接或断开。
+4. 返回主机列表会断开当前会话。从已保存主机可以重连、编辑或删除连接。移动端首版只提供单会话 SSH 直连。桌面端的 SFTP、端口转发、跳板机、共享会话和同步暂未在手机界面开放。后台网络连接可能被系统暂停。
+
+## 本机存储
+
+- 登录成功且打开「加密保存到本机」时才会保存。关闭后本次输入不写入已保存列表。删除原有记录请用主机菜单。用户名、密码、地址、名称和所选私钥一起保存，Android 用 Android Keystore 中的密钥进行 AES-GCM 加密，iOS 用本机钥匙串的 `WhenUnlockedThisDeviceOnly` 保护。验证问题和一次性验证码不写入连接记录。
+- 设备在应用私有目录保存已核对的主机公钥，按主机和端口区分。取消保存登录资料不会取消指纹校验。手机不读取桌面 SSH 代理、配置文件或 SSH 私钥目录。
+- 私钥选择器只读用户选中的 OpenSSH 或 PEM 文件，大小上限为 1 MiB。密钥不会作为程序参数传入。选择保存前请确认设备受锁屏保护。
+
+## 开发与测试
+
+工作区的版本号由根目录 `Cargo.toml` 决定。生成的 Kotlin、Swift 和平台库在 `apps/generated` 下，不加入 Git。变更 Rust 接口或版本后重新运行相应平台的构建命令。
+
+### Android
+
+在 Linux 或 macOS 上安装 JDK 17、Gradle 8.13、Android SDK 35、NDK 29.0.14206865 以及 Rust 稳定版。设置 `ANDROID_HOME`，如使用非默认 NDK 路径，设置 `ANDROID_NDK_HOME`。
+
+```sh
+rustup target add aarch64-linux-android
+tools/mobile.sh android
+gradle -p apps/android :app:testDebugUnitTest :app:assembleDebug
+```
+
+默认构建 ARM64。Intel 模拟器另安装 `x86_64-linux-android` 并把 `RIFT_ANDROID_TARGETS` 设为以空格分隔的目标列表。开发包位于 `apps/android/app/build/outputs/apk/debug/`，可安装到 Android 9 或更高版本的测试设备。
+
+### iOS
+
+在有完整 Xcode 的 Apple Silicon Mac 上构建。最低系统版本为 iOS 17。
+
+```sh
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+tools/mobile.sh ios
+open apps/ios/Rift.xcodeproj
+```
+
+只编译一种平台可使用 `tools/mobile.sh simulator` 或 `tools/mobile.sh device`。Intel Mac 上的模拟器目标为 `x86_64-apple-ios`。选择 Rift Scheme。模拟器无需开发者账号，真机安装需配置你自己的 Apple 开发团队和签名。未签名真机构建和模拟器包都不能直接安装到 iPhone。
+
+### 回环测试
+
+按 [README 的测试说明](../README.md#测试) 安装隔离服务依赖。运行 `cargo test --locked -p rift-mobile --test phone -- --ignored`，可检查指纹确认、拒绝已更换的主机密钥、密码与私钥登录、中文与颜色、窗口变化和输入输出。iOS UI 测试使用 `tools/mobile_fixture.py` 在本机回环地址提供固定应答，不会执行任意命令。请使用临时模拟器，不要连接实际服务器。

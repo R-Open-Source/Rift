@@ -61,8 +61,8 @@ pub struct FilePane {
     pub(crate) received: Option<String>,
     /// Identity of a shared login. Never redirect a mount to another login
     /// for the same host, even if its original terminal is gone.
-    pub(crate) ssh_socket: Option<std::path::PathBuf>,
-    /// An SFTP pane owns its control directory, including when it originally
+    pub(crate) ssh_session: Option<rift_desktop::SshSessionRef>,
+    /// An SFTP pane keeps its login metadata even when it originally
     /// shared the SSH transport with a terminal.
     pub(crate) file_link: Option<Arc<rift_desktop::SshLink>>,
     pub(crate) history: Vec<String>,
@@ -90,7 +90,7 @@ impl FilePane {
             choose_server: false,
             generation: 0,
             received: None,
-            ssh_socket: None,
+            ssh_session: None,
             file_link: None,
             history: vec![],
             forward: vec![],

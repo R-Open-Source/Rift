@@ -1,132 +1,306 @@
-//! One private OpenSSH master per terminal or standalone SFTP login. Neither the mux socket
-//! nor the askpass socket is part of the saved profile or terminal history.
-use crate::CredentialVault;
-use rift_core::{ConnectionProfile, ForwardRule, LocalTerminalConfig, ProfileStore};
-mod gateways;
-pub(crate) mod keys;
+//! Desktop credential and UI adapters. The transport is shared with mobile.
+//! The SSH client never starts a local executable or writes an askpass script.
+use crate::{CredentialVault, LoginKey};
+use rift_core::{ConnectionConfig, ConnectionProfile, ForwardRule, ProfileStore, TerminalSize};
+use rift_ssh::{
+    Challenge, Connection, Error, Interaction, KnownHosts, Login, SecretKind, SessionRef, Terminal,
+};
 use rift_terminal::WakeCallback;
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock, Weak},
+};
+use tokio::sync::oneshot;
+use zeroize::Zeroizing;
+
+pub(crate) mod keys;
 
 pub struct SshPrompt {
     pub message: String,
     pub confirm: bool,
     pub can_save: bool,
     pub gateway: Option<ConnectionProfile>,
-    answer: std::sync::mpsc::Sender<(String, bool)>,
+    address: Option<String>,
+    answer: oneshot::Sender<(Zeroizing<String>, bool)>,
 }
 impl SshPrompt {
     pub fn host_challenge(&self) -> Option<&str> {
-        let (_, rest) = self.message.split_once("authenticity of host '")?;
-        let (label, _) = rest.split_once('\'')?;
-        (!label.is_empty() && !label.chars().any(char::is_control)).then_some(label)
+        self.address.as_deref()
     }
     pub fn submit(self, value: String, remember: bool) {
-        let _ = self.answer.send((
-            if self.confirm { "yes".into() } else { value },
-            self.can_save && remember,
-        ));
+        let secret = Zeroizing::new(if self.confirm { "yes".into() } else { value });
+        let _ = self.answer.send((secret, self.can_save && remember));
     }
+}
+
+#[derive(Clone, Default)]
+pub struct SshOptions {
+    /// Tests must never read the user's host records, default keys or agent.
+    pub isolated_hosts: Option<PathBuf>,
+}
+#[derive(Default)]
+struct State {
+    session: OnceLock<SessionRef>,
+    prompt: Mutex<Option<SshPrompt>>,
+    warning: Mutex<Option<String>>,
 }
 
 #[derive(Clone)]
-pub struct SshOptions {
-    pub helper: Option<PathBuf>,
-    /// An isolated known_hosts file for integration tests. Do not read the
-    /// workstation's SSH configuration, keys or authentication agent there.
-    pub isolated_hosts: Option<PathBuf>,
+struct Hop {
+    profile: ConnectionProfile,
+    saved: bool,
 }
-impl Default for SshOptions {
-    fn default() -> Self {
-        Self {
-            helper: std::env::current_exe()
-                .ok()
-                .filter(|p| p.file_stem().is_some_and(|s| s == "rift")),
-            isolated_hosts: None,
-        }
-    }
+#[derive(Clone)]
+pub struct SshLink {
+    route: Vec<Hop>,
+    options: SshOptions,
+    state: Arc<State>,
+    wake: WakeCallback,
+    vault: CredentialVault,
 }
-#[cfg(unix)]
-mod unix;
-#[cfg(not(unix))]
-pub use fallback::{SshLink, change_forward, handle_askpass};
-#[cfg(unix)]
-pub use unix::{SshLink, change_forward, handle_askpass};
 
-#[cfg(not(unix))]
-mod fallback {
-    use super::*;
-    pub struct SshLink {
+impl SshLink {
+    pub fn new(
         profile: ConnectionProfile,
-        hops: Vec<ConnectionProfile>,
-        _dir: Option<tempfile::TempDir>,
-        route: Vec<String>,
+        vault: CredentialVault,
+        options: SshOptions,
+        wake: WakeCallback,
+    ) -> Result<Self, String> {
+        Self::from_store(
+            profile,
+            &ProfileStore::new_in_memory(),
+            vault,
+            options,
+            wake,
+        )
     }
-    impl SshLink {
-        pub fn new(
-            profile: ConnectionProfile,
-            vault: CredentialVault,
-            options: SshOptions,
-            wake: WakeCallback,
-        ) -> Result<Self, String> {
-            Self::from_store(
-                profile,
-                &ProfileStore::new_in_memory(),
-                vault,
-                options,
-                wake,
-            )
-        }
-        pub fn from_store(
-            profile: ConnectionProfile,
-            store: &ProfileStore,
-            _: CredentialVault,
-            _: SshOptions,
-            _: WakeCallback,
-        ) -> Result<Self, String> {
-            let hops = store.ssh_gateways(&profile).map_err(|e| e.to_string())?;
-            Self::prepare(profile, hops)
-        }
-        fn prepare(
-            profile: ConnectionProfile,
-            hops: Vec<ConnectionProfile>,
-        ) -> Result<Self, String> {
-            let mut route = vec![];
-            let mut dir = None;
-            if !hops.is_empty() {
-                let tmp = tempfile::tempdir().map_err(|_| "无法准备 SSH 会话")?;
-                route = gateways::configure(tmp.path(), &hops, &profile, false)?;
-                dir = Some(tmp);
+    pub fn from_store(
+        profile: ConnectionProfile,
+        store: &ProfileStore,
+        vault: CredentialVault,
+        options: SshOptions,
+        wake: WakeCallback,
+    ) -> Result<Self, String> {
+        let gateways = store.ssh_gateways(&profile).map_err(|e| e.to_string())?;
+        let mut route = Vec::new();
+        for profile in gateways.into_iter().chain([profile]) {
+            let ConnectionConfig::Ssh(config) = &profile.config else {
+                return Err("请选择 SSH 主机".into());
+            };
+            if let Some(manual) = &config.jump_host {
+                for address in manual.trim().split(',') {
+                    let profile = rift_core::parse_quick_uri(&format!("ssh://{address}"))
+                        .map_err(|_| "无法识别跳板机地址")?;
+                    route.push(Hop {
+                        profile,
+                        saved: false,
+                    });
+                }
             }
-            Ok(Self {
+            route.push(Hop {
                 profile,
-                hops,
-                _dir: dir,
-                route,
-            })
+                saved: true,
+            });
         }
-        pub fn restart(&self, _: WakeCallback) -> Result<Self, String> {
-            Self::prepare(self.profile.clone(), self.hops.clone())
+        Ok(Self {
+            route,
+            options,
+            state: Default::default(),
+            wake,
+            vault,
+        })
+    }
+    pub fn restart(&self, wake: WakeCallback) -> Result<Self, String> {
+        Ok(Self {
+            state: Default::default(),
+            wake,
+            ..self.clone()
+        })
+    }
+    async fn login(self) -> rift_ssh::Result<Arc<Connection>> {
+        let mut connection = None;
+        let hosts = match self.options.isolated_hosts.clone() {
+            Some(file) => KnownHosts::new(file),
+            None => KnownHosts::desktop()?,
+        };
+        let count = self.route.len();
+        for (index, hop) in self.route.into_iter().enumerate() {
+            let ConnectionConfig::Ssh(config) = hop.profile.config.clone() else {
+                return Err(Error::Invalid("请选择 SSH 主机".into()));
+            };
+            let interactive = DesktopAuth {
+                state: Arc::downgrade(&self.state),
+                vault: self.vault.clone(),
+                wake: self.wake.clone(),
+                hop,
+                proxy: index + 1 < count,
+                pending: Default::default(),
+            };
+            let login = Login {
+                config,
+                known_hosts: hosts.clone(),
+                use_system_identities: self.options.isolated_hosts.is_none(),
+                interaction: Arc::new(interactive),
+            };
+            connection = Some(Connection::connect(login, connection).await?);
         }
-        pub fn command(&self, original: &LocalTerminalConfig) -> LocalTerminalConfig {
-            let mut config = original.clone();
-            gateways::apply(&mut config, &self.route);
-            config
-        }
-        pub fn socket(&self) -> Option<&Path> {
-            None
-        }
-        pub fn ended(&self) {}
-        pub fn take_prompt(&self) -> Option<SshPrompt> {
-            None
-        }
-        pub fn take_warning(&self) -> Option<String> {
-            None
+        let connection = connection.ok_or(Error::Closed)?;
+        self.state
+            .session
+            .set(connection.reference())
+            .map_err(|_| Error::Closed)?;
+        Ok(connection)
+    }
+    pub fn terminal(&self, size: TerminalSize) -> Result<Terminal, String> {
+        Terminal::start(size, self.wake.clone(), self.clone().login()).map_err(|e| e.to_string())
+    }
+    pub fn start_files(&self) -> Result<PendingLogin, String> {
+        let link = self.clone();
+        let result = Arc::new(OnceLock::new());
+        let slot = result.clone();
+        let wake = self.wake.clone();
+        let task = rift_ssh::runtime()
+            .map_err(|e| e.to_string())?
+            .spawn(async move {
+                let _ = slot.set(link.login().await.map_err(|e| e.to_string()));
+                wake();
+            });
+        Ok(PendingLogin { task, result })
+    }
+    pub fn session(&self) -> Option<&SessionRef> {
+        self.state.session.get().filter(|s| s.is_open())
+    }
+    pub fn take_prompt(&self) -> Option<SshPrompt> {
+        self.state.prompt.lock().ok()?.take()
+    }
+    pub fn take_warning(&self) -> Option<String> {
+        self.state.warning.lock().ok()?.take()
+    }
+}
+
+/// Keep a file-only transport alive until its SFTP channel takes ownership.
+pub struct PendingLogin {
+    task: tokio::task::JoinHandle<()>,
+    result: Arc<OnceLock<Result<Arc<Connection>, String>>>,
+}
+impl PendingLogin {
+    pub fn error(&self) -> Option<String> {
+        self.result.get()?.as_ref().err().cloned()
+    }
+}
+impl Drop for PendingLogin {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+struct DesktopAuth {
+    state: Weak<State>,
+    vault: CredentialVault,
+    wake: WakeCallback,
+    hop: Hop,
+    proxy: bool,
+    pending: Mutex<HashMap<SecretKind, (LoginKey, Zeroizing<String>)>>,
+}
+impl DesktopAuth {
+    fn warn(&self, text: String) {
+        if let Some(state) = self.state.upgrade() {
+            *state.warning.lock().unwrap() = Some(text);
+            (self.wake)();
         }
     }
-    pub fn handle_askpass() -> Option<i32> {
-        None
+}
+#[async_trait::async_trait]
+impl Interaction for DesktopAuth {
+    async fn answer(&self, challenge: Challenge) -> rift_ssh::Result<Zeroizing<String>> {
+        let mut key = None;
+        let mut address = None;
+        let message = match challenge {
+            Challenge::HostKey {
+                address: host,
+                algorithm,
+                fingerprint,
+            } => {
+                address = Some(host);
+                format!("{algorithm} {fingerprint}")
+            }
+            Challenge::Interactive(text) => format!("SSH 交互验证 · {text}"),
+            Challenge::Secret {
+                kind,
+                retry,
+                can_save,
+            } => {
+                self.pending.lock().unwrap().remove(&kind);
+                if self.hop.saved && can_save {
+                    let id = match kind {
+                        SecretKind::KeyPassphrase => LoginKey::ssh_passphrase(&self.hop.profile),
+                        SecretKind::Password => LoginKey::ssh_password(&self.hop.profile),
+                    };
+                    if let Some(id) = id {
+                        if !retry {
+                            let vault = self.vault.clone();
+                            let item = id.clone();
+                            match tokio::task::spawn_blocking(move || vault.read_password(&item))
+                                .await
+                                .map_err(|_| Error::Closed)?
+                            {
+                                Ok(Some(value)) if !value.is_empty() => return Ok(value),
+                                Err(warning) => self.warn(warning),
+                                _ => (),
+                            }
+                        }
+                        key = Some((kind, id));
+                    }
+                }
+                match (kind, retry) {
+                    (SecretKind::Password, false) => "请输入 SSH 登录密码",
+                    (SecretKind::Password, true) => "登录失败，请重新输入 SSH 密码",
+                    (SecretKind::KeyPassphrase, false) => "请输入 SSH 私钥口令",
+                    (SecretKind::KeyPassphrase, true) => "私钥口令不正确，请重新输入",
+                }
+                .into()
+            }
+        };
+        let (answer, rx) = oneshot::channel();
+        let prompt = SshPrompt {
+            message,
+            confirm: address.is_some(),
+            can_save: key.is_some(),
+            gateway: self.proxy.then(|| self.hop.profile.clone()),
+            address,
+            answer,
+        };
+        {
+            let state = self.state.upgrade().ok_or(Error::Closed)?;
+            *state.prompt.lock().unwrap() = Some(prompt);
+        }
+        (self.wake)();
+        let (value, remember) = rx.await.map_err(|_| Error::Cancelled)?;
+        if remember && let Some((kind, key)) = key {
+            self.pending
+                .lock()
+                .unwrap()
+                .insert(kind, (key, value.clone()));
+        }
+        Ok(value)
     }
-    pub fn change_forward(_: &Path, _: &ForwardRule, _: bool) -> Result<(), String> {
-        Err("此平台的 OpenSSH 不支持会话复用".into())
+    async fn accepted(&self, kind: SecretKind) {
+        let Some((key, secret)) = self.pending.lock().unwrap().remove(&kind) else {
+            return;
+        };
+        let vault = self.vault.clone();
+        match tokio::task::spawn_blocking(move || vault.set_password(&key, &secret)).await {
+            Ok(Err(e)) => self.warn(e),
+            Err(_) => self.warn("凭据保存失败".into()),
+            Ok(Ok(())) => {}
+        }
     }
+}
+pub fn change_forward(session: &SessionRef, rule: &ForwardRule, start: bool) -> Result<(), String> {
+    let connection = session.upgrade().map_err(|e| e.to_string())?;
+    rift_ssh::runtime()
+        .map_err(|e| e.to_string())?
+        .block_on(connection.change_forward(rule, start))
+        .map_err(|e| e.to_string())
 }

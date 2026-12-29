@@ -5,6 +5,8 @@ members = [
     "crates/rift-core",
     "crates/rift-terminal",
     "crates/rift-protocols",
+    "crates/rift-ssh",
+    "crates/rift-mobile",
     "crates/rift-desktop",
     "crates/rift-app",
     "crates/rift-link",
@@ -14,7 +16,7 @@ members = [
 [workspace.package]
 version = "0.2.3"
 edition = "2024"
-rust-version = "1.91"
+rust-version = "1.93"
 license = "AGPL-3.0-only"
 repository = "https://github.com/R-Open-Source/Rift"
 authors = ["AyasukaRan"]
@@ -43,6 +45,7 @@ iroh = { version = "1.7.0", default-features = false, features = ["tls-ring", "p
 iroh-relay = { version = "1.7.0", default-features = false, features = ["tls-ring"] }
 anyhow = "1"
 zeroize = "1.9"
+rift-ssh = { path = "crates/rift-ssh" }
 rift-core = { path = "crates/rift-core" }
 rift-terminal = { path = "crates/rift-terminal" }
 rift-protocols = { path = "crates/rift-protocols" }

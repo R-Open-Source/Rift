@@ -72,6 +72,9 @@ class Server(asyncssh.SSHServer):
         return True
 
     def validate_public_key(self, username, key):
+        protected = self.root.parent / "identity-protected.pub"
+        if self.root.name == "c" and protected.exists():
+            return username == LOGIN and key == asyncssh.read_public_key(protected)
         fixture_key = self.root.parent / "fixture key.pub"
         if self.root.name == "b" and fixture_key.exists():
             return username == LOGIN and key == asyncssh.read_public_key(fixture_key)

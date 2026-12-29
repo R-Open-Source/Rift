@@ -1,6 +1,6 @@
 use super::*;
 
-/// A file location may share a terminal's authenticated control socket or
+/// A file location may share a terminal’s authenticated SSH connection or
 /// own the SFTP subsystem directly. Neither path changes the active tab.
 pub(super) struct Mount {
     pub(super) destination: u64,
@@ -11,27 +11,27 @@ pub(super) struct Mount {
 
 enum Source {
     Terminal(u64),
-    #[cfg(unix)]
     Files(Box<FileConnection>),
 }
 
-#[cfg(unix)]
 pub(super) struct FileConnection {
     pub(super) link: Arc<rift_desktop::SshLink>,
     profile: ConnectionProfile,
-    process: rift_protocols::PendingSftp,
+    pending: rift_desktop::PendingLogin,
 }
 
-#[cfg(unix)]
 impl FileConnection {
     pub(super) fn finish(self) -> Result<FilePane, ProtocolError> {
-        let socket = self
+        let session = self
             .link
-            .socket()
+            .session()
             .ok_or_else(|| ProtocolError::Io("SFTP 连接已断开".into()))?;
-        let config = sftp_config(&self.profile, true)
-            .ok_or_else(|| ProtocolError::InvalidConfig("请选择 SSH 主机".into()))?;
-        let fs = self.process.finish(config, socket.to_owned())?;
+        let mut files = self.profile.clone();
+        files.config = ConnectionConfig::Sftp(
+            sftp_config(&files, true)
+                .ok_or_else(|| ProtocolError::InvalidConfig("请选择 SSH 主机".into()))?,
+        );
+        let fs = rift_protocols::open_sftp(&files, session)?;
         let mut pane = FilePane::new(Arc::from(fs), Some(self.profile));
         pane.file_link = Some(self.link);
         Ok(pane)
@@ -57,42 +57,39 @@ fn sftp_config(profile: &ConnectionProfile, authenticated: bool) -> Option<SftpC
 
 pub(super) fn file_profile(src: &WorkspaceTab) -> Option<ConnectionProfile> {
     let mut profile = src.source_profile.clone()?;
-    profile.config = ConnectionConfig::Sftp(sftp_config(&profile, src.ssh_socket().is_some())?);
+    profile.config = ConnectionConfig::Sftp(sftp_config(&profile, src.ssh_session().is_some())?);
     Some(profile)
 }
 
-#[cfg(unix)]
 pub(super) fn shared_pane(
     link: Arc<rift_desktop::SshLink>,
     profile: &ConnectionProfile,
 ) -> Result<FilePane, ProtocolError> {
-    let socket = link
-        .socket()
+    let login_ref = link
+        .session()
         .ok_or_else(|| ProtocolError::Io("SSH 连接已断开".into()))?;
-    let auth = SessionAuth {
-        ssh_control: Some(socket.to_owned()),
-        ..Default::default()
-    };
-    let fs = rift_protocols::open_storage(profile, &auth)?;
+    let fs = rift_protocols::open_sftp(profile, login_ref)?;
     let mut pane = FilePane::new(Arc::from(fs), Some(profile.clone()));
-    pane.ssh_socket = auth.ssh_control;
+    pane.ssh_session = Some(login_ref.clone());
     pane.file_link = Some(link);
     Ok(pane)
 }
 
 /// Remote edits can use a surviving file channel even after its shell exits.
 /// Match the original login, never another connection to the same address.
-pub(super) fn socket_online(tabs: &[WorkspaceTab], socket: &std::path::Path) -> bool {
+pub(super) fn session_online(
+    tabs: &[WorkspaceTab],
+    login_ref: &rift_desktop::SshSessionRef,
+) -> bool {
     tabs.iter().any(|tab| {
-        if tab.ssh_socket() == Some(socket) {
+        if tab.ssh_session() == Some(login_ref) {
             return true;
         }
-        #[cfg(unix)]
         if let Some(files) = tab.files() {
             return files.panes.iter().any(|pane| {
                 !pane.choose_server
-                    && pane.ssh_socket.as_deref() == Some(socket)
-                    && pane.file_link.as_ref().and_then(|link| link.socket()) == Some(socket)
+                    && pane.ssh_session.as_ref() == Some(login_ref)
+                    && pane.file_link.as_ref().and_then(|link| link.session()) == Some(login_ref)
             });
         }
         false
@@ -108,7 +105,7 @@ impl RiftApp {
         cx: &mut Context<Self>,
     ) {
         if let Some(source) = self.tabs.iter().find(|t| {
-            t.ssh_socket().is_some()
+            t.ssh_session().is_some()
                 && t.source_profile
                     .as_ref()
                     .is_some_and(|p| p.config == profile.config)
@@ -116,7 +113,6 @@ impl RiftApp {
             self.mount_ssh(destination, side, source.id, cx);
             return;
         }
-        #[cfg(unix)]
         {
             let start = || {
                 let link = rift_desktop::SshLink::from_store(
@@ -126,11 +122,11 @@ impl RiftApp {
                     self.ssh_options.clone(),
                     self.make_wake(),
                 )?;
-                let process = link.start_sftp()?;
+                let pending = link.start_files()?;
                 Ok::<_, String>(FileConnection {
                     link: Arc::new(link),
                     profile,
-                    process,
+                    pending,
                 })
             };
             match start() {
@@ -144,26 +140,6 @@ impl RiftApp {
                     cx.notify();
                 }
             }
-        }
-        #[cfg(not(unix))]
-        {
-            // The native SFTP client cannot traverse OpenSSH jump chains.
-            // Never silently dial the destination directly.
-            if let ConnectionConfig::Ssh(cfg) = &profile.config
-                && (cfg.jump_host.is_some() || cfg.jump_profile_id.is_some())
-            {
-                if let Some(pane) = self.file_pane_mut(side) {
-                    pane.last_error = Some("当前平台的文件传输暂不支持 SSH 跳板机".into());
-                }
-                cx.notify();
-                return;
-            }
-            let Some(config) = sftp_config(&profile, false) else {
-                return;
-            };
-            let mut profile = profile;
-            profile.config = ConnectionConfig::Sftp(config);
-            self.connect_files(destination, Some(side), profile, SessionAuth::default(), cx);
         }
     }
 
@@ -198,41 +174,6 @@ impl RiftApp {
         self.file_ui
             .waiting
             .retain(|m| m.destination != destination || m.side != side);
-        #[cfg(unix)]
-        if matches!(source, Source::Files(_)) {
-            // Askpass wakes the UI on prompts and success. A refused connection
-            // produces neither, and this process has no terminal output pump.
-            cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(150))
-                        .await;
-                    if !this
-                        .update(cx, |app, cx| {
-                            let Some(mount) = app.file_ui.waiting.iter_mut().find(|m| {
-                                m.destination == destination
-                                    && m.side == side
-                                    && m.generation == generation
-                            }) else {
-                                return false;
-                            };
-                            let Source::Files(login) = &mut mount.source else {
-                                return false;
-                            };
-                            if login.process.exited() || login.link.socket().is_some() {
-                                cx.notify();
-                                return false;
-                            }
-                            true
-                        })
-                        .unwrap_or(false)
-                    {
-                        break;
-                    }
-                }
-            })
-            .detach();
-        }
         self.file_ui.waiting.push(Mount {
             destination,
             side,
@@ -274,8 +215,6 @@ impl RiftApp {
 
     fn resume_mounts(&mut self, cx: &mut Context<Self>) {
         for m in std::mem::take(&mut self.file_ui.waiting) {
-            #[cfg(unix)]
-            let mut m = m;
             let Some(dest) = self.tabs.iter().position(|t| t.id == m.destination) else {
                 continue;
             };
@@ -285,9 +224,8 @@ impl RiftApp {
             {
                 continue;
             }
-            #[cfg(unix)]
-            if let Source::Files(login) = &mut m.source {
-                if login.process.exited() {
+            if let Source::Files(login) = &m.source {
+                if let Some(error) = login.pending.error() {
                     if self
                         .file_ui
                         .auth
@@ -301,17 +239,15 @@ impl RiftApp {
                     }
                     let pane = &mut self.tabs[dest].files_mut().unwrap().panes[m.side];
                     pane.loading = None;
-                    pane.last_error =
-                        Some("SFTP 连接失败，请检查 SSH 地址、主机指纹和登录凭据".into());
+                    pane.last_error = Some(error);
                     continue;
                 }
-                if login.link.socket().is_none() {
+                if login.link.session().is_none() {
                     self.file_ui.waiting.push(m);
                     continue;
                 }
             }
             match m.source {
-                #[cfg(unix)]
                 Source::Files(login) => {
                     self.connect_files_using(
                         m.destination,
@@ -333,15 +269,12 @@ impl RiftApp {
                         pane.last_error = Some("SSH 登录未完成或会话已关闭，请重新连接".into());
                         continue;
                     };
-                    if cfg!(unix) && link.socket().is_none() {
+                    if link.session().is_none() {
                         self.file_ui.waiting.push(m);
                         continue;
                     }
                     let Some(p) = file_profile(src) else { continue };
-                    #[cfg(unix)]
                     let login = FileLogin::Shared(link.clone());
-                    #[cfg(not(unix))]
-                    let login = FileLogin::Storage(SessionAuth::default(), true);
                     self.connect_files_using(m.destination, Some(m.side), p, login, cx);
                 }
             }
@@ -359,7 +292,6 @@ impl RiftApp {
                 continue;
             };
             if !session.is_alive() {
-                link.ended();
                 if self
                     .file_ui
                     .auth
@@ -376,13 +308,11 @@ impl RiftApp {
         }
         // A closed terminal does not imply a disconnected transport. Retire
         // a pane only if its own authenticated master has actually gone away.
-        #[cfg(unix)]
         self.retire_disconnected_panes(cx);
         self.resume_mounts(cx);
         self.show_ssh_challenge();
     }
 
-    #[cfg(unix)]
     fn retire_disconnected_panes(&mut self, cx: &mut Context<Self>) {
         let mut retired = Vec::new();
         for tab in &mut self.tabs {
@@ -395,7 +325,7 @@ impl RiftApp {
                     || !pane
                         .file_link
                         .as_ref()
-                        .is_some_and(|link| link.socket().is_none())
+                        .is_some_and(|link| link.session().is_none())
                 {
                     continue;
                 }
@@ -432,7 +362,6 @@ impl RiftApp {
                 self.file_ui.ssh_warning.get(&id).cloned(),
             ))
         };
-        #[cfg(unix)]
         let challenge = self
             .file_ui
             .waiting
@@ -452,8 +381,6 @@ impl RiftApp {
                 ))
             })
             .or_else(terminal);
-        #[cfg(not(unix))]
-        let challenge = terminal();
         let Some((ssh, profile, side, warning)) = challenge else {
             return;
         };

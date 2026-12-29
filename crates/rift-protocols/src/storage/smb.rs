@@ -112,15 +112,21 @@ impl Storage {
             return Err(Error::AuthRequired(format!("输入 {principal} 的 SMB 密码")));
         }
         let rt = super::runtime()?.handle().clone();
-        let mut config = ClientConfig {
-            dfs: false,
-            ..ClientConfig::default()
+        use smb::connection::SigningMode;
+        let mode = if cfg.username.is_none() {
+            SigningMode::RequiredUnlessGuest
+        } else {
+            SigningMode::Required
         };
-        config.connection.port = Some(cfg.port);
-        config.connection.timeout = Some(Duration::from_secs(15));
-        config.connection.compression_enabled = false;
-        config.connection.smb2_only_negotiate = true;
-        config.connection.allow_unsigned_guest_access = cfg.username.is_none();
+        let connection = smb::ConnectionConfig::default()
+            .with_port(Some(cfg.port))
+            .with_timeout(Some(Duration::from_secs(15)))
+            .with_compression(false)
+            .with_smb2_only_negotiate(true)
+            .with_signing_mode(mode);
+        let config = ClientConfig::default()
+            .with_dfs(false)
+            .with_connection(connection);
         let share = UncPath::from_str(&format!(r"\\{}\{}", cfg.host, cfg.share)).map_err(io)?;
         let account = principal.clone();
         let runtime = rt.clone();
@@ -210,10 +216,12 @@ impl Mount {
         .await?
         .resume_key;
         let mut create = FileCreateArgs::make_create_new(Default::default(), Default::default());
-        create.desired_access = FileAccessMask::new()
-            .with_file_read_data(true)
-            .with_file_write_data(true)
-            .with_file_read_attributes(true);
+        create.set_desired_access(
+            FileAccessMask::new()
+                .with_file_read_data(true)
+                .with_file_write_data(true)
+                .with_file_read_attributes(true),
+        );
         let target = bounded(15, self.file(path, create)).await?;
         let result = async {
             // Bound both the request and the reply counters. Never allocate a vector
@@ -266,7 +274,7 @@ impl Mount {
         } else {
             FileCreateArgs::make_open_existing(access)
         };
-        args.desired_access = access;
+        args.set_desired_access(access);
         self.file(path, args).await
     }
 }
@@ -438,6 +446,10 @@ impl RemoteFs for Storage {
         self.run(async {
             let file = self.main.source(path).await?;
             let result = async {
+                // Bound reads by the open file size. A short final block is
+                // complete without an additional request beyond end of file.
+                let remaining = file.get_len().await.map_err(remote)?.saturating_sub(offset);
+                let len = remaining.min(len as u64) as usize;
                 let mut data = vec![0; len];
                 let mut pos = 0;
                 while pos < len {
@@ -482,7 +494,7 @@ impl RemoteFs for Storage {
                 FileAttributes::new().with_directory(true),
                 CreateOptions::new().with_directory_file(true),
             );
-            args.desired_access = DirAccessMask::new().with_list_directory(true).into();
+            args.set_desired_access(DirAccessMask::new().with_list_directory(true).into());
             let dir = self.main.open(path, args).await?;
             handle(&dir)?.close().await.map_err(remote)
         })

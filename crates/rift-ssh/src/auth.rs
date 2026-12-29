@@ -1,0 +1,280 @@
+use super::{Error, Login, Result, host};
+use rift_core::SshAuth;
+use russh::{
+    MethodKind,
+    client::{self, AuthResult, KeyboardInteractiveAuthResponse as Interactive},
+    keys::{self, PrivateKeyWithHashAlg},
+};
+use std::{path::Path, sync::Arc, time::Duration};
+use tokio::time::timeout;
+use zeroize::Zeroizing;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum SecretKind {
+    Password,
+    KeyPassphrase,
+}
+
+pub enum Challenge {
+    HostKey {
+        address: String,
+        algorithm: String,
+        fingerprint: String,
+    },
+    Secret {
+        kind: SecretKind,
+        retry: bool,
+        can_save: bool,
+    },
+    /// A server-supplied prompt is never eligible for automatic vault access.
+    Interactive(String),
+}
+
+#[async_trait::async_trait]
+pub trait Interaction: Send + Sync {
+    async fn answer(&self, challenge: Challenge) -> Result<Zeroizing<String>>;
+    /// A key explicitly selected by a sandboxed mobile file picker.
+    fn private_key(&self) -> Option<Arc<Zeroizing<String>>> {
+        None
+    }
+    /// Called only after the entire authentication sequence succeeds.
+    async fn accepted(&self, _kind: SecretKind) {}
+}
+
+type Handle = client::Handle<host::Client>;
+
+async fn key_file(
+    path: &Path,
+    ui: &dyn Interaction,
+    explicit: bool,
+) -> Result<(keys::PrivateKey, bool)> {
+    let path = path
+        .strip_prefix("~/")
+        .ok()
+        .and_then(|p| std::env::home_dir().map(|home| home.join(p)))
+        .unwrap_or_else(|| path.to_path_buf());
+    let meta = tokio::fs::metadata(&path).await.map_err(|_| Error::Key)?;
+    if !meta.is_file() || meta.len() > 1024 * 1024 {
+        return Err(Error::Key);
+    }
+    let raw = Arc::new(Zeroizing::new(
+        tokio::fs::read_to_string(&path)
+            .await
+            .map_err(|_| Error::Key)?,
+    ));
+    decode_key(raw, ui, explicit).await
+}
+
+async fn decode_key(
+    raw: Arc<Zeroizing<String>>,
+    ui: &dyn Interaction,
+    explicit: bool,
+) -> Result<(keys::PrivateKey, bool)> {
+    let raw1 = raw.clone();
+    match tokio::task::spawn_blocking(move || keys::decode_secret_key(&raw1, None))
+        .await
+        .map_err(|_| Error::Key)?
+    {
+        Ok(key) => return Ok((key, false)),
+        Err(keys::Error::KeyIsEncrypted) => {}
+        Err(_) => return Err(Error::Key),
+    }
+    for attempt in 0..3 {
+        let secret = ui
+            .answer(Challenge::Secret {
+                kind: SecretKind::KeyPassphrase,
+                retry: attempt != 0,
+                can_save: explicit,
+            })
+            .await?;
+        let raw = raw.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            keys::decode_secret_key(&raw, Some(secret.as_str()))
+        })
+        .await
+        .map_err(|_| Error::Key)?;
+        if let Ok(key) = result {
+            return Ok((key, true));
+        }
+    }
+    Err(Error::Authentication)
+}
+
+async fn sign(handle: &mut Handle, user: &str, key: keys::PrivateKey) -> Result<AuthResult> {
+    let hash = handle.best_supported_rsa_hash().await?.flatten();
+    Ok(handle
+        .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash))
+        .await?)
+}
+
+fn accepted_step(result: &AuthResult) -> bool {
+    matches!(
+        result,
+        AuthResult::Success
+            | AuthResult::Failure {
+                partial_success: true,
+                ..
+            }
+    )
+}
+
+#[cfg(any(unix, windows))]
+async fn agent(handle: &mut Handle, user: &str) -> Option<AuthResult> {
+    use keys::agent::{AgentIdentity, client::AgentClient};
+    // The agent is optional. It is never forwarded to the server.
+    #[cfg(unix)]
+    let connect = AgentClient::connect_env();
+    #[cfg(windows)]
+    let connect = AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent");
+    let mut agent = timeout(Duration::from_secs(3), connect).await.ok()?.ok()?;
+    if let Some(binding) = handle.agent_session_binding() {
+        let _ = agent.bind_session(binding, false).await;
+    }
+    let ids = agent.request_identities().await.ok()?;
+    let hash = handle.best_supported_rsa_hash().await.ok()?.flatten();
+    for id in ids.into_iter().take(4) {
+        let result = match id {
+            AgentIdentity::PublicKey { key, .. } => {
+                handle
+                    .authenticate_publickey_with(user, key, hash, &mut agent)
+                    .await
+            }
+            AgentIdentity::Certificate { certificate, .. } => {
+                handle
+                    .authenticate_certificate_with(user, certificate, hash, &mut agent)
+                    .await
+            }
+        };
+        if let Ok(r) = result
+            && accepted_step(&r)
+        {
+            return Some(r);
+        }
+    }
+    None
+}
+
+async fn public_key(handle: &mut Handle, login: &Login) -> Result<Option<(AuthResult, bool)>> {
+    let user = login.config.username.trim();
+    let interaction = login.interaction.as_ref();
+    if let Some(raw) = interaction.private_key() {
+        let (key, encrypted) = decode_key(raw, interaction, true).await?;
+        return Ok(Some((sign(handle, user, key).await?, encrypted)));
+    }
+    match &login.config.auth {
+        SshAuth::PrivateKey { key_path, .. } => {
+            let (key, encrypted) = key_file(key_path, interaction, true).await?;
+            let result = sign(handle, user, key).await?;
+            Ok(Some((result, encrypted)))
+        }
+        SshAuth::Agent if login.use_system_identities => {
+            #[cfg(any(unix, windows))]
+            if let Some(result) = agent(handle, user).await {
+                return Ok(Some((result, false)));
+            }
+            if let Some(home) = std::env::home_dir() {
+                for name in ["id_ed25519", "id_ecdsa", "id_rsa"] {
+                    let path = home.join(".ssh").join(name);
+                    let (key, _) = match key_file(&path, interaction, false).await {
+                        Ok(k) => k,
+                        Err(Error::Key) => continue,
+                        Err(e) => return Err(e),
+                    };
+                    let result = sign(handle, user, key).await?;
+                    if accepted_step(&result) {
+                        return Ok(Some((result, false)));
+                    }
+                }
+            }
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
+}
+
+fn permits(status: &AuthResult, method: MethodKind) -> bool {
+    matches!(status,AuthResult::Failure{remaining_methods,..} if remaining_methods.contains(&method))
+}
+
+async fn keyboard(handle: &mut Handle, login: &Login) -> Result<bool> {
+    let mut response = handle
+        .authenticate_keyboard_interactive_start(login.config.username.trim(), None::<String>)
+        .await?;
+    for _ in 0..8 {
+        match response {
+            Interactive::Success => return Ok(true),
+            Interactive::Failure { .. } => return Ok(false),
+            Interactive::InfoRequest { prompts, .. } if prompts.len() <= 8 => {
+                let mut replies = Vec::new();
+                for prompt in prompts {
+                    let text = prompt
+                        .prompt
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(240)
+                        .collect::<String>();
+                    let reply = login
+                        .interaction
+                        .answer(Challenge::Interactive(text))
+                        .await?;
+                    replies.push(reply.as_str().to_owned());
+                }
+                response = handle
+                    .authenticate_keyboard_interactive_respond(replies)
+                    .await?;
+            }
+            _ => return Err(Error::Authentication),
+        }
+    }
+    Err(Error::Authentication)
+}
+
+pub(super) async fn authenticate(handle: &mut Handle, login: &Login) -> Result<()> {
+    let user = login.config.username.trim();
+    let mut status = timeout(super::IO_TIMEOUT, handle.authenticate_none(user))
+        .await
+        .map_err(|_| Error::Timeout)??;
+    let mut used_key = false;
+    let mut used_password = false;
+    if permits(&status, MethodKind::PublicKey)
+        && let Some((result, encrypted)) = public_key(handle, login).await?
+    {
+        used_key = encrypted && accepted_step(&result);
+        status = result;
+    }
+    for attempt in 0..3 {
+        if !permits(&status, MethodKind::Password) {
+            break;
+        }
+        let password = login
+            .interaction
+            .answer(Challenge::Secret {
+                kind: SecretKind::Password,
+                retry: attempt != 0,
+                can_save: true,
+            })
+            .await?;
+        status = timeout(
+            super::IO_TIMEOUT,
+            handle.authenticate_password(user, password.as_str()),
+        )
+        .await
+        .map_err(|_| Error::Timeout)??;
+        if accepted_step(&status) {
+            used_password = true;
+            break;
+        }
+    }
+    if !status.success()
+        && !(permits(&status, MethodKind::KeyboardInteractive) && keyboard(handle, login).await?)
+    {
+        return Err(Error::Authentication);
+    }
+    if used_key {
+        login.interaction.accepted(SecretKind::KeyPassphrase).await;
+    }
+    if used_password {
+        login.interaction.accepted(SecretKind::Password).await;
+    }
+    Ok(())
+}

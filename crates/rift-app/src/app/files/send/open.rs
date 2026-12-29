@@ -89,11 +89,12 @@ impl RiftApp {
             // Make the download explicit, especially for directories. OSC 7
             // may suggest a source directory but cannot approve a transfer.
             self.complete_ssh_directory(&mut pick);
-            if let Some(socket) = self.active_tab().and_then(WorkspaceTab::ssh_socket)
-                && self
-                    .file_ui
-                    .edits
-                    .reopen_on(socket, |fs| pick.path(fs, &pick.items[0]).ok(), cx)
+            if let Some(login_ref) = self.active_tab().and_then(WorkspaceTab::ssh_session)
+                && self.file_ui.edits.reopen_on(
+                    login_ref,
+                    |fs| pick.path(fs, &pick.items[0]).ok(),
+                    cx,
+                )
             {
                 cx.notify();
                 return;
@@ -128,13 +129,13 @@ impl RiftApp {
         let id = tab.id;
         let pid = pick.pid;
         let name = pick.items[0].name.clone();
-        let socket = tab.ssh_socket().map(PathBuf::from);
+        let login_ref = tab.ssh_session().cloned();
         let profile = ssh::file_profile(tab);
-        if let Some(socket) = socket.as_deref()
+        if let Some(login_ref) = login_ref.as_ref()
             && self
                 .file_ui
                 .edits
-                .reopen_on(socket, |fs| pick.path(fs, &pick.items[0]).ok(), cx)
+                .reopen_on(login_ref, |fs| pick.path(fs, &pick.items[0]).ok(), cx)
         {
             cx.notify();
             return;
@@ -160,7 +161,7 @@ impl RiftApp {
                 cx.notify();
                 let active = app.active_tab().is_some_and(|tab| {
                     tab.id == id
-                        && tab.ssh_socket() == socket.as_deref()
+                        && tab.ssh_session() == login_ref.as_ref()
                         && matches!(&tab.kind, TabKind::LocalTerminal { session, .. }
                             if session.is_alive() && session.process_id() == pid)
                 });
@@ -175,7 +176,7 @@ impl RiftApp {
                 match result {
                     Ok(SystemItem::Local(path)) => cx.open_with_system(&path),
                     Ok(SystemItem::Remote(file, fs)) => {
-                        app.watch_edit(file, fs, socket, profile, cx)
+                        app.watch_edit(file, fs, login_ref, profile, cx)
                     }
                     Ok(SystemItem::Folder(path, temp)) => {
                         app.file_ui.opened_copies.push(temp);

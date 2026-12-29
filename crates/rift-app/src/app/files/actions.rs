@@ -131,7 +131,7 @@ impl RiftApp {
             return;
         }
         let mut selected = FilePane::new(p.fs.clone(), p.profile.clone());
-        selected.ssh_socket = p.ssh_socket.clone();
+        selected.ssh_session = p.ssh_session.clone();
         selected.file_link = p.file_link.clone();
         selected.sort = p.sort;
         selected.descending = p.descending;

@@ -19,10 +19,6 @@ pub trait ShellProvider: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackendStatus {
     BuiltInReady,
-    CorePlanned {
-        planned_crate: &'static str,
-        summary: &'static str,
-    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,13 +28,7 @@ pub struct ProtocolDescriptor {
 }
 
 pub fn describe_protocol(kind: ProtocolKind) -> ProtocolDescriptor {
-    let status = match kind {
-        ProtocolKind::Ssh => BackendStatus::CorePlanned {
-            planned_crate: "russh",
-            summary: "桌面版通过内置 PTY 运行系统 OpenSSH，独立 Rust SSH 客户端尚未提供",
-        },
-        _ => BackendStatus::BuiltInReady,
-    };
+    let status = BackendStatus::BuiltInReady;
     ProtocolDescriptor { kind, status }
 }
 
@@ -84,11 +74,16 @@ impl ProtocolRegistry {
             ConnectionConfig::LocalTerminal(_) => {
                 Err(ProtocolError::Other("此平台未注册本地 PTY 终端后端".into()))
             }
-            ConnectionConfig::Ssh(_) => Err(ProtocolError::NotYetImplemented {
-                protocol: ProtocolKind::Ssh,
-                endpoint: profile.endpoint_summary(),
-                planned_backend: "russh",
-            }),
+            ConnectionConfig::Ssh(config) => {
+                let connection = crate::storage::connect_ssh(config.clone(), &Default::default())?;
+                let terminal = rift_ssh::Terminal::start(
+                    size,
+                    wake.unwrap_or_else(|| Arc::new(|| {})),
+                    async move { Ok(connection) },
+                )
+                .map_err(|e| ProtocolError::Io(e.to_string()))?;
+                Ok(Box::new(terminal))
+            }
             other => Err(ProtocolError::InvalidConfig(format!(
                 "{} 不支持交互式 Shell 会话",
                 other.kind()

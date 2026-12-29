@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{CoreError, LocalTerminalConfig, SshAuth, SshConfig};
+use crate::{CoreError, LocalTerminalConfig};
 
 /// Embedded terminal emulator backend engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -201,7 +201,7 @@ impl ExternalTerminalProfile {
 }
 
 /// Deterministic, OS-ready launch specification built from an [`ExternalTerminalProfile`]
-/// and either a [`LocalTerminalConfig`] or [`SshConfig`].
+/// and a [`LocalTerminalConfig`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchSpec {
     pub program: String,
@@ -548,85 +548,6 @@ pub fn build_local_launch_spec(
     })
 }
 
-/// Builds a [`LaunchSpec`] to hand off an [`SshConfig`] directly to an external/custom terminal
-/// (e.g., launching `ssh -p 2222 user@host` inside Ghostty).
-pub fn build_ssh_launch_spec(
-    terminal: &ExternalTerminalProfile,
-    config: &SshConfig,
-    title: Option<&str>,
-) -> Result<LaunchSpec, CoreError> {
-    terminal.validate()?;
-    crate::ConnectionConfig::Ssh(config.clone()).validate()?;
-
-    if config.jump_profile_id.is_some() {
-        return Err(CoreError::Validation(
-            "已保存的跳板路径需要在内置 SSH 会话中打开".into(),
-        ));
-    }
-    let ssh_argv = build_ssh_argv(config);
-    if !supports_direct_exec(terminal) {
-        return Err(CoreError::Validation(format!(
-            "终端“{}”尚未配置直接执行命令的参数（-e / --）；请配置执行参数，或选择 Ghostty、WezTerm、Alacritty、Kitty",
-            terminal.name
-        )));
-    }
-
-    let mut args = terminal.base_args.clone();
-    if let Some(title) = title.map(str::trim).filter(|t| !t.is_empty()) {
-        for tmpl in &terminal.title_args {
-            args.push(tmpl.replace("{title}", title));
-        }
-    }
-    if terminal.preset == TerminalPreset::Ghostty {
-        for (key, value) in &terminal.env {
-            args.push(format!("--env={key}={value}"));
-        }
-    }
-    args.extend(terminal.exec_args.iter().cloned());
-    args.extend(ssh_argv);
-
-    Ok(LaunchSpec {
-        program: terminal.program.clone(),
-        args,
-        working_dir: None,
-        env: terminal.env.clone(),
-    })
-}
-
-/// Constructs an injection-safe `ssh` argv vector from an [`SshConfig`].
-pub fn build_ssh_argv(config: &SshConfig) -> Vec<String> {
-    let mut argv = vec!["ssh".to_string()];
-    if config.jump_profile_id.is_some() {
-        // Consumers without the profile store must not dial the target directly.
-        // SshLink replaces this guard only after resolving the entire route.
-        argv.push("-oProxyCommand=false".into());
-    }
-    if config.port != 22 {
-        argv.push("-p".to_string());
-        argv.push(config.port.to_string());
-    }
-    if let SshAuth::PrivateKey { key_path, .. } = &config.auth {
-        argv.push("-i".to_string());
-        argv.push(key_path.display().to_string());
-    }
-    if let Some(jump) = config
-        .jump_host
-        .as_deref()
-        .map(str::trim)
-        .filter(|j| !j.is_empty())
-    {
-        argv.push("-J".to_string());
-        argv.push(jump.to_string());
-    }
-    if config.keepalive_secs > 0 {
-        argv.push("-o".to_string());
-        argv.push(format!("ServerAliveInterval={}", config.keepalive_secs));
-    }
-    argv.push("--".to_string());
-    argv.push(format!("{}@{}", config.username.trim(), config.host.trim()));
-    argv
-}
-
 fn supports_direct_exec(terminal: &ExternalTerminalProfile) -> bool {
     !matches!(
         terminal.preset,
@@ -653,7 +574,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ghostty_macos_local_and_ssh_launch_specs() {
+    fn ghostty_macos_local_launch_specs() {
         let presets = builtin_terminal_presets_for_os("macos");
         let ghostty = presets.iter().find(|t| t.id == "ghostty").unwrap();
 
@@ -698,43 +619,6 @@ mod tests {
                 "-l",
             ]
         );
-
-        let ssh = SshConfig {
-            host: "10.0.1.50".into(),
-            port: 2222,
-            username: "ops".into(),
-            auth: SshAuth::PrivateKey {
-                key_path: PathBuf::from("/Users/dev/.ssh/id_ed25519"),
-                has_passphrase: false,
-            },
-            jump_host: Some("bastion.internal".into()),
-            jump_profile_id: None,
-            keepalive_secs: 30,
-            terminal_target: Some(TerminalTarget::external("ghostty")),
-        };
-        let ssh_spec = build_ssh_launch_spec(ghostty, &ssh, Some("Prod")).unwrap();
-        assert_eq!(ssh_spec.program, "open");
-        assert_eq!(
-            ssh_spec.args,
-            vec![
-                "-na",
-                "Ghostty",
-                "--args",
-                "--title=Prod",
-                "-e",
-                "ssh",
-                "-p",
-                "2222",
-                "-i",
-                "/Users/dev/.ssh/id_ed25519",
-                "-J",
-                "bastion.internal",
-                "-o",
-                "ServerAliveInterval=30",
-                "--",
-                "ops@10.0.1.50",
-            ]
-        );
     }
 
     #[test]
@@ -765,22 +649,16 @@ mod tests {
             ]
         );
 
-        let ssh = SshConfig {
-            host: "10.0.0.5".into(),
-            port: 2222,
-            username: "ops".into(),
-            ..SshConfig::default()
-        };
-
-        // Kitty and Foot must separate ssh flags (`-p`, `-o`) with `--` so terminal CLI doesn't parse them.
         for id in ["kitty", "foot"] {
             let term = linux.iter().find(|t| t.id == id).unwrap();
-            let ssh_spec = build_ssh_launch_spec(term, &ssh, Some("Box")).unwrap();
-            let sep_idx = ssh_spec.args.iter().position(|a| a == "--").unwrap();
-            assert_eq!(
-                ssh_spec.args.get(sep_idx + 1).map(String::as_str),
-                Some("ssh")
-            );
+            let local = LocalTerminalConfig {
+                shell: Some("/bin/sh".into()),
+                args: vec!["-l".into()],
+                ..Default::default()
+            };
+            let spec = build_local_launch_spec(term, &local, Some("Box")).unwrap();
+            let index = spec.args.iter().position(|s| s == "--").unwrap();
+            assert_eq!(&spec.args[index + 1..], &["/bin/sh", "-l"]);
         }
 
         let windows = builtin_terminal_presets_for_os("windows");
@@ -796,10 +674,6 @@ mod tests {
         .unwrap();
         assert_eq!(wt_spec.program, "wt");
         assert_eq!(wt_spec.args, vec!["-d", "C:\\Workspace", "--title", "Work"]);
-
-        // Windows Terminal SSH must also include `--` before `ssh -p 2222` so `wt` doesn't treat `-p` as profile.
-        let wt_ssh = build_ssh_launch_spec(wt, &ssh, Some("Prod")).unwrap();
-        assert_eq!(wt_ssh.args[..4], ["--title", "Prod", "--", "ssh"]);
     }
 
     #[test]

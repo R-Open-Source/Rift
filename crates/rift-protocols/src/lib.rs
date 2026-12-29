@@ -1,7 +1,6 @@
 //! Terminal dispatch, probing and built-in local, SFTP, SMB and S3 clients.
 mod storage;
-#[cfg(unix)]
-pub use storage::PendingSftp;
+pub use storage::open_sftp;
 pub use storage::open_storage;
 mod connectors;
 mod local_fs;
@@ -115,7 +114,12 @@ mod tests {
     #[test]
     fn builtin_storage_requires_only_connection_credentials() {
         let registry = ProtocolRegistry::new();
-        for kind in [ProtocolKind::Sftp, ProtocolKind::Smb, ProtocolKind::S3] {
+        for kind in [
+            ProtocolKind::Ssh,
+            ProtocolKind::Sftp,
+            ProtocolKind::Smb,
+            ProtocolKind::S3,
+        ] {
             assert_eq!(describe_protocol(kind).status, BackendStatus::BuiltInReady);
         }
         let ssh = ConnectionProfile::new(
@@ -128,23 +132,6 @@ mod tests {
                 ..SshConfig::default()
             }),
         );
-        assert!(matches!(
-            registry.open_shell_session(&ssh, TerminalSize::default(), None),
-            Err(ProtocolError::NotYetImplemented {
-                protocol: ProtocolKind::Ssh,
-                ..
-            })
-        ));
-
-        let sftp = rift_core::parse_quick_uri("sftp://test@localhost/tmp").unwrap();
-        let disconnected = rift_core::SessionAuth {
-            ssh_control: Some("missing.sock".into()),
-            ..Default::default()
-        };
-        assert!(matches!(
-            open_storage(&sftp, &disconnected),
-            Err(ProtocolError::Io(_) | ProtocolError::PermissionDenied(_))
-        ));
         assert!(matches!(
             registry.open_remote_fs(&ssh),
             Err(ProtocolError::InvalidConfig(_))

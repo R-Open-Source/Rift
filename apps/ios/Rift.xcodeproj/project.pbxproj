@@ -1,0 +1,529 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 46;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		02AA3C8384B51886AE2EA243 /* TerminalGrid.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD45F6D88A728724D04A6FE3 /* TerminalGrid.swift */; };
+		1299485ACC476D3DE4B7EE66 /* SessionModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 225CD51497E9BECFF45FA6F5 /* SessionModel.swift */; };
+		376AED5B97C5743A1FBFB3EA /* RiftApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 45B2442AF3E3D53F551A2304 /* RiftApp.swift */; };
+		4A199235B834BC724FACDD74 /* LoginTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3B924DA31C255087137F599F /* LoginTests.swift */; };
+		7019376574E82E04559CECC6 /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 6DFE9FAE1C16460ADEEC2F61 /* Foundation.framework */; };
+		BB902F74CAAF409BFB10A77A /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 6DFE9FAE1C16460ADEEC2F61 /* Foundation.framework */; };
+		CA33CAC48A0444413F3D4A58 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 0D0ABBDAD418C2FFB950324C /* Assets.xcassets */; };
+		E776B86464DB26F7BFA0AA1C /* RiftKit.swift in Sources */ = {isa = PBXBuildFile; fileRef = 407C59D55FD2EE664A4D14C5 /* RiftKit.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		EF7F8ACC7CACEB97954B50C6 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 1D4581B900837601A96035BC /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 87E7480A0E4FFF0CF4B5111E;
+			remoteInfo = Rift;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		002BB043D12C767EB67D1EDC /* RiftUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = RiftUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		02C46476D4400552E786E72F /* Rift.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Rift.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		0D0ABBDAD418C2FFB950324C /* Assets.xcassets */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		225CD51497E9BECFF45FA6F5 /* SessionModel.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = SessionModel.swift; sourceTree = "<group>"; };
+		3B924DA31C255087137F599F /* LoginTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = LoginTests.swift; sourceTree = "<group>"; };
+		407C59D55FD2EE664A4D14C5 /* RiftKit.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = RiftKit.swift; sourceTree = "<group>"; };
+		45B2442AF3E3D53F551A2304 /* RiftApp.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = RiftApp.swift; sourceTree = "<group>"; };
+		6DFE9FAE1C16460ADEEC2F61 /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.0.sdk/System/Library/Frameworks/Foundation.framework; sourceTree = DEVELOPER_DIR; };
+		AD45F6D88A728724D04A6FE3 /* TerminalGrid.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = TerminalGrid.swift; sourceTree = "<group>"; };
+		FB828B06FC3EB26159128BBE /* Version.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; path = Version.xcconfig; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		7564C5A5A715676FD1496853 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				7019376574E82E04559CECC6 /* Foundation.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		816FE3F9DA38087C1C0FC180 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				BB902F74CAAF409BFB10A77A /* Foundation.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		03BB4E9E85C30045F61BE5FE /* Rift */ = {
+			isa = PBXGroup;
+			children = (
+				45B2442AF3E3D53F551A2304 /* RiftApp.swift */,
+				225CD51497E9BECFF45FA6F5 /* SessionModel.swift */,
+				AD45F6D88A728724D04A6FE3 /* TerminalGrid.swift */,
+			);
+			name = Rift;
+			path = Rift;
+			sourceTree = "<group>";
+		};
+		1E52C1028592C856B814EE51 /* Tests */ = {
+			isa = PBXGroup;
+			children = (
+				3B924DA31C255087137F599F /* LoginTests.swift */,
+			);
+			name = Tests;
+			path = Tests;
+			sourceTree = "<group>";
+		};
+		3A3F9B11EA51870DB16B6AFE = {
+			isa = PBXGroup;
+			children = (
+				F872FF5C91E8695678C2B11C /* Products */,
+				5CB57B603E4F9C94BD34B104 /* Frameworks */,
+				03BB4E9E85C30045F61BE5FE /* Rift */,
+				55DEE09E4F0DD9A5A4A4241D /* Generated */,
+				1E52C1028592C856B814EE51 /* Tests */,
+			);
+			sourceTree = "<group>";
+		};
+		4ED6BF6A46959042E89EB4A7 /* iOS */ = {
+			isa = PBXGroup;
+			children = (
+				6DFE9FAE1C16460ADEEC2F61 /* Foundation.framework */,
+			);
+			name = iOS;
+			sourceTree = "<group>";
+		};
+		55DEE09E4F0DD9A5A4A4241D /* Generated */ = {
+			isa = PBXGroup;
+			children = (
+				407C59D55FD2EE664A4D14C5 /* RiftKit.swift */,
+				0D0ABBDAD418C2FFB950324C /* Assets.xcassets */,
+				FB828B06FC3EB26159128BBE /* Version.xcconfig */,
+			);
+			name = Generated;
+			path = ../generated/ios;
+			sourceTree = "<group>";
+		};
+		5CB57B603E4F9C94BD34B104 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				4ED6BF6A46959042E89EB4A7 /* iOS */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		F872FF5C91E8695678C2B11C /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				02C46476D4400552E786E72F /* Rift.app */,
+				002BB043D12C767EB67D1EDC /* RiftUITests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		510D2A2C0C3BEE11C7041A56 /* RiftUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A944D08A224C5BDCA52B069F /* Build configuration list for PBXNativeTarget "RiftUITests" */;
+			buildPhases = (
+				8234B903C42DA46A9B379B57 /* Sources */,
+				7564C5A5A715676FD1496853 /* Frameworks */,
+				66CB12D1BD5F1A308177F8D6 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				C061770051DDF9861AF43B22 /* PBXTargetDependency */,
+			);
+			name = RiftUITests;
+			productName = RiftUITests;
+			productReference = 002BB043D12C767EB67D1EDC /* RiftUITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+		87E7480A0E4FFF0CF4B5111E /* Rift */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 6A696F34E83B8125550726DC /* Build configuration list for PBXNativeTarget "Rift" */;
+			buildPhases = (
+				0C57BC955E74F3A062D300F3 /* Sources */,
+				816FE3F9DA38087C1C0FC180 /* Frameworks */,
+				5470DF9F626EB9950D3CBD8D /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = Rift;
+			productName = Rift;
+			productReference = 02C46476D4400552E786E72F /* Rift.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		1D4581B900837601A96035BC /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				LastSwiftUpdateCheck = 1630;
+				LastUpgradeCheck = 1630;
+				TargetAttributes = {
+					510D2A2C0C3BEE11C7041A56 = {
+						CreatedOnToolsVersion = 16.3;
+						TestTargetID = 87E7480A0E4FFF0CF4B5111E;
+					};
+					87E7480A0E4FFF0CF4B5111E = {
+						CreatedOnToolsVersion = 16.3;
+					};
+				};
+			};
+			buildConfigurationList = 2499F37FFA46AD71E5EC1E65 /* Build configuration list for PBXProject "Rift" */;
+			compatibilityVersion = "Xcode 3.2";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = 3A3F9B11EA51870DB16B6AFE;
+			minimizedProjectReferenceProxies = 0;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = F872FF5C91E8695678C2B11C /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				87E7480A0E4FFF0CF4B5111E /* Rift */,
+				510D2A2C0C3BEE11C7041A56 /* RiftUITests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		5470DF9F626EB9950D3CBD8D /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				CA33CAC48A0444413F3D4A58 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		66CB12D1BD5F1A308177F8D6 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		0C57BC955E74F3A062D300F3 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				376AED5B97C5743A1FBFB3EA /* RiftApp.swift in Sources */,
+				1299485ACC476D3DE4B7EE66 /* SessionModel.swift in Sources */,
+				02AA3C8384B51886AE2EA243 /* TerminalGrid.swift in Sources */,
+				E776B86464DB26F7BFA0AA1C /* RiftKit.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		8234B903C42DA46A9B379B57 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				4A199235B834BC724FACDD74 /* LoginTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		C061770051DDF9861AF43B22 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			name = Rift;
+			target = 87E7480A0E4FFF0CF4B5111E /* Rift */;
+			targetProxy = EF7F8ACC7CACEB97954B50C6 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		0A1046C64CCE340DEB2B62F7 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = FB828B06FC3EB26159128BBE /* Version.xcconfig */;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CLANG_ENABLE_OBJC_WEAK = NO;
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = Rift;
+				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Rift 需要连接你选择的局域网 SSH 主机。";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"\"$(SRCROOT)/../generated/ios/$(PLATFORM_NAME)\"",
+				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lrift_mobile",
+					"-framework",
+					Security,
+					"-framework",
+					SystemConfiguration,
+					"-lz",
+					"-lc++",
+				);
+				OTHER_SWIFT_FLAGS = "$(inherited) -Xcc \"-fmodule-map-file=$(SRCROOT)/../generated/ios/RiftKitFFI.modulemap\"";
+				PRODUCT_BUNDLE_IDENTIFIER = org.ropensource.rift;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		81F4402FDB6F91F52AFDB379 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"DEBUG=1",
+					"$(inherited)",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		86F8630A704D1A8C9005F35C /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = FB828B06FC3EB26159128BBE /* Version.xcconfig */;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CLANG_ENABLE_OBJC_WEAK = NO;
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = Rift;
+				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Rift 需要连接你选择的局域网 SSH 主机。";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"\"$(SRCROOT)/../generated/ios/$(PLATFORM_NAME)\"",
+				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lrift_mobile",
+					"-framework",
+					Security,
+					"-framework",
+					SystemConfiguration,
+					"-lz",
+					"-lc++",
+				);
+				OTHER_SWIFT_FLAGS = "$(inherited) -Xcc \"-fmodule-map-file=$(SRCROOT)/../generated/ios/RiftKitFFI.modulemap\"";
+				PRODUCT_BUNDLE_IDENTIFIER = org.ropensource.rift;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		C6987EA2FDA0AB53F7F19411 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		D78268867B1207280F6E9A8C /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = FB828B06FC3EB26159128BBE /* Version.xcconfig */;
+			buildSettings = {
+				CLANG_ENABLE_OBJC_WEAK = NO;
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				PRODUCT_BUNDLE_IDENTIFIER = org.ropensource.rift.uitests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = Rift;
+			};
+			name = Debug;
+		};
+		F64922FE7D6B0BEA46B0A44A /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = FB828B06FC3EB26159128BBE /* Version.xcconfig */;
+			buildSettings = {
+				CLANG_ENABLE_OBJC_WEAK = NO;
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				PRODUCT_BUNDLE_IDENTIFIER = org.ropensource.rift.uitests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = Rift;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		2499F37FFA46AD71E5EC1E65 /* Build configuration list for PBXProject "Rift" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				81F4402FDB6F91F52AFDB379 /* Debug */,
+				C6987EA2FDA0AB53F7F19411 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		6A696F34E83B8125550726DC /* Build configuration list for PBXNativeTarget "Rift" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				86F8630A704D1A8C9005F35C /* Release */,
+				0A1046C64CCE340DEB2B62F7 /* Debug */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A944D08A224C5BDCA52B069F /* Build configuration list for PBXNativeTarget "RiftUITests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F64922FE7D6B0BEA46B0A44A /* Release */,
+				D78268867B1207280F6E9A8C /* Debug */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 1D4581B900837601A96035BC /* Project object */;
+}

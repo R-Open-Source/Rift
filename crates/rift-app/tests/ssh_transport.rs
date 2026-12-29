@@ -1,19 +1,16 @@
-//! Real OpenSSH against a disposable loopback-only server. This never uses
+//! Built-in SSH against a disposable loopback-only server. This never uses
 //! the user's keychain, agent, keys, ssh config or known_hosts.
 #![cfg(unix)]
 use rift_core::{
-    ConnectionConfig, ConnectionProfile, ForwardKind, ForwardRule, LocalTerminalConfig,
-    SessionAuth, SftpConfig, ShellSession, SshConfig, TerminalSize, build_ssh_argv,
+    ConnectionConfig, ConnectionProfile, ForwardKind, ForwardRule, SftpConfig, ShellSession,
+    SshConfig, TerminalSize,
 };
-use rift_desktop::{CredentialVault, LocalPtySession, SshLink, SshOptions, change_forward};
-use rift_protocols::open_storage;
-#[cfg(unix)]
-mod common;
+use rift_desktop::{CredentialVault, SshLink, SshOptions, change_forward};
+use rift_protocols::open_sftp;
 use std::{
     fs,
     io::{Read, Write},
     net::{TcpListener, TcpStream},
-    path::PathBuf,
     sync::{Arc, atomic::AtomicBool},
     thread,
     time::{Duration, Instant},
@@ -66,7 +63,7 @@ fn wait_closed(port: u16) {
 
 fn check_forwards(
     base: &std::path::Path,
-    socket: &std::path::Path,
+    socket: &rift_desktop::SshSessionRef,
     profile: &ConnectionProfile,
 ) -> ForwardRule {
     let ports = fs::read_to_string(base.join("test-ports"))
@@ -116,19 +113,9 @@ fn check_forwards(
 fn one_login_per_server_sftp_and_three_forward_types() {
     let svc = fixtures::start(false);
     let vault = CredentialVault::in_memory();
-    let protected = svc.base.join("identity-protected");
-    fs::copy(svc.base.join("identity"), &protected).unwrap();
-    // A separate temporary test identity verifies the passphrase path.
     const DEMO_PASSPHRASE: &str = "local-fixture-key-test";
-    assert!(
-        std::process::Command::new("ssh-keygen")
-            .args(["-q", "-p", "-P", "", "-N", DEMO_PASSPHRASE, "-f"])
-            .arg(&protected)
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
+    let protected =
+        rift_desktop::generate_key(&svc.base, "identity-protected", DEMO_PASSPHRASE).unwrap();
     let login = |index: usize, expect_prompt: bool| {
         let config = SshConfig {
             host: "127.0.0.1".into(),
@@ -153,21 +140,15 @@ fn one_login_per_server_sftp_and_three_forward_types() {
             profile.clone(),
             vault.clone(),
             SshOptions {
-                helper: Some(common::binary()),
                 isolated_hosts: Some(svc.base.join("known_hosts")),
             },
             Arc::new(|| {}),
         )
         .unwrap();
-        let cmd = link.command(&LocalTerminalConfig {
-            shell: Some("ssh".into()),
-            args: build_ssh_argv(&config)[1..].to_vec(),
-            ..Default::default()
-        });
-        let session = LocalPtySession::spawn(&cmd, TerminalSize::DEFAULT, None).unwrap();
+        let session = link.terminal(TerminalSize::DEFAULT).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut prompts = 0;
-        while link.socket().is_none() {
+        while !session.ready() {
             if let Some(p) = link.take_prompt() {
                 assert!(expect_prompt, "unexpected prompt after saving");
                 if p.confirm {
@@ -190,7 +171,7 @@ fn one_login_per_server_sftp_and_three_forward_types() {
             }
             assert!(
                 session.is_alive() && Instant::now() < deadline,
-                "SSH master did not start: {:?}",
+                "SSH channel did not start: {:?}",
                 session.snapshot().lines
             );
             thread::sleep(Duration::from_millis(20));
@@ -207,14 +188,7 @@ fn one_login_per_server_sftp_and_three_forward_types() {
                 ..Default::default()
             }),
         );
-        let fs = open_storage(
-            &storage,
-            &SessionAuth {
-                ssh_control: link.socket().map(PathBuf::from),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let fs = open_sftp(&storage, link.session().unwrap()).unwrap();
         assert!(
             fs.list_dir("/")
                 .unwrap()
@@ -226,7 +200,7 @@ fn one_login_per_server_sftp_and_three_forward_types() {
         (session, link, fs, profile)
     };
     let (session, link, a, profile) = login(0, true);
-    let socket = link.socket().unwrap();
+    let socket = link.session().unwrap();
     let output = session.subscribe_output().unwrap();
     session.write_bytes(b"rift-capture\r").unwrap();
     let mut captured = Vec::new();
@@ -332,7 +306,6 @@ fn saved_ssh_gateways_keep_auth_separate_and_reuse_the_target_for_sftp() {
         unreachable!()
     };
     let options = SshOptions {
-        helper: Some(common::binary()),
         isolated_hosts: Some(svc.base.join("known_hosts")),
     };
     assert!(
@@ -353,17 +326,10 @@ fn saved_ssh_gateways_keep_auth_separate_and_reuse_the_target_for_sftp() {
             Arc::new(|| {}),
         )
         .unwrap();
-        let cmd = link.command(&LocalTerminalConfig {
-            shell: Some("ssh".into()),
-            args: build_ssh_argv(c)[1..].to_vec(),
-            ..Default::default()
-        });
-        assert!(!cmd.args.join(" ").contains(&svc.password));
-        assert!(!cmd.args.join(" ").contains(passphrase));
-        let session = LocalPtySession::spawn(&cmd, TerminalSize::DEFAULT, None).unwrap();
+        let session = link.terminal(TerminalSize::DEFAULT).unwrap();
         let until = Instant::now() + Duration::from_secs(12);
         let mut events = Vec::new();
-        while link.socket().is_none() {
+        while !session.ready() {
             if let Some(prompt) = link.take_prompt() {
                 let server = prompt.gateway.as_ref().map_or("c", |p| p.id.as_str());
                 events.push((server.to_owned(), prompt.confirm));
@@ -422,19 +388,12 @@ fn saved_ssh_gateways_keep_auth_separate_and_reuse_the_target_for_sftp() {
                 ..Default::default()
             }),
         );
-        let fs = open_storage(
-            &dest,
-            &SessionAuth {
-                ssh_control: link.socket().map(PathBuf::from),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let fs = open_sftp(&dest, link.session().unwrap()).unwrap();
         assert_eq!(fs.read_range("/src/hello 中文.txt", 7, 4).unwrap(), b"file");
         assert!(!session.snapshot().lines.join("\n").contains(&svc.password));
         assert!(!session.snapshot().lines.join("\n").contains(passphrase));
         if attempt == 0 {
-            check_forwards(&svc.base, link.socket().unwrap(), destination);
+            check_forwards(&svc.base, link.session().unwrap(), destination);
             session.write_bytes(b"exit\r").unwrap();
             let deadline = Instant::now() + Duration::from_secs(6);
             while session.is_alive() {
@@ -450,15 +409,18 @@ fn saved_ssh_gateways_keep_auth_separate_and_reuse_the_target_for_sftp() {
         assert_eq!(
             fs.read_range("/src/hello 中文.txt", 7, 4)
                 .unwrap_or_else(|err| panic!(
-                    "after SSH close, attempt {attempt}, master online = {}: {err}",
-                    link.socket().is_some()
+                    "after SSH close, attempt {attempt}, connection online = {}: {err}",
+                    link.session().is_some()
                 )),
             b"file"
         );
         drop(fs);
         let deadline = Instant::now() + Duration::from_secs(6);
-        while link.socket().is_some() {
-            assert!(Instant::now() < deadline, "unused master did not shut down");
+        while link.session().is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "unused transport did not shut down"
+            );
             thread::sleep(Duration::from_millis(40));
         }
     }
@@ -491,24 +453,18 @@ fn manual_jumps_keep_sftp_alive_after_closing_the_terminal() {
         ConnectionProfile::new("dest", "target", ConnectionConfig::Ssh(config.clone())),
         CredentialVault::in_memory(),
         SshOptions {
-            helper: Some(common::binary()),
             isolated_hosts: Some(svc.base.join("pretrusted")),
         },
         Arc::new(|| {}),
     )
     .unwrap();
-    let cmd = link.command(&LocalTerminalConfig {
-        shell: Some("ssh".into()),
-        args: build_ssh_argv(&config)[1..].to_vec(),
-        ..Default::default()
-    });
-    let session = LocalPtySession::spawn(&cmd, TerminalSize::DEFAULT, None).unwrap();
+    let session = link.terminal(TerminalSize::DEFAULT).unwrap();
     let until = Instant::now() + Duration::from_secs(12);
     let mut prompts = 0;
-    while link.socket().is_none() {
+    while !session.ready() {
         if let Some(prompt) = link.take_prompt() {
             assert!(!prompt.confirm, "unexpected new host");
-            assert!(!prompt.can_save);
+            assert_eq!(prompt.can_save, prompt.gateway.is_none());
             prompt.submit(svc.password.clone(), false);
             prompts += 1;
         }
@@ -520,7 +476,7 @@ fn manual_jumps_keep_sftp_alive_after_closing_the_terminal() {
         thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(prompts, 3);
-    let files = open_storage(
+    let files = open_sftp(
         &ConnectionProfile::new(
             "c",
             "target",
@@ -531,10 +487,7 @@ fn manual_jumps_keep_sftp_alive_after_closing_the_terminal() {
                 ..Default::default()
             }),
         ),
-        &SessionAuth {
-            ssh_control: link.socket().map(PathBuf::from),
-            ..Default::default()
-        },
+        link.session().unwrap(),
     )
     .unwrap();
     session.close().unwrap();
@@ -551,10 +504,10 @@ fn manual_jumps_keep_sftp_alive_after_closing_the_terminal() {
     }
     drop(files);
     let deadline = Instant::now() + Duration::from_secs(6);
-    while link.socket().is_some() {
+    while link.session().is_some() {
         assert!(
             Instant::now() < deadline,
-            "manual jump master is still running"
+            "manual jump transport is still running"
         );
         thread::sleep(Duration::from_millis(40));
     }

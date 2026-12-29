@@ -8,7 +8,7 @@ use rift_core::{
     ConnectionProfile, FileEntry, LocalTerminalConfig, ProtocolKind, RemoteFs, ShellSession,
     TerminalSize,
 };
-use rift_desktop::{LocalPtySession, SshLink};
+use rift_desktop::SshLink;
 use rift_protocols::{LocalFs, ProbeReport, probe_connection};
 use rift_terminal::WakeCallback;
 
@@ -137,9 +137,7 @@ impl WorkspaceTab {
         ssh: Option<Arc<SshLink>>,
         size: TerminalSize,
     ) -> Result<Self, String> {
-        let command = ssh.as_ref().map(|s| s.command(&config));
-        let session = LocalPtySession::spawn(command.as_ref().unwrap_or(&config), size, wake)
-            .map_err(|err| err.to_string())?;
+        let session = EmbeddedSession::open(&config, ssh.as_deref(), size, wake)?;
         Ok(Self {
             id,
             title,
@@ -149,7 +147,7 @@ impl WorkspaceTab {
             alias: None,
             kind: TabKind::LocalTerminal {
                 config,
-                session: session.into(),
+                session,
                 ssh,
                 command_input: String::new(),
                 files: None,
@@ -227,7 +225,7 @@ impl WorkspaceTab {
         self.ssh_transport().map(Arc::as_ref)
     }
 
-    /// Keep the exact login alive while other channels still need its socket.
+    /// Only an active shell can supply a login for a new mount.
     pub(crate) fn ssh_transport(&self) -> Option<&Arc<SshLink>> {
         match &self.kind {
             TabKind::LocalTerminal {
@@ -238,8 +236,17 @@ impl WorkspaceTab {
             _ => None,
         }
     }
-    pub fn ssh_socket(&self) -> Option<&std::path::Path> {
-        self.ssh_link()?.socket()
+    pub fn ssh_session(&self) -> Option<&rift_desktop::SshSessionRef> {
+        if let TabKind::LocalTerminal {
+            session: EmbeddedSession::Ssh { channel, .. },
+            ..
+        } = &self.kind
+            && channel.ready()
+        {
+            self.ssh_link()?.session()
+        } else {
+            None
+        }
     }
     pub(crate) fn is_transfer(&self) -> bool {
         matches!(
@@ -454,15 +461,13 @@ impl WorkspaceTab {
                         .map(Arc::new)
                 })
                 .transpose()?;
-            let command = next.as_ref().map(|s| s.command(config));
             let current = session.snapshot();
-            let new_session = LocalPtySession::spawn(
-                command.as_ref().unwrap_or(config),
+            *session = EmbeddedSession::open(
+                config,
+                next.as_deref(),
                 TerminalSize::clamped(current.cols, current.rows),
                 wake,
-            )
-            .map_err(|err| err.to_string())?;
-            *session = new_session.into();
+            )?;
             if ssh.is_some() {
                 *files = None;
             }

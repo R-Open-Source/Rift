@@ -208,9 +208,7 @@ impl RiftApp {
                 } if tab.loading.is_none() => ("连接失败", p.danger),
                 TabKind::RemoteProfile { .. } if tab.loading.is_none() => ("未连接", p.text_muted),
                 TabKind::RemoteProfile { .. } => ("连接中", p.warning),
-                TabKind::LocalTerminal { ssh: Some(_), .. }
-                    if cfg!(unix) && tab.ssh_socket().is_none() =>
-                {
+                TabKind::LocalTerminal { ssh: Some(_), .. } if tab.ssh_session().is_none() => {
                     ("连接中", p.warning)
                 }
                 TabKind::LocalTerminal { ssh: None, .. } => ("已打开", p.success),
@@ -879,7 +877,7 @@ impl RiftApp {
                     .min_w(px(0.))
                     .truncate()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(if list { 13. } else { 14. }))
+                    .text_size(px(if list { 12. } else { 14. }))
                     .text_color(p.text_primary)
                     .child(name),
             )

@@ -36,6 +36,9 @@ pub fn start(with_examples: bool) -> Fixture {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut running = Servers(
         Command::new(root.join("target/storage-venv/bin/python"))
+            // This process impersonates the *server* (including optional remote scp).
+            // Rift itself may be started with an empty PATH in the native SSH tests.
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
             .arg("-W")
             .arg("ignore")
             .arg(root.join("tools/storage_fixtures.py"))

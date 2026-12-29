@@ -33,9 +33,7 @@ type TransferSource = (Arc<dyn RemoteFs>, Arc<[FileEntry]>);
 
 enum FileLogin {
     Storage(SessionAuth, bool),
-    #[cfg(unix)]
     Shared(Arc<rift_desktop::SshLink>),
-    #[cfg(unix)]
     Subsystem(Box<ssh::FileConnection>),
 }
 
@@ -482,11 +480,9 @@ impl RiftApp {
                                 .map(|fs| FilePane::new(Arc::from(fs), Some(profile.clone())));
                             (result, auth, remember)
                         }
-                        #[cfg(unix)]
                         FileLogin::Shared(link) => {
                             (ssh::shared_pane(link, &profile), SessionAuth::default(), false)
                         }
-                        #[cfg(unix)]
                         FileLogin::Subsystem(connection) => {
                             warning = connection.link.take_warning();
                             (connection.finish(), SessionAuth::default(), false)

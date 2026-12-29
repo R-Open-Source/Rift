@@ -1,9 +1,10 @@
-//! A native tab may own a PTY or display one remote subscription. Never
-//! assign a PID, expose a filesystem, or spawn a fallback shell for a viewer.
+//! Each pane owns a local PTY, a native SSH channel, or a remote subscription.
+//! Only a real local shell has an OS process id.
 use rift_core::{
-    ProtocolError, ShellSession, TerminalSize, TerminalSnapshot, TerminalSubscription,
+    LocalTerminalConfig, ProtocolError, ShellSession, TerminalSize, TerminalSnapshot,
+    TerminalSubscription,
 };
-use rift_desktop::LocalPtySession;
+use rift_desktop::{LocalPtySession, SshLink, SshTerminal};
 use rift_link::{Link, RemoteTerminal, Share};
 use std::sync::Arc;
 
@@ -12,21 +13,37 @@ pub enum EmbeddedSession {
         pty: Arc<LocalPtySession>,
         share: Option<Share>,
     },
+    Ssh {
+        channel: Arc<SshTerminal>,
+        share: Option<Share>,
+        control_id: u32,
+    },
     Remote(RemoteTerminal),
 }
 
-impl From<LocalPtySession> for EmbeddedSession {
-    fn from(pty: LocalPtySession) -> Self {
-        Self::Local {
-            pty: Arc::new(pty),
-            share: None,
-        }
-    }
-}
 impl EmbeddedSession {
+    pub(super) fn open(
+        config: &LocalTerminalConfig,
+        ssh: Option<&SshLink>,
+        size: TerminalSize,
+        wake: Option<rift_terminal::WakeCallback>,
+    ) -> Result<Self, String> {
+        if let Some(link) = ssh {
+            return Ok(Self::Ssh {
+                channel: Arc::new(link.terminal(size)?),
+                share: None,
+                control_id: (uuid::Uuid::new_v4().as_u128() as u32) | 0x8000_0000,
+            });
+        }
+        Ok(Self::Local {
+            pty: Arc::new(LocalPtySession::spawn(config, size, wake).map_err(|e| e.to_string())?),
+            share: None,
+        })
+    }
     fn shell_session(&self) -> &dyn ShellSession {
         match self {
             Self::Local { pty, .. } => pty.as_ref(),
+            Self::Ssh { channel, .. } => channel.as_ref(),
             Self::Remote(s) => s,
         }
     }
@@ -38,7 +55,7 @@ impl EmbeddedSession {
     }
     pub fn share(&self) -> Option<&Share> {
         match self {
-            Self::Local { share, .. } => share.as_ref(),
+            Self::Local { share, .. } | Self::Ssh { share, .. } => share.as_ref(),
             _ => None,
         }
     }
@@ -48,32 +65,47 @@ impl EmbeddedSession {
         title: &str,
         writable: bool,
     ) -> Result<(), String> {
-        let Self::Local { pty, share } = self else {
-            return Err("远程终端不能重复共享".into());
+        let (terminal, share): (Arc<dyn ShellSession>, _) = match self {
+            Self::Local { pty, share } => (pty.clone(), share),
+            Self::Ssh { channel, share, .. } if channel.ready() => (channel.clone(), share),
+            Self::Ssh { .. } => return Err("SSH 尚未登录".into()),
+            Self::Remote(_) => return Err("远程终端不能重复共享".into()),
         };
-        // A permission change revokes the previous ID and attached streams.
         *share = None;
         *share = Some(
-            link.share(pty.clone(), title, writable)
+            link.share(terminal, title, writable)
                 .map_err(|e| e.to_string())?,
         );
         Ok(())
     }
     pub(crate) fn unpublish(&mut self) {
-        if let Self::Local { share, .. } = self {
+        if let Self::Local { share, .. } | Self::Ssh { share, .. } = self {
             *share = None
         }
     }
     pub fn shell(&self) -> &str {
         match self {
             Self::Local { pty, .. } => pty.shell(),
+            Self::Ssh { .. } => "SSH",
             Self::Remote(_) => "远程终端",
         }
     }
     pub fn process_id(&self) -> Option<u32> {
+        if let Self::Local { pty, .. } = self {
+            pty.process_id()
+        } else {
+            None
+        }
+    }
+    #[cfg(unix)]
+    pub(crate) fn control_id(&self) -> Option<u32> {
         match self {
-            Self::Local { pty, .. } => pty.process_id(),
-            Self::Remote(_) => None,
+            Self::Ssh {
+                channel,
+                control_id,
+                ..
+            } if channel.ready() => Some(*control_id),
+            _ => self.process_id(),
         }
     }
     pub fn write_str(&self, text: &str) -> Result<(), ProtocolError> {
@@ -82,18 +114,22 @@ impl EmbeddedSession {
     pub fn scroll(&self, delta: i32) {
         match self {
             Self::Local { pty, .. } => pty.scroll(delta),
+            Self::Ssh { channel, .. } => channel.scroll(delta),
             Self::Remote(s) => s.scroll(delta),
         }
     }
     pub fn selection_text(&self, start: (usize, usize), end: (usize, usize)) -> Option<String> {
         match self {
             Self::Local { pty, .. } => pty.selection_text(start, end),
+            Self::Ssh { channel, .. } => channel.selection_text(start, end),
             Self::Remote(s) => s.selection_text(start, end),
         }
     }
     pub fn clear_screen(&self) {
-        if let Self::Local { pty, .. } = self {
-            pty.clear_screen()
+        match self {
+            Self::Local { pty, .. } => pty.clear_screen(),
+            Self::Ssh { channel, .. } => channel.clear_screen(),
+            Self::Remote(_) => {}
         }
     }
 }

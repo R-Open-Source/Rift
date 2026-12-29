@@ -1,8 +1,8 @@
 //! Remote editor sessions outlive tab changes. Every watched file owns its
 //! original SFTP channel and at most one in-flight save.
 use super::*;
+use rift_desktop::SshSessionRef;
 use rift_desktop::remote_edit::{Change, Save, WorkingFile};
-use std::path::Path;
 
 mod view;
 
@@ -31,7 +31,7 @@ struct Edit {
     // SFTP process running just because an offline draft still exists.
     fs: Option<Arc<dyn RemoteFs>>,
     endpoint: Option<rift_core::CopyEndpoint>,
-    socket: Option<PathBuf>,
+    login_ref: Option<SshSessionRef>,
     profile: Option<ConnectionProfile>,
     local: PathBuf,
     remote: String,
@@ -51,14 +51,14 @@ impl Drop for Edit {
 }
 
 impl Edit {
-    fn matches(&self, fs: &Arc<dyn RemoteFs>, socket: Option<&Path>) -> bool {
+    fn matches(&self, fs: &Arc<dyn RemoteFs>, login_ref: Option<&SshSessionRef>) -> bool {
         self.fs.as_ref().is_some_and(|live| Arc::ptr_eq(fs, live))
-            || socket.is_some() && socket == self.socket.as_deref()
+            || login_ref.is_some() && login_ref == self.login_ref.as_ref()
     }
 
     fn online(&self, tabs: &[WorkspaceTab]) -> bool {
-        if let Some(socket) = &self.socket {
-            ssh::socket_online(tabs, socket)
+        if let Some(login_ref) = &self.login_ref {
+            ssh::session_online(tabs, login_ref)
         } else {
             tabs.iter()
                 .filter_map(WorkspaceTab::files)
@@ -80,11 +80,11 @@ impl Edits {
         !self.rows.is_empty()
     }
 
-    pub(super) fn channel(&self, socket: &Path) -> Option<Arc<dyn RemoteFs>> {
+    pub(super) fn channel(&self, login_ref: &SshSessionRef) -> Option<Arc<dyn RemoteFs>> {
         self.rows
             .values()
             .find(|e| {
-                e.socket.as_deref() == Some(socket)
+                e.login_ref.as_ref() == Some(login_ref)
                     && !matches!(e.phase, Phase::Offline(_) | Phase::Failed(_))
             })
             .and_then(|e| e.fs.clone())
@@ -92,12 +92,12 @@ impl Edits {
 
     pub(super) fn reopen_on(
         &self,
-        socket: &Path,
+        login_ref: &SshSessionRef,
         path: impl Fn(&dyn RemoteFs) -> Option<String>,
         cx: &gpui::App,
     ) -> bool {
         if let Some(edit) = self.rows.values().find(|edit| {
-            edit.socket.as_deref() == Some(socket)
+            edit.login_ref.as_ref() == Some(login_ref)
                 && edit.fs.as_deref().and_then(&path).as_deref() == Some(&edit.remote)
         }) {
             cx.open_with_system(&edit.local);
@@ -112,7 +112,7 @@ impl RiftApp {
         &mut self,
         file: WorkingFile,
         fs: Arc<dyn RemoteFs>,
-        socket: Option<PathBuf>,
+        login_ref: Option<SshSessionRef>,
         profile: Option<ConnectionProfile>,
         cx: &mut Context<Self>,
     ) {
@@ -120,7 +120,7 @@ impl RiftApp {
         if let Some(open) = edits
             .rows
             .values()
-            .find(|e| e.matches(&fs, socket.as_deref()) && e.remote == file.remote_path())
+            .find(|e| e.matches(&fs, login_ref.as_ref()) && e.remote == file.remote_path())
         {
             cx.open_with_system(&open.local);
             cx.background_executor()
@@ -138,7 +138,7 @@ impl RiftApp {
                 local: local.clone(),
                 endpoint: fs.copy_endpoint(),
                 fs: Some(fs),
-                socket,
+                login_ref,
                 profile,
                 file: Some(file),
                 phase: Phase::Watching,
@@ -174,7 +174,7 @@ impl RiftApp {
         {
             return;
         }
-        let socket = pane.ssh_socket.clone();
+        let login_ref = pane.ssh_session.clone();
         let fs = pane.fs.clone();
         let profile = pane.profile.clone();
         if let Some(edit) = self
@@ -182,7 +182,7 @@ impl RiftApp {
             .edits
             .rows
             .values()
-            .find(|e| e.matches(&fs, socket.as_deref()) && e.remote == item.path)
+            .find(|e| e.matches(&fs, login_ref.as_ref()) && e.remote == item.path)
         {
             cx.open_with_system(&edit.local);
             return;
@@ -229,7 +229,7 @@ impl RiftApp {
                     return;
                 }
                 match result {
-                    Ok(file) => app.watch_edit(file, fs, socket, profile, cx),
+                    Ok(file) => app.watch_edit(file, fs, login_ref, profile, cx),
                     Err(err) => pane.last_error = Some(format!("无法打开远程文件，{err}")),
                 }
             });
@@ -376,7 +376,7 @@ impl RiftApp {
         for tab in &self.tabs {
             if let Some(browser) = tab.files() {
                 for (side, pane) in browser.panes.iter().enumerate() {
-                    if edit.matches(&pane.fs, pane.ssh_socket.as_deref())
+                    if edit.matches(&pane.fs, pane.ssh_session.as_ref())
                         && pane.entries.iter().any(|f| f.path == edit.remote)
                     {
                         affected.push((tab.id, side));
@@ -400,7 +400,7 @@ impl RiftApp {
         }
         edit.failures = 0;
         edit.retry_ticks = 0;
-        if edit.socket.is_none() && !matches!(edit.phase, Phase::Offline(_)) {
+        if edit.login_ref.is_none() && !matches!(edit.phase, Phase::Offline(_)) {
             edit.set_phase(Phase::Settling, cx);
             return;
         }
@@ -411,7 +411,7 @@ impl RiftApp {
         // Never redirect a write at an unrelated host after a tab closes.
         // Resume is explicit and requires an already authenticated session.
         let endpoint = edit.endpoint.clone();
-        if edit.socket.is_none() {
+        if edit.login_ref.is_none() {
             let replacement = self
                 .tabs
                 .iter()
@@ -419,7 +419,7 @@ impl RiftApp {
                 .flat_map(|b| &b.panes)
                 .find(|p| {
                     !p.choose_server
-                        && p.ssh_socket.is_none()
+                        && p.ssh_session.is_none()
                         && p.profile.as_ref().is_some_and(matches)
                         && endpoint.is_some()
                         && p.fs.copy_endpoint() == endpoint
@@ -439,13 +439,13 @@ impl RiftApp {
         // A broken SFTP subsystem can be replaced on the same live
         // master. Prefer that exact session over another login to this host.
         let original = edit
-            .socket
+            .login_ref
             .as_ref()
-            .filter(|s| ssh::socket_online(&self.tabs, s));
-        let Some(socket) = original.cloned().or_else(|| {
+            .filter(|s| ssh::session_online(&self.tabs, s));
+        let Some(login_ref) = original.cloned().or_else(|| {
             self.tabs.iter().find_map(|t| {
                 ssh::file_profile(t).filter(matches)?;
-                t.ssh_socket().map(PathBuf::from)
+                t.ssh_session().cloned()
             })
         }) else {
             edit.set_phase(
@@ -456,18 +456,10 @@ impl RiftApp {
         };
         edit.set_phase(Phase::Connecting, cx);
         cx.spawn(async move |this, cx| {
-            let master = socket.clone();
+            let master = login_ref.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    rift_protocols::open_storage(
-                        &profile,
-                        &SessionAuth {
-                            ssh_control: Some(master),
-                            ..Default::default()
-                        },
-                    )
-                })
+                .spawn(async move { rift_protocols::open_sftp(&profile, &master) })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 let Some(edit) = app.file_ui.edits.rows.get_mut(&id) else {
@@ -475,15 +467,15 @@ impl RiftApp {
                 };
                 match result {
                     Ok(fs)
-                        if ssh::socket_online(&app.tabs, &socket)
-                            && (edit.socket.as_ref() == Some(&socket)
+                        if ssh::session_online(&app.tabs, &login_ref)
+                            && (edit.login_ref.as_ref() == Some(&login_ref)
                                 || endpoint.is_some() && fs.copy_endpoint() == endpoint) =>
                     {
                         let retired = edit.fs.replace(Arc::from(fs));
                         cx.background_executor()
                             .spawn(async move { drop(retired) })
                             .detach();
-                        edit.socket = Some(socket);
+                        edit.login_ref = Some(login_ref);
                         edit.cancel = Arc::new(AtomicBool::new(false));
                         edit.set_phase(Phase::Settling, cx);
                     }

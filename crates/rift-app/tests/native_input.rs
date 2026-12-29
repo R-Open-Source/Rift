@@ -1,6 +1,4 @@
 #[cfg(unix)]
-mod common;
-#[cfg(unix)]
 #[expect(
     dead_code,
     reason = "this SSH test uses the fixture key, not its password"
@@ -766,7 +764,6 @@ fn ssh_system_icon_is_learned_once_per_login_and_cached_for_the_library(cx: &mut
             cx,
         );
         app.set_ssh_options(rift_desktop::SshOptions {
-            helper: Some(common::binary()),
             isolated_hosts: Some(svc.base.join("pretrusted")),
         });
         window.focus(&app.focus_handle(cx), cx);
@@ -826,8 +823,8 @@ fn ssh_system_icon_is_learned_once_per_login_and_cached_for_the_library(cx: &mut
         }
     }
     view.read_with(cx, |app, _| {
-        let a = app.tabs()[0].ssh_socket().unwrap();
-        let b = app.tabs()[1].ssh_socket().unwrap();
+        let a = app.tabs()[0].ssh_session().unwrap();
+        let b = app.tabs()[1].ssh_session().unwrap();
         assert_ne!(a, b);
     });
     assert_eq!(
@@ -945,7 +942,6 @@ fn ssh_receives_the_edited_command_only_on_enter(cx: &mut TestAppContext) {
     cx.simulate_resize(size(px(870.), px(540.)));
     view.update_in(cx, |app, window, cx| {
         app.set_ssh_options(rift_desktop::SshOptions {
-            helper: Some(common::binary()),
             isolated_hosts: Some(svc.base.join("pretrusted")),
         });
         app.open_profile_async(profile, cx);
@@ -953,7 +949,7 @@ fn ssh_receives_the_edited_command_only_on_enter(cx: &mut TestAppContext) {
     });
     let deadline = Instant::now() + Duration::from_secs(10);
     while !view.read_with(cx, |a, _| {
-        a.active_tab().is_some_and(|t| t.ssh_socket().is_some())
+        a.active_tab().is_some_and(|t| t.ssh_session().is_some())
     }) {
         cx.executor().advance_clock(Duration::from_millis(100));
         cx.run_until_parked();

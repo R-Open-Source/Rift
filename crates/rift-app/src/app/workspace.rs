@@ -1995,12 +1995,10 @@ impl RiftApp {
         } else if tab.protocol() == ProtocolKind::Ssh {
             if let Some(warning) = self.file_ui.ssh_warning.get(&tab.id) {
                 warning.clone()
-            } else if tab.ssh_socket().is_some() {
+            } else if tab.ssh_session().is_some() {
                 "SSH 已连接".into()
-            } else if cfg!(unix) {
-                "SSH 正在连接…".into()
             } else {
-                "SSH".into()
+                "SSH 正在连接…".into()
             }
         } else {
             shell.to_string()

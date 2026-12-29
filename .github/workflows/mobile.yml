@@ -7,7 +7,11 @@ permissions:
 
 jobs:
   ios:
-    name: iOS · device and simulator
+    strategy:
+      fail-fast: false
+      matrix:
+        edition: [offline, online]
+    name: iOS · ${{ matrix.edition }} · device and simulator
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
@@ -22,12 +26,12 @@ jobs:
           python-version: '3.12'
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ios
+          key: ios-${{ matrix.edition }}
           cache-on-failure: true
       - name: Build Swift bindings and both Rust libraries
         run: |
           xcodebuild -version
-          tools/mobile.sh ios
+          tools/mobile.sh ios "${{ matrix.edition }}"
       - name: Build the device app without a signing identity
         run: |
           set -euo pipefail
@@ -63,7 +67,7 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: success()
         with:
-          name: rift-ios-simulator
+          name: rift-ios-simulator-${{ matrix.edition }}
           path: |
             ${{ runner.temp }}/Rift-Simulator.zip
             ${{ runner.temp }}/ios-proof/
@@ -71,7 +75,7 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: failure()
         with:
-          name: ios-test-result
+          name: ios-test-result-${{ matrix.edition }}
           path: |
             ${{ runner.temp }}/Rift.xcresult
             ${{ runner.temp }}/ios-proof/
@@ -79,7 +83,11 @@ jobs:
           retention-days: 2
 
   android:
-    name: Android · ARM64
+    strategy:
+      fail-fast: false
+      matrix:
+        edition: [offline, online]
+    name: Android · ${{ matrix.edition }} · ARM64
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -91,7 +99,7 @@ jobs:
           targets: aarch64-linux-android
       - uses: Swatinem/rust-cache@v2
         with:
-          key: android
+          key: android-${{ matrix.edition }}
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
@@ -111,10 +119,11 @@ jobs:
             test -x "$manager"
             "$manager" --sdk_root="$ANDROID_HOME" "platforms;android-35" "build-tools;35.0.0" "ndk;29.0.14206865"
           fi
-          tools/mobile.sh android
+          tools/mobile.sh android "${{ matrix.edition }}"
           gradle --no-daemon -p apps/android :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease
           apk=apps/android/app/build/outputs/apk/debug/app-debug.apk
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$apk"
           unzip -l "$apk" | grep -F 'lib/arm64-v8a/librift_mobile.so'
           release=apps/android/app/build/outputs/apk/release/app-release-unsigned.apk
           "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$release"
+          test "$(unzip -p "$release" assets/rift-edition)" = "${{ matrix.edition }}"

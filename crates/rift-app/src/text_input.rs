@@ -69,6 +69,7 @@ impl FocusedTarget {
             self,
             Self::AuthSecret
                 | Self::PairCode
+                | Self::ReignCode
                 | Self::AuthToken
                 | Self::ProfilePassword
                 | Self::ProfileAccessId

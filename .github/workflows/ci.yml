@@ -62,11 +62,24 @@ jobs:
             fi
           done
 
+      - name: Validate both editions and installer boundaries
+        run: |
+          python3 -B -m unittest tools.test_bundle tools.test_windows_installer
+          for crate in rift-app rift-mobile; do
+            deps="$(cargo tree --locked -e normal,build --no-default-features -p "$crate")"
+            if grep -E '(reign-|rift-account|route-sdk)' <<<"$deps"; then exit 1; fi
+            cargo tree --locked -e normal,build --features online -p "$crate" | grep 'reign-client'
+          done
+
       - name: Run Clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        run: |
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked -p rift-app -p rift-mobile --features online --all-targets -- -D warnings
 
       - name: Run workspace tests
-        run: cargo test --locked --workspace
+        run: |
+          cargo test --locked --workspace
+          cargo test --locked -p rift-app -p rift-mobile -p rift-desktop --features online --lib
 
   windows:
     name: Check Windows application
@@ -80,6 +93,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --locked -p rift-app --bin rift
+      - run: cargo check --locked -p rift-app --bin rift --features online
       - name: Check Windows hardware summary
         shell: powershell
         timeout-minutes: 2

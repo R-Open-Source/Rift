@@ -2,7 +2,9 @@
 
 - 用户已指定 Rift 新版本默认通过 GitHub 交付。除非用户另有说明，完成验证后将本次改动推送到 GitHub，发布对应版本的预发布版，无需逐个版本再次询问。保护用户未交付的改动，发布后核对公开附件和应用内更新。
 - 按用户要求，每次交付包含改动的新版 Rift 时都递增版本号。以根目录 `Cargo.toml` 的 `workspace.package.version` 为准，同步 `Cargo.lock`。一次交付中的重试、测试和多平台构建沿用同一版本。
-- Windows x64 同时发布中文安装向导 `Rift-Setup-<版本号>-x64.exe` 和供应用内更新、免安装使用的 ZIP。安装向导以同版 ZIP 为源，发布前在 Windows 构建机验证安装、覆盖安装和卸载。
+- 发布构建同时生成 Offline 和 Online。两版都必须能免登录使用，Offline 不链接 Reign。各自检查对应的更新包。macOS 两种架构各附两份 DMG，验证签名、挂载和覆盖安装。
+- Reign 受管服务遵循系列 ROUTE-EXCEPTION 并附带运行库许可和第三方声明。只用本机钥匙串中的 Rift 专用密钥签发 `.reign` 和目录，仓库仅保存公钥。CI 用临时身份做验证，发布密钥不得上传或重新初始化。
+- Windows x64 同时发布中文安装向导 `Rift-Setup-<版本号>-x64.exe` 、`Rift-Offline-Setup-<版本号>-x64.exe` 和对应的两个 ZIP。安装向导以同版 ZIP 为源，发布前在 Windows 构建机验证安装、覆盖安装和卸载。
 - 核对设置页、`rift --version`、`rift-server --version`、macOS 应用信息和各平台更新清单。发 GitHub Release 时确认标签、版本号、发布类型和实际附件一致。报告时区分本地更新、代码推送与公开发布。
 
 # 临时工作区与构建产物

@@ -25,6 +25,10 @@ pub const STORE_NAME: &str = if cfg!(target_os = "macos") {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct LoginKey(String);
 impl LoginKey {
+    #[cfg(feature = "online")]
+    pub fn reign(slot: &str) -> Self {
+        Self(format!("rift-reign-v1-{slot}"))
+    }
     pub fn paired_device() -> Self {
         Self("rift-server-device-v1".into())
     }

@@ -1,7 +1,5 @@
 """Create a per-user Windows installer from Rift's verified portable update."""
 import argparse
-import hashlib
-import json
 import os
 from pathlib import Path
 import re
@@ -15,13 +13,16 @@ import zipfile
 from tools import bundle
 
 
-def unpack(archive, payload):
+def filename(edition):
+    names = {"online": "rift-windows-x86_64.zip", "offline": "rift-offline-windows-x86_64.zip"}
+    return names[edition]
+
+
+def unpack(archive, payload, edition="online"):
     """Only the four updater files can enter the payload from the archive."""
-    meta = json.loads(archive.with_suffix(".json").read_bytes())
-    if (meta["asset"] != archive.name or archive.name != "rift-windows-x86_64.zip"
-            or meta["version"] != bundle.VERSION or meta["size"] != archive.stat().st_size
-            or meta["sha256"] != hashlib.sha256(archive.read_bytes()).hexdigest()):
-        raise ValueError("Windows 更新包与清单不一致")
+    if archive.name != filename(edition):
+        raise ValueError("Windows 发行版本不一致")
+    bundle.verify_archive(archive)
     files = ["rift.exe", *("Licenses/" + name for name in bundle.LICENSES)]
     with zipfile.ZipFile(archive) as z:
         if sorted(z.namelist()) != sorted(files):
@@ -54,25 +55,27 @@ def compiler():
     raise RuntimeError("请安装 Inno Setup 6.5 或更新版本")
 
 
-def compile_setup(archive):
+def compile_setup(archive, edition="online"):
     if not re.fullmatch(r"\d+\.\d+\.\d+", bundle.VERSION):
         raise ValueError("Windows 安装包需要三段式版本号")
-    output = archive.parent / f"Rift-Setup-{bundle.VERSION}-x64.exe"
+    product = "Rift-Offline" if edition == "offline" else "Rift"
+    output = archive.parent / f"{product}-Setup-{bundle.VERSION}-x64.exe"
     with tempfile.TemporaryDirectory(dir=archive.parent) as temp:
         stage = Path(temp)
-        unpack(archive, stage)
-        bundle.verify_version(stage)
+        unpack(archive, stage, edition)
+        bundle.verify_version(stage, edition)
         shutil.copyfile(bundle.ROOT / "vendor/inno-setup/ChineseSimplified.isl", stage / "ChineseSimplified.isl")
         shutil.copyfile(bundle.ROOT / "LICENSE", stage / "LICENSE.txt")
         shutil.copyfile(bundle.ROOT / "crates/rift-app/icons/rift.ico", stage / "rift.ico")
         subprocess.run([compiler(), "/Q", f"/DRiftVersion={bundle.VERSION}",
+                        f"/DSetupName={output.stem}", f"/DRiftEdition={edition.title()}",
                         f"/DPayload={stage}", f"/O{stage}", str(bundle.ROOT / "tools/windows.iss")],
                        check=True, timeout=240)
         (stage / output.name).replace(output)
     return output
 
 
-def smoke_test(setup, archive):
+def smoke_test(setup, archive, edition):
     """Exercise real installation and removal on a fresh, disposable GitHub runner."""
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         raise RuntimeError("安装和卸载测试仅在 GitHub 托管的临时 Windows 构建机中运行")
@@ -99,7 +102,7 @@ def smoke_test(setup, archive):
             tasks = ["/TASKS=desktopicon"] if add_desktop else []
             subprocess.run([str(setup), *flags, "/NOCLOSEAPPLICATIONS", f"/DIR={dest}", *tasks],
                            check=True, timeout=120)
-            bundle.verify_version(dest)
+            bundle.verify_version(dest, edition)
             with zipfile.ZipFile(archive) as z:
                 for name in z.namelist():
                     if (dest / name).read_bytes() != z.read(name):
@@ -126,12 +129,14 @@ def smoke_test(setup, archive):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--smoke-test", action="store_true", help="在 GitHub 托管的 Windows 构建机上执行安装回归测试")
+    parser.add_argument("--edition", choices=bundle.EDITIONS)
     args = parser.parse_args()
     if sys.platform != "win32":
         parser.error("请在 Windows x64 构建机上运行")
     target = bundle.ROOT / os.environ.get("CARGO_TARGET_DIR", "target")
-    package = target / "release/updates/rift-windows-x86_64.zip"
-    installer = compile_setup(package)
-    if args.smoke_test:
-        smoke_test(installer, package)
-    print(installer)
+    for edition in (args.edition,) if args.edition else bundle.EDITIONS:
+        package = target / "release/updates" / filename(edition)
+        installer = compile_setup(package, edition)
+        if args.smoke_test:
+            smoke_test(installer, package, edition)
+        print(installer)

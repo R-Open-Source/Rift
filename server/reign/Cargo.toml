@@ -1,0 +1,30 @@
+[package]
+name = "rift-reign-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+rift-account.workspace = true
+reign-service.workspace = true
+tokio = { workspace = true, features = ["macros", "sync"] }
+zeroize.workspace = true
+
+[dev-dependencies]
+reign-package.workspace = true
+tempfile = "3"
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+ring = "0.17"
+security-framework = "3"

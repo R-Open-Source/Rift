@@ -7,7 +7,7 @@ use ring::{
 use serde::{Serialize, de::DeserializeOwned};
 use zeroize::Zeroizing;
 
-pub(crate) fn random_key() -> Result<[u8; 32]> {
+pub fn random_key() -> Result<[u8; 32]> {
     let mut bytes = [0; 32];
     SystemRandom::new()
         .fill(&mut bytes)
@@ -21,7 +21,7 @@ fn cipher(key: &[u8; 32]) -> Result<aead::LessSafeKey> {
     Ok(aead::LessSafeKey::new(key))
 }
 
-pub(crate) fn seal(key: &[u8; 32], context: &str, value: &impl Serialize) -> Result<String> {
+pub fn seal(key: &[u8; 32], context: &str, value: &impl Serialize) -> Result<String> {
     let mut bytes = Zeroizing::new(serde_json::to_vec(value)?);
     let mut nonce = [0; aead::NONCE_LEN];
     SystemRandom::new()
@@ -40,11 +40,7 @@ pub(crate) fn seal(key: &[u8; 32], context: &str, value: &impl Serialize) -> Res
     Ok(B64.encode(envelope))
 }
 
-pub(crate) fn open<T: DeserializeOwned>(
-    key: &[u8; 32],
-    context: &str,
-    envelope: &str,
-) -> Result<T> {
+pub fn open<T: DeserializeOwned>(key: &[u8; 32], context: &str, envelope: &str) -> Result<T> {
     let mut bytes = Zeroizing::new(
         B64.decode(envelope)
             .map_err(|_| anyhow!("无法解析加密数据"))?,

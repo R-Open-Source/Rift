@@ -2,12 +2,18 @@
 
 安卓和 iOS 使用相同的 Rust SSH 客户端和 VT 终端。连接直接从手机发起，只需能访问目标 SSH 服务。手机无需安装命令行客户端，无需运行桌面版或 RiftServer。
 
+## 可选的 Reign 账号
+
+两种发行版本都可以从手机独立连接 SSH。Offline 不链接 Reign。Online 的主机页右上角有账号图标，打开后才能授权、配对和手动同步。设备码登录时核对浏览器里的账号和授权码。若没有本机入口，请设置本机可用的 HTTPS 入口，详见 [Reign 部署与权限](reign.md)。
+
+「取回连接」只取回新地址。「合并连接」经确认后双向添加 SSH 名称、主机、端口和用户名。已有记录和本地凭据不会被覆盖。首次使用取回的连接仍要验证主机指纹并提供认证。密码、密钥、验证码和终端内容都不参与同步。退出后本机连接会保留。
+
 ## 连接与输入
 
 1. 填入主机地址、端口与用户名。也可粘贴 `demo@host.example:2222`。登录密码和私钥按需提供，选择加密私钥后，连接时会另行询问私钥口令。
 2. 首次连接时，将公钥指纹和从管理员处获得的指纹核对。只有指纹一致时才选择「信任并连接」。已知主机的密钥变化会中断登录。
 3. 轻触终端调出键盘，滑动查看历史。快捷栏支持 Esc、Tab、方向键、粘贴和单次 Ctrl 组合。例如轻触 Ctrl 再输入 c 可发送中断。右上角菜单可复制当前屏幕、重新连接或断开。
-4. 返回主机列表会断开当前会话。从已保存主机可以重连、编辑或删除连接。移动端首版只提供单会话 SSH 直连。桌面端的 SFTP、端口转发、跳板机、共享会话和同步暂未在手机界面开放。后台网络连接可能被系统暂停。
+4. 返回主机列表会断开当前会话。从已保存主机可以重连、编辑或删除连接。移动端首版只提供单会话 SSH 直连。桌面端的 SFTP、端口转发、跳板机和共享会话暂未在手机界面开放。后台网络连接可能被系统暂停。
 
 ## 本机存储
 
@@ -25,7 +31,7 @@
 
 ```sh
 rustup target add aarch64-linux-android
-tools/mobile.sh android
+tools/mobile.sh android offline  # 或 online
 gradle -p apps/android :app:testDebugUnitTest :app:assembleDebug
 ```
 
@@ -35,7 +41,7 @@ gradle -p apps/android :app:testDebugUnitTest :app:assembleDebug
 
 公开安装包为 `Rift-<版本>-android-arm64.apk`。发布证书的 SHA-256 指纹见 [release-cert.sha256](../apps/android/release-cert.sha256)。这与 APK 文件的 SHA-256 不同。Android 通过签名识别同一个应用，升级时要沿用同一份签名。
 
-发布 Mac 使用本地的 `RiftAndroidSigner` 和登录钥匙串，CI 测试开发包并检查未签名发行包的对齐。私钥和口令均不上传。发布者先运行 `tools/mobile.sh android` 和 `gradle -p apps/android :app:testDebugUnitTest :app:assembleRelease`，再运行 `tools/package-android.sh`。脚本会在签名前检查对齐，签名后验证 APK 和发布证书，把安装包写入 `target/release/updates`。首次生成签名的工具源码为 [sign-android.swift](../tools/sign-android.swift)，已有发行密钥时不可重新初始化。
+发布 Mac 使用本地的 `RiftAndroidSigner` 和登录钥匙串，CI 测试开发包并检查未签名发行包的对齐。私钥和口令均不上传。发布者先运行 `tools/mobile.sh android` 和 `gradle -p apps/android :app:testDebugUnitTest :app:assembleRelease`，再运行 `tools/package-android.sh offline` 或 `tools/package-android.sh online`。每一版都需先运行对应的 `tools/mobile.sh android offline` 或 `tools/mobile.sh android online` 并重新执行 Gradle。脚本会在签名前检查对齐，签名后验证 APK 和发布证书，把安装包写入 `target/release/updates`。首次生成签名的工具源码为 [sign-android.swift](../tools/sign-android.swift)，已有发行密钥时不可重新初始化。
 
 ### iOS
 
@@ -43,7 +49,7 @@ gradle -p apps/android :app:testDebugUnitTest :app:assembleDebug
 
 ```sh
 rustup target add aarch64-apple-ios aarch64-apple-ios-sim
-tools/mobile.sh ios
+tools/mobile.sh ios offline  # 或 online
 open apps/ios/Rift.xcodeproj
 ```
 

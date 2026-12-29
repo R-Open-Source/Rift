@@ -5,6 +5,7 @@ use gpui::{
     Anchor, ClickEvent, FontWeight, MouseDownEvent, Pixels, Point, ScrollHandle, anchored, point,
     prelude::FluentBuilder,
 };
+mod caption;
 pub(super) mod glass;
 mod groups;
 mod hardware;
@@ -24,6 +25,7 @@ pub(super) const TERMINAL_PAD_Y: f32 = 12.;
 #[derive(Default)]
 pub(super) struct Workspace {
     pub(super) unified_titlebar: bool,
+    pub(super) windows_caption: bool,
     viewport: Option<(gpui::Size<Pixels>, Arc<gpui::TextSystem>)>,
     pub(super) motion: motion::Motion,
     blurred: Option<bool>,
@@ -468,7 +470,7 @@ impl RiftApp {
             }
             (_, Some(TabKind::LocalTerminal { .. })) => FocusedTarget::TerminalViewport,
             (_, Some(TabKind::NewSession { .. })) => FocusedTarget::SessionSearch,
-            (_, None) if self.showing_devices() => FocusedTarget::None,
+            (_, None) if self.showing_devices() || self.showing_reign() => FocusedTarget::None,
             (_, None) => FocusedTarget::ConnectionSearch,
             _ => FocusedTarget::None,
         };
@@ -1002,9 +1004,17 @@ impl RiftApp {
                     .items_center()
                     .when(traffic_lights, |s| s.pl(px(76.)))
                     .child(self.navigation_controls(traffic_lights || sidebar_width < 212., p, cx))
-                    .child(div().h_full().flex_1().when(traffic_lights, |s| {
-                        s.on_mouse_down(MouseButton::Left, drag_titlebar)
-                    })),
+                    .child(
+                        div()
+                            .h_full()
+                            .flex_1()
+                            .when(self.ui.windows_caption, |s| {
+                                s.window_control_area(gpui::WindowControlArea::Drag)
+                            })
+                            .when(traffic_lights, |s| {
+                                s.on_mouse_down(MouseButton::Left, drag_titlebar)
+                            }),
+                    ),
             )
             .child(
                 div()
@@ -1303,6 +1313,9 @@ impl RiftApp {
         let compact = window.viewport_size().width < px(850.);
         let viewport = f32::from(window.viewport_size().width);
         let native_strip = self.ui.unified_titlebar && !window.is_fullscreen();
+        let windows = self.ui.windows_caption && !window.is_fullscreen();
+        let viewport = viewport - if windows { caption::WIDTH } else { 0. };
+        let compact = compact || viewport < 850.;
         let inset = if native_strip && horizontal { 84. } else { 8. };
         // Keep even a long active label's close button reachable next to
         // the native traffic lights and the non-scrolling toolbar controls.
@@ -1328,7 +1341,7 @@ impl RiftApp {
             .items_center()
             .gap(px(4.))
             .pl(px(inset))
-            .pr(px(10.))
+            .pr(px(if windows { 0. } else { 10. }))
             .bg(
                 if self.settings.settings().window_material == WindowMaterial::FrostedChrome {
                     self.chrome_tint(p)
@@ -1439,6 +1452,9 @@ impl RiftApp {
                         .when(native_strip, |s| {
                             s.on_mouse_down(MouseButton::Left, drag_titlebar)
                         })
+                        .when(windows, |s| {
+                            s.window_control_area(gpui::WindowControlArea::Drag)
+                        })
                         .child(glyph.draw(15., p.text_muted))
                         .child(div().min_w(px(0.)).truncate().child(context)),
                 )
@@ -1446,7 +1462,10 @@ impl RiftApp {
             .child(
                 div()
                     .debug_selector(|| "titlebar-drag-area".into())
-                    .min_w(px(if native_strip { 24. } else { 0. }))
+                    .when(windows, |s| {
+                        s.window_control_area(gpui::WindowControlArea::Drag)
+                    })
+                    .min_w(px(if native_strip || windows { 24. } else { 0. }))
                     .flex_1()
                     .h_full()
                     .when(native_strip, |s| {
@@ -1515,6 +1534,9 @@ impl RiftApp {
         }
         strip
             .relative()
+            .when(windows, |s| {
+                s.child(caption::controls(p, window.is_maximized()))
+            })
             .when(native_strip, |s| {
                 s.child(
                     div()

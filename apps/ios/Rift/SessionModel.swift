@@ -107,6 +107,24 @@ final class SessionModel: ObservableObject {
             hosts = list
         } catch { self.error = "设备钥匙串不可用，连接未保存" }
     }
+    #if RIFT_ONLINE
+    func importAddresses(_ addresses: [Address]) throws -> Int {
+        guard canStore else { throw CocoaError(.fileWriteNoPermission) }
+        var seen = Set(hosts.map(\.id))
+        let added = addresses.compactMap { address -> Host? in
+            let host = Host(host: address.host, user: address.user, port: String(address.port), label: address.label)
+            guard !host.user.isEmpty, !host.host.isEmpty, seen.insert(host.id).inserted else { return nil }
+            return host
+        }
+        if !added.isEmpty {
+            let next = hosts + added
+            try HostVault.save(next)
+            hosts = next
+            if draft == Host() { editing = false }
+        }
+        return added.count
+    }
+    #endif
     func remove(_ host: Host) {
         persist(hosts.filter { $0.id != host.id })
         if hosts.isEmpty { draft = Host(); editing = true }

@@ -1,6 +1,6 @@
 //! User-controlled pairing, sharing and profile sync. The local IPC access
 //! switch is independent. All network and system vault I/O stays off GPUI.
-mod view;
+pub(super) mod view;
 use super::*;
 use rift_desktop::LoginKey;
 use rift_link::{
@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 use tokio::runtime::Runtime;
 use zeroize::{Zeroize, Zeroizing};
 
-fn network() -> Result<&'static Runtime, String> {
+pub(super) fn network() -> Result<&'static Runtime, String> {
     static RUNTIME: OnceLock<std::io::Result<Runtime>> = OnceLock::new();
     RUNTIME
         .get_or_init(|| {
@@ -301,6 +301,10 @@ impl RiftApp {
     }
 
     fn sync_devices(&mut self, choice: Option<Prefer>, cx: &mut Context<Self>) {
+        #[cfg(feature = "online")]
+        if self.reign.library_busy() {
+            return;
+        }
         if self.devices.busy || self.show_new_profile_modal {
             return;
         }
@@ -358,6 +362,11 @@ impl RiftApp {
 
     fn toggle_sync(&mut self, cx: &mut Context<Self>) {
         let yes = !self.settings.settings().sync_connections;
+        #[cfg(feature = "online")]
+        if yes && self.reign.library_busy() {
+            self.device_note("请先完成 Reign 同步操作", true, cx);
+            return;
+        }
         self.settings.settings_mut().sync_connections = yes;
         self.persist_settings();
         if yes {

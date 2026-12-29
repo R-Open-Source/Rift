@@ -8,6 +8,9 @@ val version = rootProject.file("../../Cargo.toml").readLines()
     .first { it.startsWith("version = ") }.substringAfter('"').substringBefore('"')
 val (major, minor, patch) = version.split(".").map(String::toInt)
 
+val edition = file("../../generated/android/assets/rift-edition").readText().trim()
+check(edition in listOf("online", "offline")) { "Run tools/mobile.sh android offline|online" }
+
 android {
     namespace = "org.ropensource.rift"
     compileSdk = 35
@@ -34,6 +37,8 @@ android {
     buildFeatures { compose = true }
     sourceSets.getByName("main") {
         java.srcDir("../../generated/android")
+        java.srcDir("src/$edition/java")
+        assets.srcDir("../../generated/android/assets")
         jniLibs.srcDir("../../generated/android/jniLibs")
         res.srcDir("../../generated/android/res")
     }

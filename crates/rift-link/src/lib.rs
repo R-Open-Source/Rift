@@ -1,7 +1,7 @@
 //! Rift's private device group. The directory only receives sealed payloads.
 //! No OS shell, filesystem operations or desktop-specific IPC in this crate.
 mod addresses;
-mod crypto;
+use rift_library::crypto;
 mod pairing;
 pub mod protocol;
 

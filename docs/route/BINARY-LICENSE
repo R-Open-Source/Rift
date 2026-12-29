@@ -1,0 +1,49 @@
+Route Runtime Binary License 1.0
+Copyright (c) 2026 AyasukaRan. All rights reserved except as stated here.
+
+1. Scope
+
+This license applies only to the official precompiled Route Runtime
+libraries issued by AyasukaRan through R Open Source. The SDK headers,
+bindings, scripts and examples are covered by AGPL-3.0-only with the
+additional permission in ROUTE-EXCEPTION. This license does not govern
+the independent third-party components listed in THIRD-PARTY-NOTICES.
+
+2. Permission
+
+You may download, install and run the Runtime for development, testing,
+private use and hosting, including commercial use. You may copy and
+redistribute unmodified Runtime binaries as part of the official SDK or
+as an identified, unmodified build dependency. You may link the Runtime
+into applications and distribute the resulting binaries when the
+application code that uses the SDK is licensed under GNU AGPL version 3
+with permission to link this Runtime. You may charge for those copies or
+services. This permission is worldwide, royalty-free and non-exclusive.
+
+Ordinary linking, relocation, dead code removal, symbol stripping, code
+signing, compression and packaging are permitted. They do not constitute
+modification of the Runtime for these purposes.
+
+3. Redistribution
+
+Keep this notice and this license, identify the Runtime version, and
+include the applicable third-party notices in your distribution or its
+accompanying documentation. Pass on the same permissions for the Runtime
+without extra restrictions. Do not misrepresent its origin or claim
+endorsement. Each recipient receives these permissions directly from
+the copyright holder subject to these terms.
+
+4. Limits
+
+No implementation source code, rights to modify the Runtime itself,
+or trademark rights are granted under this license. This license does
+not limit rights granted under other licenses or applicable law. The
+terms apply only to the Runtime, not to the AGPL-covered code or to
+independent works. Rights not granted here remain reserved.
+
+5. Disclaimer
+
+The Runtime is provided as is, without warranty of any kind, including
+merchantability, fitness for a particular purpose or noninfringement.
+To the maximum extent permitted by law, the copyright holder is not
+liable for damages arising from use or distribution of the Runtime.

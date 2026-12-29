@@ -6,6 +6,21 @@ final class LoginTests: XCTestCase {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launch()
+        XCTAssertTrue(app.textFields["host.address"].waitForExistence(timeout: 15))
+        #if RIFT_ONLINE
+        let account = app.buttons["reign.open"]
+        XCTAssertTrue(account.exists)
+        account.tap()
+        XCTAssertTrue(app.buttons["reign.login"].waitForExistence(timeout: 10))
+        let accountProof = XCTAttachment(screenshot: app.screenshot())
+        accountProof.name = "Rift-iOS-Reign"
+        accountProof.lifetime = .keepAlways
+        add(accountProof)
+        app.buttons["reign.done"].tap()
+        XCTAssertTrue(app.buttons["reign.login"].waitForNonExistence(timeout: 5))
+        #else
+        XCTAssertFalse(app.buttons["reign.open"].exists)
+        #endif
         func fill(_ element: XCUIElement, _ value: String) {
             XCTAssertTrue(element.waitForExistence(timeout: 15))
             element.tap()

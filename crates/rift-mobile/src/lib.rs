@@ -1,7 +1,14 @@
 //! A single SSH login and terminal emulator for Kotlin and Swift.
 //! The platform supplies credentials and owns its protected application directory.
 //! No PTY, external executable, relay, or desktop service is required.
+#[cfg(feature = "online")]
+mod account;
 mod render;
+
+#[uniffi::export]
+pub fn online_edition() -> bool {
+    cfg!(feature = "online")
+}
 
 use rift_core::{ConnectionConfig, ShellSession, SshConfig, TerminalSize};
 use rift_ssh::{Challenge, Connection, Interaction, KnownHosts, Login, SecretKind, Terminal};

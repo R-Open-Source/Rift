@@ -9,7 +9,7 @@ jobs:
   package:
     name: Rift (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 70
+    timeout-minutes: 95
     strategy:
       fail-fast: false
       matrix:
@@ -30,36 +30,19 @@ jobs:
           python-version: '3.12'
       - name: Select stable Rust
         run: rustup update stable --no-self-update
-      - name: Build the standalone application and its update manifest
-        run: python tools/bundle.py --release --update-asset
-      - name: Verify the native Mac architecture
+      - name: Test package isolation and build both update archives
+        run: |
+          python -B -m unittest tools.test_bundle
+          python -B tools/bundle.py --release --update-asset --edition both
+      - name: Create and verify both Finder installers
         if: runner.os == 'macOS'
         shell: bash
         run: |
           expected=arm64
           if [[ "${{ matrix.runner }}" == *-intel ]]; then expected=x86_64; fi
           test "$(lipo -archs target/release/rift)" = "$expected"
-      - name: Verify the update archive
-        shell: bash
-        run: |
-          python - <<'PY'
-          from pathlib import Path
-          import hashlib, json, plistlib, tomllib, zipfile
-          version = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["version"]
-          root = Path("target/release/updates")
-          archive, = root.glob("rift-*.zip")
-          meta = json.loads(archive.with_suffix(".json").read_bytes())
-          if (meta["version"] != version or meta["asset"] != archive.name or meta["size"] != archive.stat().st_size
-                  or meta["sha256"] != hashlib.sha256(archive.read_bytes()).hexdigest()):
-              raise SystemExit("The update manifest does not match the package")
-          with zipfile.ZipFile(archive) as contents:
-              if contents.testzip() is not None:
-                  raise SystemExit("Damaged update archive")
-              if archive.name.startswith("rift-macos-"):
-                  info = plistlib.loads(contents.read("Rift.app/Contents/Info.plist"))
-                  if info["CFBundleShortVersionString"] != version or info["CFBundleVersion"] != version:
-                      raise SystemExit("The macOS package has a stale version")
-          PY
+          python -m pip install --require-hashes -r tools/dmg-requirements.txt
+          python -B -m tools.macos_dmg
       - name: Build and test the per-user Windows installer
         if: runner.os == 'Windows'
         run: |

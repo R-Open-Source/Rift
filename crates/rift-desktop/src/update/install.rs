@@ -147,7 +147,9 @@ impl Updater {
             .tempdir_in(location.parent())
             .map_err(|_| "无法创建临时更新目录，请检查权限和空间")?;
         let input: Box<dyn Read> = match update.source {
-            Source::Github { id, .. } => Box::new(github::download(id, &update.version)?),
+            Source::Github { id, .. } => {
+                Box::new(github::download(id, &update.version, update.size())?)
+            }
             #[cfg(target_os = "macos")]
             Source::Local { build } => Box::new(
                 File::open(location.local_archive(build)?).map_err(|_| "无法读取本地更新包")?,
@@ -343,8 +345,8 @@ mod tests {
             fs::copy(source, dir.join("rift")).unwrap();
             let mut command = Command::new("python3");
             command.current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
-                .args(["-B", "-c", "import sys; from tools.bundle import package_mac, Path; package_mac(Path(sys.argv[1]),stage_update=len(sys.argv)>2)"])
-                .arg(&dir);
+                .args(["-B", "-c", "import sys; from tools.bundle import package_mac, Path; package_mac(Path(sys.argv[1]),edition=sys.argv[2],stage_update=len(sys.argv)>3)"])
+                .arg(&dir).arg(crate::update::EDITION);
             if stage {
                 command.arg("stage");
             }

@@ -54,6 +54,7 @@ internal class TerminalView(context: Context, private val model: SessionModel) :
             invalidate()
         }
     init {
+        defaultFocusHighlightEnabled = false
         isFocusable = true
         isFocusableInTouchMode = true
         importantForAutofill = IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS

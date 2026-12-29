@@ -35,7 +35,7 @@ gradle -p apps/android :app:testDebugUnitTest :app:assembleDebug
 
 公开安装包为 `Rift-<版本>-android-arm64.apk`。发布证书的 SHA-256 指纹见 [release-cert.sha256](../apps/android/release-cert.sha256)。这与 APK 文件的 SHA-256 不同。Android 通过签名识别同一个应用，升级时要沿用同一份签名。
 
-发布 Mac 使用本地的 `RiftAndroidSigner` 和登录钥匙串，CI 只编译、测试和验证开发包。私钥和口令均不上传。发布者先运行 `tools/mobile.sh android` 和 `gradle -p apps/android :app:testDebugUnitTest :app:assembleRelease`，再运行 `tools/package-android.sh`。脚本会在签名前检查对齐，签名后验证 APK 和发布证书，把安装包写入 `target/release/updates`。首次生成签名的工具源码为 [sign-android.swift](../tools/sign-android.swift)，已有发行密钥时不可重新初始化。
+发布 Mac 使用本地的 `RiftAndroidSigner` 和登录钥匙串，CI 测试开发包并检查未签名发行包的对齐。私钥和口令均不上传。发布者先运行 `tools/mobile.sh android` 和 `gradle -p apps/android :app:testDebugUnitTest :app:assembleRelease`，再运行 `tools/package-android.sh`。脚本会在签名前检查对齐，签名后验证 APK 和发布证书，把安装包写入 `target/release/updates`。首次生成签名的工具源码为 [sign-android.swift](../tools/sign-android.swift)，已有发行密钥时不可重新初始化。
 
 ### iOS
 

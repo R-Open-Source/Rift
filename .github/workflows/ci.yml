@@ -81,6 +81,10 @@ jobs:
           cargo test --locked --workspace
           cargo test --locked -p rift-app -p rift-mobile -p rift-desktop --features online --lib
 
+      - name: Check rendered title bar and optional account page
+        if: runner.os == 'macOS'
+        run: RIFT_CAPTURE_EDITIONS=1 cargo test --locked -p rift-app --features online --test text_rendering
+
   windows:
     name: Check Windows application
     runs-on: windows-2025
@@ -93,7 +97,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --locked -p rift-app --bin rift
-      - run: cargo check --locked -p rift-app --bin rift --features online
+      - run: cargo build --locked -p rift-app --bin rift --features online
+      - name: Verify the native Windows caption and control hit tests
+        shell: pwsh
+        timeout-minutes: 3
+        run: ./tools/check-windows-frame.ps1 -Executable ./target/debug/rift.exe
       - name: Check Windows hardware summary
         shell: powershell
         timeout-minutes: 2

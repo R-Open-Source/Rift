@@ -63,6 +63,15 @@ impl Tile {
             }
         }
     }
+    fn assign_leaves(&mut self, ids: &mut impl Iterator<Item = u64>) {
+        match self {
+            Self::Leaf(id) => *id = ids.next().expect("one id per existing pane"),
+            Self::Split { a, b, .. } => {
+                a.assign_leaves(ids);
+                b.assign_leaves(ids);
+            }
+        }
+    }
     fn edge(&self, first: bool) -> u64 {
         match self {
             Self::Leaf(id) => *id,
@@ -161,6 +170,7 @@ impl Tile {
 #[derive(Default)]
 pub(super) struct Panes {
     groups: Vec<Tile>,
+    ranks: BTreeMap<u64, usize>,
     serial: u64,
     views: BTreeMap<u64, View>,
     preview: Option<(u64, u64, Side)>,
@@ -188,7 +198,76 @@ impl Panes {
     pub(super) fn root(&self, id: u64) -> u64 {
         self.group(id).map_or(id, |g| g.edge(true))
     }
-    pub(super) fn detach(&mut self, id: u64) -> Option<u64> {
+    // Session ownership and pending callbacks use the original storage slots.
+    // Navigation keeps only stable ids, appending newly opened sessions lazily.
+    pub(super) fn ordered_indices(&self, tabs: &[WorkspaceTab]) -> Vec<usize> {
+        let mut indices: Vec<_> = (0..tabs.len()).collect();
+        if !self.ranks.is_empty() {
+            indices.sort_by_key(|&i| self.ranks.get(&tabs[i].id).copied().unwrap_or(usize::MAX));
+        }
+        indices
+    }
+
+    pub(super) fn edges(&self, id: u64) -> (u64, u64) {
+        self.group(id)
+            .map_or((id, id), |g| (g.edge(true), g.edge(false)))
+    }
+
+    fn place(&mut self, tabs: &[WorkspaceTab], moved: &[u64], anchor: u64, after: bool) {
+        let mut order: Vec<_> = self
+            .ordered_indices(tabs)
+            .into_iter()
+            .map(|i| tabs[i].id)
+            .filter(|id| !moved.contains(id))
+            .collect();
+        let Some(i) = order.iter().position(|id| *id == anchor) else {
+            return;
+        };
+        let at = i + usize::from(after);
+        order.splice(at..at, moved.iter().copied());
+        self.ranks = order.into_iter().zip(0..).collect();
+    }
+
+    pub(super) fn reorder(&mut self, tabs: &[WorkspaceTab], from: u64, to: u64, after: bool) {
+        if from == to || !tabs.iter().any(|t| t.id == from) || !tabs.iter().any(|t| t.id == to) {
+            return;
+        }
+        if let Some(group) = self
+            .groups
+            .iter_mut()
+            .find(|g| g.contains(from) && g.contains(to))
+        {
+            // Move one leaf within the existing layout, keeping divider ratios
+            // and each live terminal's view, input and history attached to its id.
+            let mut members = Vec::new();
+            group.collect(&mut members);
+            members.retain(|&id| id != from);
+            let index = members.iter().position(|&id| id == to).unwrap();
+            members.insert(index + usize::from(after), from);
+            group.assign_leaves(&mut members.into_iter());
+            self.place(tabs, &[from], to, after);
+        } else {
+            let mut moved = Vec::new();
+            match self.group(from) {
+                Some(group) => group.collect(&mut moved),
+                None => moved.push(from),
+            }
+            let (first, last) = self.edges(to);
+            self.place(tabs, &moved, if after { last } else { first }, after);
+        }
+    }
+
+    pub(super) fn duplicated(&mut self, tabs: &[WorkspaceTab], original: u64, id: u64) {
+        let last = self.edges(original).1;
+        self.place(tabs, &[id], last, true);
+    }
+
+    pub(super) fn closed(&mut self, id: u64) -> Option<u64> {
+        self.ranks.remove(&id);
+        self.detach(id)
+    }
+
+    fn detach(&mut self, id: u64) -> Option<u64> {
         let i = self.groups.iter().position(|g| g.contains(id))?;
         let next = self.groups[i].remove(id);
         if matches!(self.groups[i], Tile::Leaf(_)) {
@@ -197,11 +276,12 @@ impl Panes {
         self.preview = None;
         next
     }
-    fn dock(&mut self, id: u64, target: u64, side: Side) {
+    fn dock(&mut self, tabs: &[WorkspaceTab], id: u64, target: u64, side: Side) {
         if id == target {
             return;
         }
         self.detach(id);
+        self.place(tabs, &[id], target, !side.first());
         self.serial += 1;
         if let Some(group) = self.groups.iter_mut().find(|g| g.contains(target)) {
             group.split(self.serial, target, id, side);
@@ -404,7 +484,7 @@ impl RiftApp {
         self.cancel_terminal_gesture();
         self.file_ui.picked = None;
         self.pointer = Default::default();
-        self.panes.dock(from, target, side);
+        self.panes.dock(&self.tabs, from, target, side);
         if let Some(index) = self.tabs.iter().position(|t| t.id == from) {
             self.select_tab(index);
             window.focus(&self.focus_handle, cx);
@@ -413,9 +493,11 @@ impl RiftApp {
     }
 
     pub(super) fn detach_pane(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.panes.detach(id).is_none() {
+        let Some(sibling) = self.panes.detach(id) else {
             return;
-        }
+        };
+        self.panes
+            .place(&self.tabs, &[id], self.panes.edges(sibling).1, true);
         self.cancel_terminal_gesture();
         self.file_ui.picked = None;
         self.pointer = Default::default();

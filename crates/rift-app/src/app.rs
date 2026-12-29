@@ -916,8 +916,13 @@ impl RiftApp {
         if idx >= self.tabs.len() {
             return None;
         }
+        let adjacent = if self.active_tab == Some(idx) {
+            self.adjacent_session(idx)
+        } else {
+            None
+        };
         let mut removed = self.tabs.remove(idx);
-        let neighbor = self.panes.detach(removed.id);
+        let neighbor = self.panes.closed(removed.id);
         if let TabKind::LocalTerminal { session, .. } = &mut removed.kind {
             session.unpublish();
             if let Some(remote) = session.remote() {
@@ -953,6 +958,7 @@ impl RiftApp {
                 .position(|t| Some(t.id) == picker.flatten()),
             Some(active) if active == idx => neighbor
                 .or(return_tab)
+                .or(adjacent)
                 .and_then(|id| self.tabs.iter().position(|tab| tab.id == id))
                 .or_else(|| Some(idx.min(self.tabs.len() - 1))),
             Some(active) if active > idx => Some(active - 1),

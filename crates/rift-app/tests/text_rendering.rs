@@ -3390,6 +3390,52 @@ fn capture_terminal_panes(cx: &mut HeadlessAppContext, fixture: &fixtures::Fixtu
     thread::sleep(Duration::from_millis(480));
     frame(cx);
     save_review_image!("panes.png", &cx.capture_screenshot(window.into()).unwrap());
+    // Reorder the two members using the title bar, then put them back.
+    // The following btop click also checks the viewport after both moves.
+    for (start, target) in [(377., 227.), (244., 395.)] {
+        send(
+            cx,
+            PlatformInput::MouseDown(MouseDownEvent {
+                position: pos(start, 23.),
+                button,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            }),
+        );
+        for x in [start + 8., target] {
+            send(
+                cx,
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position: pos(x, 23.),
+                    pressed_button: Some(button),
+                    modifiers,
+                }),
+            );
+        }
+        if start > target {
+            save_review_image!(
+                "tab-reordering.png",
+                &cx.capture_screenshot(window.into()).unwrap()
+            );
+        }
+        send(
+            cx,
+            PlatformInput::MouseUp(MouseUpEvent {
+                position: pos(target, 23.),
+                button,
+                modifiers,
+                click_count: 1,
+            }),
+        );
+        frame(cx);
+        if start > target {
+            save_review_image!(
+                "tabs-reordered.png",
+                &cx.capture_screenshot(window.into()).unwrap()
+            );
+        }
+    }
     let menu_x = cx.read_entity(&view, |app, cx| {
         let TabKind::LocalTerminal { session, .. } = &app.tabs()[1].kind else {
             unreachable!()

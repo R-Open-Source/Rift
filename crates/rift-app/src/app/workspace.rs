@@ -5,6 +5,7 @@ use gpui::{
     Anchor, ClickEvent, FontWeight, MouseDownEvent, Pixels, Point, ScrollHandle, anchored, point,
     prelude::FluentBuilder,
 };
+mod caption;
 pub(super) mod glass;
 mod groups;
 mod hardware;
@@ -24,6 +25,7 @@ pub(super) const TERMINAL_PAD_Y: f32 = 12.;
 #[derive(Default)]
 pub(super) struct Workspace {
     pub(super) unified_titlebar: bool,
+    pub(super) windows_caption: bool,
     viewport: Option<(gpui::Size<Pixels>, Arc<gpui::TextSystem>)>,
     pub(super) motion: motion::Motion,
     blurred: Option<bool>,
@@ -45,7 +47,10 @@ pub(super) struct Workspace {
     last_session: Option<u64>,
     session_scroll: ScrollHandle,
     tab_scroll: ScrollHandle,
-    revealed_tab: Option<(u64, Pixels, Pixels, bool)>,
+    tab_tail: ScrollHandle,
+    revealed_tab: Option<(u64, Pixels, Pixels, bool, Option<usize>)>,
+    dragged_tab: Option<u64>,
+    insertion: Option<tabs::Insertion>,
 }
 
 impl Workspace {
@@ -468,7 +473,7 @@ impl RiftApp {
             }
             (_, Some(TabKind::LocalTerminal { .. })) => FocusedTarget::TerminalViewport,
             (_, Some(TabKind::NewSession { .. })) => FocusedTarget::SessionSearch,
-            (_, None) if self.showing_devices() => FocusedTarget::None,
+            (_, None) if self.showing_devices() || self.showing_reign() => FocusedTarget::None,
             (_, None) => FocusedTarget::ConnectionSearch,
             _ => FocusedTarget::None,
         };
@@ -574,13 +579,7 @@ impl RiftApp {
             }
             Some("tabs") => {
                 let n = usize::from(key.as_bytes()[0] - b'1');
-                if let Some((idx, _)) = self
-                    .tabs
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, tab)| self.listed_session(tab))
-                    .nth(n)
-                {
+                if let Some(&idx) = self.navigation_indices(false).get(n) {
                     self.select_tab(idx);
                 }
             }
@@ -685,12 +684,18 @@ impl RiftApp {
             self.cancel_terminal_gesture();
             self.terminal_view_state.borrow_mut().reset_motion();
         }
+        let visible = self.active_tab.and_then(|index| {
+            self.navigation_indices(compact)
+                .iter()
+                .position(|&i| i == index)
+        });
         let reveal = active_id.map(|id| {
             (
                 id,
                 window.viewport_size().width,
                 window.viewport_size().height,
                 compact,
+                visible,
             )
         });
         if self.ui.revealed_tab != reveal {
@@ -698,22 +703,11 @@ impl RiftApp {
             self.cancel_file_resize();
             self.cancel_marquee(false);
             self.ui.revealed_tab = reveal;
-            if let Some(index) = self.active_tab {
-                if compact && !self.tabs[index].is_transfer() {
-                    let visible = self.tabs[..index]
-                        .iter()
-                        .filter(|tab| self.listed_session(tab))
-                        .count();
-                    self.ui.tab_scroll.scroll_to_item(visible);
-                } else if self.listed_session(&self.tabs[index]) {
-                    let row = self.tabs[..index]
-                        .iter()
-                        .filter(|tab| self.listed_session(tab))
-                        .count();
-                    self.ui.session_scroll.scroll_to_item(row);
-                }
+            if let Some(visible) = visible {
+                self.navigation_scroll().scroll_to_item(visible);
             }
         }
+        self.update_tab_drag(window, cx);
         self.ensure_follow_task(cx);
         self.prepare_file_scrolls();
         let p = self.update_motion(window, cx);
@@ -1002,9 +996,17 @@ impl RiftApp {
                     .items_center()
                     .when(traffic_lights, |s| s.pl(px(76.)))
                     .child(self.navigation_controls(traffic_lights || sidebar_width < 212., p, cx))
-                    .child(div().h_full().flex_1().when(traffic_lights, |s| {
-                        s.on_mouse_down(MouseButton::Left, drag_titlebar)
-                    })),
+                    .child(
+                        div()
+                            .h_full()
+                            .flex_1()
+                            .when(self.ui.windows_caption, |s| {
+                                s.window_control_area(gpui::WindowControlArea::Drag)
+                            })
+                            .when(traffic_lights, |s| {
+                                s.on_mouse_down(MouseButton::Left, drag_titlebar)
+                            }),
+                    ),
             )
             .child(
                 div()
@@ -1092,7 +1094,7 @@ impl RiftApp {
         } else {
             "session-list"
         };
-        let mut list = div()
+        let list = div()
             .id(id)
             .debug_selector(move || id.into())
             .min_w(px(0.))
@@ -1102,7 +1104,6 @@ impl RiftApp {
                 s.h_full()
                     .flex_row()
                     .items_center()
-                    .gap(px(3.))
                     .overflow_x_scroll()
                     .overflow_y_hidden()
                     .track_scroll(&self.ui.tab_scroll)
@@ -1113,19 +1114,39 @@ impl RiftApp {
                     .left(px((18. * self.ui.motion.frame.sidebar).round()))
                     .opacity(1. - 0.4 * self.ui.motion.frame.sidebar.abs())
                     .flex_col()
-                    .gap(px(3.))
                     .overflow_y_scroll()
                     .pb(px(8.))
                     .track_scroll(&self.ui.session_scroll)
             });
+        // Number duplicate shell names independently of drag position.
         let mut counts = std::collections::BTreeMap::<String, usize>::new();
-        for (idx, tab) in self.tabs.iter().enumerate() {
-            if tab.is_transfer()
-                || (is_utility(tab) && (!horizontal || self.active_tab != Some(idx)))
-            {
-                continue;
-            }
+        let mut titles: Vec<_> = self
+            .tabs
+            .iter()
+            .map(|tab| {
+                let mut title = tab.display_title();
+                let ordinal = counts.entry(title.clone()).or_default();
+                *ordinal += 1;
+                if *ordinal > 1 {
+                    title = format!("{title}  {ordinal}");
+                }
+                title
+            })
+            .collect();
+        let indices = self.navigation_indices(horizontal);
+        let draggable = indices.len() > 1;
+        let mut list = list.when(!horizontal, |s| self.draggable_list(s, cx));
+        for (position, idx) in indices.into_iter().enumerate() {
+            let tab = &self.tabs[idx];
             let id = tab.id;
+            let (first, last) = self.panes.edges(id);
+            let grouped = first != last;
+            let active_group = grouped
+                && self
+                    .active_tab()
+                    .is_some_and(|t| self.panes.together(id, t.id));
+            let title = std::mem::take(&mut titles[idx]);
+            let insert = self.ui.insertion.filter(|target| target.id == id);
             let active = Some(idx) == self.active_tab;
             let icon = match tab.kind {
                 TabKind::NewSession { .. } => Icon::Search,
@@ -1134,19 +1155,8 @@ impl RiftApp {
                 _ if tab.remote().is_some() => Icon::Devices,
                 _ => self.tab_glyph(tab),
             };
-            let mut title = tab.display_title();
-            let ordinal = counts.entry(title.clone()).or_default();
-            *ordinal += 1;
-            if *ordinal > 1 {
-                title = format!("{title}  {ordinal}");
-            }
             let session = !is_utility(tab) && !matches!(tab.kind, TabKind::NewSession { .. });
             let drag_label = title.clone();
-            let draggable = matches!(tab.kind, TabKind::LocalTerminal { .. })
-                && self
-                    .tabs
-                    .iter()
-                    .any(|t| t.id != id && matches!(t.kind, TabKind::LocalTerminal { .. }));
             let renaming = active && session && self.focused_target == FocusedTarget::TabName;
             let title_field = if renaming {
                 div()
@@ -1194,13 +1204,52 @@ impl RiftApp {
                     .gap(px(6.))
                     .pl(px(5.))
                     .pr(px(11.))
+                    .when(position > 0 && id == first, |s| {
+                        if horizontal {
+                            s.ml(px(3.))
+                        } else {
+                            s.mt(px(3.))
+                        }
+                    })
                     .when_some(tab_width, |s, max| {
-                        s.min_w(px(115.).min(max))
+                        s.min_w(px(if grouped { 92. } else { 115. }).min(max))
                             .max_w(max)
                             .h(px(31.))
-                            .rounded(px(7.))
                     })
-                    .when(!horizontal, |s| s.w_full().h(px(36.)).rounded(px(7.)))
+                    .when(!horizontal, |s| s.w_full().h(px(36.)))
+                    .when(!grouped, |s| s.rounded(px(7.)))
+                    .when(grouped, |s| {
+                        let ink = if active_group {
+                            p.accent
+                        } else {
+                            p.text_secondary
+                        };
+                        s.bg(ink.opacity(if active_group { 0.085 } else { 0.05 }))
+                            .border_color(ink.opacity(if active_group { 0.26 } else { 0.14 }))
+                            .when(horizontal, |s| {
+                                s.border_y_1()
+                                    .when(id == first, |s| s.border_l_1().rounded_l(px(8.)))
+                                    .when(id == last, |s| s.border_r_1().rounded_r(px(8.)))
+                            })
+                            .when(!horizontal, |s| {
+                                s.border_x_1()
+                                    .when(id == first, |s| s.border_t_1().rounded_t(px(8.)))
+                                    .when(id == last, |s| s.border_b_1().rounded_b(px(8.)))
+                            })
+                            .when(id != first, |s| {
+                                s.child(
+                                    div()
+                                        .absolute()
+                                        .bg(ink.opacity(0.26))
+                                        .when(horizontal, |line| {
+                                            line.left_0().top(px(7.)).bottom(px(7.)).w(px(1.))
+                                        })
+                                        .when(!horizontal, |line| {
+                                            line.top_0().left(px(10.)).right(px(10.)).h(px(1.))
+                                        }),
+                                )
+                            })
+                    })
                     .text_color(if active {
                         p.text_primary
                     } else {
@@ -1233,13 +1282,6 @@ impl RiftApp {
                     .when(draggable && !renaming, |s| {
                         self.draggable_session(s, id, drag_label, icon, p)
                     })
-                    .when(
-                        !active
-                            && self
-                                .active_tab()
-                                .is_some_and(|t| self.panes.together(id, t.id)),
-                        |s| s.bg(p.accent.opacity(0.075)),
-                    )
                     .when(session && !active, |s| {
                         s.drag_over::<files::TerminalPick>(move |s, _, _, _| {
                             s.bg(p.accent_soft)
@@ -1257,7 +1299,9 @@ impl RiftApp {
                         if renaming {
                             return;
                         }
-                        this.select_tab(idx);
+                        if !active_group || active || !this.focus_terminal_pane(id, window, cx) {
+                            this.select_tab(idx);
+                        }
                         window.focus(&this.focus_handle, cx);
                         if session && e.click_count() >= 2 {
                             this.start_tab_rename();
@@ -1279,7 +1323,30 @@ impl RiftApp {
                             .debug_selector(move || format!("tab-icon-{id}"))
                             .child(icon.draw(16., if active { p.accent } else { p.text_muted })),
                     )
-                    .child(title_field),
+                    .child(title_field)
+                    .when_some(insert, |s, target| {
+                        s.child(
+                            div()
+                                .absolute()
+                                .rounded_full()
+                                .bg(p.accent)
+                                .debug_selector(move || format!("tab-insert-{id}"))
+                                .when(horizontal, |s| {
+                                    s.w(px(2.))
+                                        .top(px(2.))
+                                        .bottom(px(2.))
+                                        .when(target.after, |s| s.right_0())
+                                        .when(!target.after, |s| s.left_0())
+                                })
+                                .when(!horizontal, |s| {
+                                    s.h(px(2.))
+                                        .left(px(2.))
+                                        .right(px(2.))
+                                        .when(target.after, |s| s.bottom_0())
+                                        .when(!target.after, |s| s.top_0())
+                                }),
+                        )
+                    }),
             );
         }
         list.into_any_element()
@@ -1303,6 +1370,9 @@ impl RiftApp {
         let compact = window.viewport_size().width < px(850.);
         let viewport = f32::from(window.viewport_size().width);
         let native_strip = self.ui.unified_titlebar && !window.is_fullscreen();
+        let windows = self.ui.windows_caption && !window.is_fullscreen();
+        let viewport = viewport - if windows { caption::WIDTH } else { 0. };
+        let compact = compact || viewport < 850.;
         let inset = if native_strip && horizontal { 84. } else { 8. };
         // Keep even a long active label's close button reachable next to
         // the native traffic lights and the non-scrolling toolbar controls.
@@ -1328,7 +1398,7 @@ impl RiftApp {
             .items_center()
             .gap(px(4.))
             .pl(px(inset))
-            .pr(px(10.))
+            .pr(px(if windows { 0. } else { 10. }))
             .bg(
                 if self.settings.settings().window_material == WindowMaterial::FrostedChrome {
                     self.chrome_tint(p)
@@ -1337,19 +1407,21 @@ impl RiftApp {
                 },
             )
             .when(horizontal, |s| {
-                s.child(self.ui.motion.navigation.underlay(
-                    p.accent_soft,
-                    7.,
-                    self.motion_enabled(cx),
-                ))
-                .child(self.navigation_controls(narrow_nav, p, cx))
-                .when(
-                    self.tabs.iter().enumerate().any(|(i, tab)| {
-                        self.listed_session(tab) || (is_utility(tab) && self.active_tab == Some(i))
-                    }),
-                    |s| s.child(self.sessions(Some(tab_width), p, cx)),
-                )
-                .child(self.new_session_button(p, cx))
+                self.draggable_list(s, cx)
+                    .child(self.ui.motion.navigation.underlay(
+                        p.accent_soft,
+                        7.,
+                        self.motion_enabled(cx),
+                    ))
+                    .child(self.navigation_controls(narrow_nav, p, cx))
+                    .when(
+                        self.tabs.iter().enumerate().any(|(i, tab)| {
+                            self.listed_session(tab)
+                                || (is_utility(tab) && self.active_tab == Some(i))
+                        }),
+                        |s| s.child(self.sessions(Some(tab_width), p, cx)),
+                    )
+                    .child(self.new_session_button(p, cx))
             })
             .when(!horizontal, |s| {
                 let Some(tab) = self.active_tab() else {
@@ -1439,14 +1511,22 @@ impl RiftApp {
                         .when(native_strip, |s| {
                             s.on_mouse_down(MouseButton::Left, drag_titlebar)
                         })
+                        .when(windows, |s| {
+                            s.window_control_area(gpui::WindowControlArea::Drag)
+                        })
                         .child(glyph.draw(15., p.text_muted))
                         .child(div().min_w(px(0.)).truncate().child(context)),
                 )
             })
             .child(
                 div()
+                    .id("titlebar-drag-area")
                     .debug_selector(|| "titlebar-drag-area".into())
-                    .min_w(px(if native_strip { 24. } else { 0. }))
+                    .track_scroll(&self.ui.tab_tail)
+                    .when(windows, |s| {
+                        s.window_control_area(gpui::WindowControlArea::Drag)
+                    })
+                    .min_w(px(if native_strip || windows { 24. } else { 0. }))
                     .flex_1()
                     .h_full()
                     .when(native_strip, |s| {
@@ -1515,6 +1595,9 @@ impl RiftApp {
         }
         strip
             .relative()
+            .when(windows, |s| {
+                s.child(caption::controls(p, window.is_maximized()))
+            })
             .when(native_strip, |s| {
                 s.child(
                     div()

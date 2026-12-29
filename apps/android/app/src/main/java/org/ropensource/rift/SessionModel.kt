@@ -9,6 +9,7 @@ import androidx.compose.runtime.*
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 import org.ropensource.rift.core.MobileTerminal
@@ -55,9 +56,8 @@ internal data class Host(
 
 // Addresses, usernames, private keys and passwords share one authenticated
 // encrypted record. The key never leaves the platform keystore.
-internal class HostVault(context: Context) {
+internal class HostVault(context: Context, private val alias: String = "org.ropensource.rift.hosts.v1") {
     private val preferences = context.getSharedPreferences("rift-vault", Context.MODE_PRIVATE)
-    private val alias = "org.ropensource.rift.hosts.v1"
     private fun key(create: Boolean): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         (ks.getKey(alias, null) as? SecretKey)?.let { return it }
@@ -70,14 +70,21 @@ internal class HostVault(context: Context) {
         }
     }
 
-    fun read(): List<Host> {
-        val data = preferences.getString("hosts", null) ?: return emptyList()
+    fun unlock(slot: String): String {
+        val data = preferences.getString(slot, null) ?: return ""
         val bytes = Base64.decode(data, Base64.NO_WRAP)
         check(bytes.size >= 28)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, key(false), GCMParameterSpec(128, bytes, 0, 12))
+        // Keep compatibility with the original local hosts record. Bind each
+        // account slot to its name and give it a separate Keystore key.
+        if (slot != "hosts") cipher.updateAAD(slot.toByteArray())
         val decoded = cipher.doFinal(bytes, 12, bytes.size - 12)
-        val array = try { JSONArray(String(decoded, Charsets.UTF_8)) } finally { decoded.fill(0) }
+        return try { String(decoded, Charsets.UTF_8) } finally { decoded.fill(0) }
+    }
+
+    fun read(): List<Host> {
+        val array = JSONArray(unlock("hosts").ifEmpty { "[]" })
         return List(array.length()) { i ->
             val item = array.getJSONObject(i)
             Host(item.getString("host"), item.getString("port"), item.getString("user"),
@@ -92,12 +99,21 @@ internal class HostVault(context: Context) {
                 .put("password", h.password).put("key", h.privateKey)
                 .put("passphrase", h.passphrase).put("label", h.label))
         }
+        protect("hosts", json.toString())
+    }
+
+    fun protect(slot: String, value: String?) {
+        if (value == null) {
+            check(preferences.edit().remove(slot).commit())
+            return
+        }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key(true))
+        if (slot != "hosts") cipher.updateAAD(slot.toByteArray())
         check(cipher.iv.size == 12)
-        val plain = json.toString().toByteArray(Charsets.UTF_8)
+        val plain = value.toByteArray(Charsets.UTF_8)
         val encoded = try { cipher.iv + cipher.doFinal(plain) } finally { plain.fill(0) }
-        check(preferences.edit().putString("hosts", Base64.encodeToString(encoded, Base64.NO_WRAP)).commit())
+        check(preferences.edit().putString(slot, Base64.encodeToString(encoded, Base64.NO_WRAP)).commit())
     }
 }
 
@@ -144,6 +160,18 @@ internal class SessionModel(app: Application) : AndroidViewModel(app) {
             catch (_: Exception) { message = "设备加密存储不可用，连接未保存" }
             finally { vaultLock.unlock() }
         }
+    }
+    suspend fun importAddresses(incoming: List<Host>): Int = vaultLock.withLock {
+        check(canStore)
+        val seen = saved.mapTo(mutableSetOf()) { it.endpoint }
+        val added = incoming.filter { it.normalized() == it && seen.add(it.endpoint) }
+        if (added.isNotEmpty()) {
+            val next = saved + added
+            withContext(Dispatchers.IO) { vault.write(next) }
+            saved = next
+            if (draft == Host()) editing = false
+        }
+        added.size
     }
     fun remove(h: Host) {
         persist(saved.filterNot { it.endpoint == h.endpoint })

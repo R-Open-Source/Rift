@@ -12,6 +12,10 @@ fn main() {
         println!("Rift {}", env!("CARGO_PKG_VERSION"));
         return;
     }
+    if arg.as_ref().is_some_and(|a| a == "--edition") {
+        println!("{}", rift_desktop::update::EDITION);
+        return;
+    }
     if arg.as_ref().is_some_and(|a| a == "--check-update") {
         use rift_desktop::update::{Check, Updater, VERSION};
         let channel = rift_core::SettingsStore::load_default()
@@ -67,7 +71,7 @@ fn main() {
                     app_owns_titlebar_drag: cfg!(target_os = "macos"),
                     titlebar: Some(TitlebarOptions {
                         title: Some("Rift".into()),
-                        appears_transparent: cfg!(target_os = "macos"),
+                        appears_transparent: cfg!(any(target_os = "macos", windows)),
                         traffic_light_position: cfg!(target_os = "macos")
                             .then(|| gpui::point(px(14.), px(16.))),
                     }),

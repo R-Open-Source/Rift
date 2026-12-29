@@ -11,10 +11,13 @@ members = [
     "crates/rift-app",
     "crates/rift-link",
     "server",
+    "server/reign",
+    "crates/rift-library",
+    "crates/rift-account",
 ]
 
 [workspace.package]
-version = "0.2.5"
+version = "0.2.6"
 edition = "2024"
 rust-version = "1.93"
 license = "AGPL-3.0-only"
@@ -22,6 +25,12 @@ repository = "https://github.com/R-Open-Source/Rift"
 authors = ["AyasukaRan"]
 
 [workspace.dependencies]
+rift-library = { path = "crates/rift-library" }
+rift-account = { path = "crates/rift-account" }
+reign-client = { git = "https://github.com/R-Open-Source/Reign.git", tag = "v0.4.0-pre.1" }
+reign-service = { git = "https://github.com/R-Open-Source/Reign.git", tag = "v0.4.0-pre.1" }
+reign-package = { git = "https://github.com/R-Open-Source/Reign.git", tag = "v0.4.0-pre.1" }
+
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "net"] }

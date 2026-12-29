@@ -1,0 +1,83 @@
+name: Build Reign service
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/reign.yml'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'crates/rift-account/**'
+      - 'crates/rift-library/**'
+      - 'server/reign/**'
+      - 'tools/test_reign.py'
+
+permissions:
+  contents: read
+
+jobs:
+  service:
+    name: Rift Sync (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux-amd64, runner: ubuntu-24.04, target: x86_64-unknown-linux-musl }
+          - { platform: linux-arm64, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+    env:
+      TARGET: ${{ matrix.target }}
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Verify the public manifest and build the static child
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y musl-tools
+          cargo test --locked -p rift-reign-server
+          cargo build --locked --release -p rift-reign-server --target "$TARGET"
+          cp "target/$TARGET/release/rift-reign-server" .
+          file rift-reign-server
+          if readelf -l rift-reign-server | grep INTERP || readelf -d rift-reign-server | grep '(NEEDED)'; then exit 1; fi
+          version=$(awk -F'"' '/^version = /{print $2;exit}' Cargo.toml)
+          test "$(./rift-reign-server --version)" = "Rift Sync $version"
+          if ./rift-reign-server </dev/null; then exit 1; fi
+      - name: Build the pinned Reign host and client fixtures
+        run: |
+          set -euo pipefail
+          sdk=$(cargo metadata --locked --format-version 1 --filter-platform "$TARGET" | python3 -c '
+          import json, sys, pathlib
+          service, = [p for p in json.load(sys.stdin)["packages"] if p["name"] == "reign-service"]
+          print(pathlib.Path(service["manifest_path"]).parents[2])')
+          export REIGN_SOURCE="$RUNNER_TEMP/Reign"
+          mkdir -p "$REIGN_SOURCE"
+          git -C "$sdk" archive HEAD | tar -x -C "$REIGN_SOURCE"
+          cargo build --locked --manifest-path "$REIGN_SOURCE/Cargo.toml" -p reign -p reign-package -p reign-portal --bins
+          "$REIGN_SOURCE/target/debug/reign-pack" check --dir server/reign
+          cargo test --locked -p rift-account --features client --lib --no-run
+          cargo test --locked -p rift-mobile --features online --lib --no-run
+      - name: Install with a disposable test key and verify both transports and mobile sync
+        run: |
+          set -euo pipefail
+          export REIGN_SOURCE="$RUNNER_TEMP/Reign" RIFT_TEST_SERVICE="$PWD/rift-reign-server"
+          python3 -B tools/test_reign.py
+          RIFT_TEST_TCP=1 python3 -B tools/test_reign.py
+          RIFT_TEST_MOBILE=1 python3 -B tools/test_reign.py
+      # Only the maintainer's local signer can produce a trusted release.
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: service-${{ matrix.platform }}
+          path: rift-reign-server
+          if-no-files-found: error
+          retention-days: 3

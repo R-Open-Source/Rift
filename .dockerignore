@@ -19,3 +19,7 @@
 !server/Cargo.toml
 !server/src/
 !server/src/**
+!server/reign/
+!server/reign/Cargo.toml
+!server/reign/src/
+!server/reign/src/**

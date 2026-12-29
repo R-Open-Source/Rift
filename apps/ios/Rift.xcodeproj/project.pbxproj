@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		EB89674BA81D495ABC06B590 /* AccountSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6934595FAB314035F080D4F /* AccountSheet.swift */; };
 		02AA3C8384B51886AE2EA243 /* TerminalGrid.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD45F6D88A728724D04A6FE3 /* TerminalGrid.swift */; };
 		1299485ACC476D3DE4B7EE66 /* SessionModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 225CD51497E9BECFF45FA6F5 /* SessionModel.swift */; };
 		376AED5B97C5743A1FBFB3EA /* RiftApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 45B2442AF3E3D53F551A2304 /* RiftApp.swift */; };
@@ -28,6 +29,7 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		D6934595FAB314035F080D4F /* AccountSheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AccountSheet.swift; sourceTree = "<group>"; };
 		002BB043D12C767EB67D1EDC /* RiftUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = RiftUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		02C46476D4400552E786E72F /* Rift.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Rift.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		0D0ABBDAD418C2FFB950324C /* Assets.xcassets */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
@@ -64,6 +66,7 @@
 			isa = PBXGroup;
 			children = (
 				45B2442AF3E3D53F551A2304 /* RiftApp.swift */,
+				D6934595FAB314035F080D4F /* AccountSheet.swift */,
 				225CD51497E9BECFF45FA6F5 /* SessionModel.swift */,
 				AD45F6D88A728724D04A6FE3 /* TerminalGrid.swift */,
 			);
@@ -228,6 +231,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				376AED5B97C5743A1FBFB3EA /* RiftApp.swift in Sources */,
+				EB89674BA81D495ABC06B590 /* AccountSheet.swift in Sources */,
 				1299485ACC476D3DE4B7EE66 /* SessionModel.swift in Sources */,
 				02AA3C8384B51886AE2EA243 /* TerminalGrid.swift in Sources */,
 				E776B86464DB26F7BFA0AA1C /* RiftKit.swift in Sources */,

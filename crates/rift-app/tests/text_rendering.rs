@@ -341,7 +341,10 @@ fn main() {
         capture_terminal_panes(&mut cx, &fixtures::start(true));
         return;
     }
-    if has_renderer && std::env::var_os("RIFT_CAPTURE_CREDENTIALS").is_some() {
+    if has_renderer
+        && (std::env::var_os("RIFT_CAPTURE_CREDENTIALS").is_some()
+            || std::env::var_os("RIFT_CAPTURE_EDITIONS").is_some())
+    {
         capture_host_library(&mut cx);
         return;
     }
@@ -1679,6 +1682,40 @@ fn capture_host_library(cx: &mut HeadlessAppContext) {
         .unwrap();
         save_review_image!(filename, &cx.capture_screenshot(win.into()).unwrap());
     };
+    if std::env::var_os("RIFT_CAPTURE_EDITIONS").is_some() {
+        cx.update_entity(&view, |app, cx| {
+            app.set_windows_caption(true);
+            cx.notify();
+        });
+        shot(cx, "windows-connections.png");
+        // Empty hitboxes also pass layout tests. Verify visible glyphs.
+        let frame = cx.capture_screenshot(win.into()).unwrap();
+        let scale = frame.width() as f32 / 1260.;
+        for shift in [23., 69., 115.] {
+            let x = frame.width() - (shift * scale) as u32;
+            let y = (23. * scale) as u32;
+            let r = (9. * scale) as u32;
+            let pixels = (x - r..x + r)
+                .map(|sx| {
+                    (y - r..y + r)
+                        .filter(|sy| frame.get_pixel(sx, *sy)[1] > 95)
+                        .count()
+                })
+                .sum::<usize>();
+            assert!(pixels >= 6, "missing window control at {x} ({pixels})");
+        }
+        #[cfg(feature = "online")]
+        {
+            click_at(cx, win, 78., 188.);
+            shot(cx, "windows-account.png");
+        }
+        cx.update_entity(&view, |app, cx| {
+            app.open_terminals_manager_tab();
+            cx.notify();
+        });
+        shot(cx, "windows-updates.png");
+        return;
+    }
     if std::env::var_os("RIFT_CAPTURE_CREDENTIALS").is_some() {
         shot(cx, "connections.png");
         click_button(
@@ -3353,6 +3390,52 @@ fn capture_terminal_panes(cx: &mut HeadlessAppContext, fixture: &fixtures::Fixtu
     thread::sleep(Duration::from_millis(480));
     frame(cx);
     save_review_image!("panes.png", &cx.capture_screenshot(window.into()).unwrap());
+    // Reorder the two members using the title bar, then put them back.
+    // The following btop click also checks the viewport after both moves.
+    for (start, target) in [(377., 227.), (244., 395.)] {
+        send(
+            cx,
+            PlatformInput::MouseDown(MouseDownEvent {
+                position: pos(start, 23.),
+                button,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            }),
+        );
+        for x in [start + 8., target] {
+            send(
+                cx,
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position: pos(x, 23.),
+                    pressed_button: Some(button),
+                    modifiers,
+                }),
+            );
+        }
+        if start > target {
+            save_review_image!(
+                "tab-reordering.png",
+                &cx.capture_screenshot(window.into()).unwrap()
+            );
+        }
+        send(
+            cx,
+            PlatformInput::MouseUp(MouseUpEvent {
+                position: pos(target, 23.),
+                button,
+                modifiers,
+                click_count: 1,
+            }),
+        );
+        frame(cx);
+        if start > target {
+            save_review_image!(
+                "tabs-reordered.png",
+                &cx.capture_screenshot(window.into()).unwrap()
+            );
+        }
+    }
     let menu_x = cx.read_entity(&view, |app, cx| {
         let TabKind::LocalTerminal { session, .. } = &app.tabs()[1].kind else {
             unreachable!()

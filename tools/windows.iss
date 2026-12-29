@@ -3,6 +3,7 @@
 AppId=R-Open-Source.Rift
 AppName=Rift
 AppVersion={#RiftVersion}
+AppVerName=Rift {#RiftEdition} {#RiftVersion}
 AppPublisher=R Open Source
 AppPublisherURL=https://github.com/R-Open-Source
 AppSupportURL=https://github.com/R-Open-Source/Rift/issues
@@ -19,7 +20,7 @@ DisableProgramGroupPage=yes
 UninstallDisplayIcon={app}\rift.exe
 SetupIconFile={#Payload}\rift.ico
 WizardStyle=modern
-OutputBaseFilename=Rift-Setup-{#RiftVersion}-x64
+OutputBaseFilename={#SetupName}
 Compression=lzma2
 SolidCompression=yes
 RestartApplications=no

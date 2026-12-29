@@ -134,42 +134,129 @@ fn allowed(url: &Url) -> bool {
         }
 }
 
+// Finder doesn't inherit a shell's proxy variables. Consult only the static
+// HTTPS route for updates. Do not change the environment of a PTY, Route,
+// OAuth callback, S3 client, or local Reign portal.
+#[cfg(any(target_os = "macos", test))]
+fn static_proxy(text: &str) -> Option<(String, Vec<String>)> {
+    let mut rules = vec![];
+    let mut exceptions = false;
+    let mut active = false;
+    let mut host = None;
+    let mut port = None;
+    for line in text.lines() {
+        if line.trim() == "}" {
+            exceptions = false;
+            continue;
+        }
+        let Some((k, v)) = line.split_once(" : ") else {
+            continue;
+        };
+        let v = v.trim();
+        match k.trim() {
+            "HTTPSEnable" => active = v == "1",
+            "HTTPSProxy" => host = Some(v),
+            "HTTPSPort" => port = v.parse::<u16>().ok().filter(|p| *p != 0),
+            "ExceptionsList" => exceptions = true,
+            i if exceptions && i.parse::<usize>().is_ok() => {
+                rules.push(v.strip_prefix("*.").unwrap_or(v).to_owned())
+            }
+            _ => {}
+        }
+    }
+    let h =
+        host.filter(|v| active && !v.is_empty() && !v.contains(['@', '/', '#', '?', '\\', ' ']))?;
+    let host = if h.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{h}]")
+    } else {
+        h.to_string()
+    };
+    let url = Url::parse(&format!("http://{host}:{}/", port?)).ok()?;
+    Some((url.to_string(), rules))
+}
+
+#[cfg(target_os = "macos")]
+fn system_proxy() -> Option<reqwest::Proxy> {
+    // Explicit proxy and NO_PROXY settings keep their normal precedence.
+    if ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty()))
+    {
+        return None;
+    }
+    let raw = std::process::Command::new("/usr/sbin/scutil")
+        .arg("--proxy")
+        .output()
+        .ok()?;
+    if !raw.status.success() {
+        return None;
+    }
+    let (url, mut rules) = static_proxy(std::str::from_utf8(&raw.stdout).ok()?)?;
+    rules.extend(
+        ["NO_PROXY", "no_proxy"]
+            .into_iter()
+            .filter_map(|k| std::env::var(k).ok()),
+    );
+    Some(
+        reqwest::Proxy::https(url)
+            .ok()?
+            .no_proxy(reqwest::NoProxy::from_string(&rules.join(","))),
+    )
+}
+
 fn get(url: String, archive: bool) -> Result<Response> {
+    request(&url, archive, 0)
+}
+
+fn request(url: &str, archive: bool, offset: u64) -> Result<Response> {
     let api_metadata = url.starts_with(RELEASES) && !archive;
-    // Do not follow repository renames for release metadata. No authorization,
-    // profile, terminal or machine identifiers are sent to GitHub.
+    let atom = url == format!("{WEB}.atom");
     let client = Client::builder()
         .user_agent(concat!("rift/", env!("CARGO_PKG_VERSION")))
         .https_only(true)
         .redirect(Policy::custom(move |attempt| {
-            if !api_metadata && attempt.previous().len() < 5 && allowed(attempt.url()) {
+            if !api_metadata && !atom && attempt.previous().len() < 5 && allowed(attempt.url()) {
                 attempt.follow()
             } else {
                 attempt.stop()
             }
         }))
-        .connect_timeout(Duration::from_secs(8))
-        .timeout(Duration::from_secs(if archive { 300 } else { 16 }))
-        .build()
-        .map_err(|_| "无法初始化安全连接")?;
-    client
-        .get(url)
-        .header(
+        .connect_timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(if archive { 480 } else { 24 }));
+    #[cfg(target_os = "macos")]
+    let client = if let Some(proxy) = system_proxy() {
+        client.proxy(proxy)
+    } else {
+        client
+    };
+    let client = client.build().map_err(|_| "无法初始化安全连接")?;
+    for attempt in 0..=1 {
+        let mut query = client.get(url).header(
             ACCEPT,
-            if !api_metadata {
-                "application/octet-stream"
-            } else {
+            if api_metadata {
                 "application/vnd.github+json"
-            },
-        )
-        .send()
-        .map_err(|e| {
-            if e.is_timeout() {
-                "连接 GitHub 超时，请稍后重试".into()
+            } else if atom {
+                "application/atom+xml"
             } else {
-                "无法连接 GitHub，请检查网络或代理".into()
+                "application/octet-stream"
+            },
+        );
+        if archive {
+            query = query.header(reqwest::header::ACCEPT_ENCODING, "identity");
+            if offset > 0 {
+                query = query.header(reqwest::header::RANGE, format!("bytes={offset}-"));
             }
-        })
+        }
+        match query.send() {
+            Ok(response) if attempt == 0 && !archive && response.status().is_server_error() => {}
+            Ok(response) => return Ok(response),
+            Err(e) if attempt == 0 && !archive && (e.is_timeout() || e.is_connect()) => {}
+            Err(e) if e.is_timeout() => return Err("连接 GitHub 超时，请重试或手动下载".into()),
+            Err(_) => return Err("无法连接 GitHub，请检查网络或代理".into()),
+        }
+        std::thread::sleep(Duration::from_millis(320));
+    }
+    unreachable!()
 }
 
 fn success(response: Response) -> Result<Response> {
@@ -207,10 +294,16 @@ struct Manifest {
     sha256: String,
 }
 
-fn parse_manifest(bytes: &[u8], current: &str) -> Result<Check> {
+fn parse_manifest(bytes: &[u8], current: &str, tag: Option<&semver::Version>) -> Result<Check> {
     let manifest: Manifest = serde_json::from_slice(bytes).map_err(|_| "无法读取更新清单")?;
     let v = version(&manifest.version)?;
-    if manifest.asset != asset_name() || !v.pre.is_empty() || !v.build.is_empty() {
+    if manifest.asset != asset_name()
+        || !v.build.is_empty()
+        || match tag {
+            Some(expected) => *expected != v,
+            None => !v.pre.is_empty(),
+        }
+    {
         return Err("更新清单与当前平台或发布渠道不匹配".into());
     }
     if !v.cmp_precedence(&version(current)?).is_gt() {
@@ -222,7 +315,9 @@ fn parse_manifest(bytes: &[u8], current: &str) -> Result<Check> {
         &manifest.sha256,
         Source::Github {
             id: None,
-            prerelease: false,
+            // The feed does not distinguish stable and preview releases.
+            // Treat these as previews and keep the stable channel on /latest.
+            prerelease: tag.is_some(),
         },
     )
     .map(Check::Available)
@@ -233,56 +328,294 @@ pub(super) fn published() -> Result<Check> {
 }
 
 fn published_since(current: &str) -> Result<Check> {
-    let response = get(format!("{RELEASES}?per_page=20"), false)?;
-    parse_published(&metadata(response)?, current)
+    let api = get(format!("{RELEASES}?per_page=20"), false);
+    preview_or_feed(api, current, || feed_since(current))
+}
+
+fn preview_or_feed(
+    response: Result<Response>,
+    current: &str,
+    fallback: impl FnOnce() -> Result<Check>,
+) -> Result<Check> {
+    match response {
+        Ok(r) if !unavailable(r.status()) => parse_published(&metadata(r)?, current),
+        _ => fallback(),
+    }
+}
+
+fn unavailable(status: StatusCode) -> bool {
+    status.is_server_error()
+        || matches!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::FORBIDDEN
+        )
+}
+
+// The public release feed remains available to clients on a shared API quota.
+// Only accept plain version tags in top-level entries. Downloads are constructed
+// from the fixed origin and our own edition, never from a link in the feed.
+fn feed_since(current: &str) -> Result<Check> {
+    let feed = metadata(get(format!("{WEB}.atom"), false)?)?;
+    let name = asset_name().replace(".zip", ".json");
+    feed_candidates(&feed, current, |tag| {
+        let response = get(format!("{WEB}/download/v{tag}/{name}"), false)?;
+        if response.status() == StatusCode::NOT_FOUND {
+            Ok(None)
+        } else {
+            metadata(response).map(Some)
+        }
+    })
+}
+
+fn feed_candidates(
+    bytes: &[u8],
+    current: &str,
+    mut fetch: impl FnMut(&semver::Version) -> Result<Option<Vec<u8>>>,
+) -> Result<Check> {
+    const ATOM: &str = "http://www.w3.org/2005/Atom";
+    const INVALID: &str = "无法确认 GitHub 发布订阅源";
+    let doc = roxmltree::Document::parse_with_options(
+        std::str::from_utf8(bytes).map_err(|_| INVALID)?,
+        roxmltree::ParsingOptions {
+            nodes_limit: 8192,
+            ..Default::default()
+        },
+    )
+    .map_err(|_| INVALID)?;
+    let feed = doc.root_element();
+    if !feed.has_tag_name((ATOM, "feed"))
+        || !feed.children().any(|node| {
+            node.has_tag_name((ATOM, "link"))
+                && node.attribute("rel") == Some("alternate")
+                && node.attribute("href") == Some(WEB)
+        })
+    {
+        return Err(INVALID.into());
+    }
+    let prefix = format!("{WEB}/tag/v");
+    let mut versions: Vec<_> = feed
+        .children()
+        .filter(|e| e.has_tag_name((ATOM, "entry")))
+        .filter_map(|e| {
+            let link = e.children().find(|n| {
+                n.has_tag_name((ATOM, "link")) && n.attribute("rel") == Some("alternate")
+            })?;
+            let raw = link.attribute("href")?.strip_prefix(&prefix)?;
+            let tag = version(raw).ok()?;
+            (tag.build.is_empty() && raw.len() <= 96 && tag.to_string() == raw).then_some(tag)
+        })
+        .collect();
+    if versions.is_empty() {
+        return Err(INVALID.into());
+    }
+    versions.sort_unstable_by(|a, b| b.cmp(a));
+    versions.dedup();
+    let installed = version(current)?;
+    let mut missing = None;
+    // Bound extra lookups when a new platform has no historical assets.
+    for tag in versions
+        .iter()
+        .take(4)
+        .take_while(|v| v.cmp_precedence(&installed).is_gt())
+    {
+        if let Some(bytes) = fetch(tag)? {
+            return parse_manifest(&bytes, current, Some(tag));
+        }
+        missing.get_or_insert_with(|| format!("GitHub v{tag} 暂未提供适用于本机的更新包"));
+    }
+    missing.map_or(Ok(Check::Current), Err)
 }
 
 pub(super) fn latest() -> Result<Check> {
     match get(format!("{RELEASES}/latest"), false) {
         Ok(response) if response.status() == StatusCode::NOT_FOUND => Ok(Check::NoRelease),
-        Ok(response)
-            if !response.status().is_server_error()
-                && !matches!(
-                    response.status(),
-                    StatusCode::TOO_MANY_REQUESTS | StatusCode::FORBIDDEN
-                ) =>
-        {
-            parse(&metadata(response)?, VERSION)
-        }
+        Ok(response) if !unavailable(response.status()) => parse(&metadata(response)?, VERSION),
         _ => {
             let name = asset_name().replace(".zip", ".json");
             let response = get(format!("{WEB}/latest/download/{name}"), false)?;
             if response.status() == StatusCode::NOT_FOUND {
                 return Ok(Check::NoRelease);
             }
-            parse_manifest(&metadata(response)?, VERSION)
+            parse_manifest(&metadata(response)?, VERSION, None)
         }
     }
 }
 
-pub(super) fn download(id: Option<u64>, version: &semver::Version) -> Result<Response> {
-    if let Some(id) = id
-        && let Ok(response) = get(format!("{RELEASES}/assets/{id}"), true)
-        && !response.status().is_server_error()
-        && !matches!(
-            response.status(),
-            StatusCode::TOO_MANY_REQUESTS | StatusCode::FORBIDDEN
-        )
-    {
-        return success(response);
+pub(super) struct Download {
+    response: Response,
+    url: String,
+    expected: u64,
+    read: u64,
+    retries: u8,
+}
+
+fn matching_range(value: &str, offset: u64, total: u64) -> bool {
+    offset < total && value == format!("bytes {offset}-{}/{total}", total - 1)
+}
+
+impl Read for Download {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        self.read_with(out, |url, offset| request(url, true, offset))
     }
-    // Always bind this request to the checked version, even if another
-    // release appeared during the download. The original digest still applies.
-    success(get(
-        format!("{WEB}/download/v{version}/{}", asset_name()),
-        true,
-    )?)
+}
+
+impl Download {
+    fn read_with(
+        &mut self,
+        out: &mut [u8],
+        resume: impl Fn(&str, u64) -> Result<Response>,
+    ) -> std::io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            match self.response.read(out) {
+                Ok(n) if n != 0 || self.read == self.expected => {
+                    self.read += n as u64;
+                    return Ok(n);
+                }
+                _ if self.retries >= 2 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                _ => {}
+            }
+            self.retries += 1;
+            // Always target the original release. Never append a 200 response
+            // after a partial read. archive::prepare checks length and digest.
+            let response = resume(&self.url, self.read).map_err(std::io::Error::other)?;
+            let valid = if self.read == 0 {
+                response.status() == StatusCode::OK
+            } else {
+                response.status() == StatusCode::PARTIAL_CONTENT
+                    && response
+                        .headers()
+                        .get(reqwest::header::CONTENT_RANGE)
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|v| matching_range(v, self.read, self.expected))
+            };
+            if !valid {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            self.response = response;
+        }
+    }
+}
+
+pub(super) fn download(id: Option<u64>, version: &semver::Version, size: u64) -> Result<Download> {
+    let url = format!("{WEB}/download/v{version}/{}", asset_name());
+    let response = match id {
+        Some(id) => get(format!("{RELEASES}/assets/{id}"), true)
+            .ok()
+            .filter(|r| r.status() == StatusCode::OK),
+        None => None,
+    };
+    let response = match response {
+        Some(r) => r,
+        None => success(get(url.clone(), true)?)?,
+    };
+    Ok(Download {
+        response,
+        url,
+        expected: size,
+        read: 0,
+        retries: 0,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn resume_binds_the_first_and_last_byte_and_checks_system_proxy_exclusions() {
+        assert!(matching_range("bytes 17-199/200", 17, 200));
+        for bad in [
+            "bytes 0-199/200",
+            "bytes 17-199/201",
+            "bytes 17-198/200",
+            "bytes 17-199/*",
+        ] {
+            assert!(!matching_range(bad, 17, 200));
+        }
+        let sample = "  ExceptionsList : <array> {\n    0 : *.example.com\n    1 : localhost\n  }\n  HTTPSEnable : 1\n  HTTPSProxy : 127.0.0.1\n  HTTPSPort : 8888\n";
+        let (proxy, exceptions) = static_proxy(sample).unwrap();
+        assert_eq!(proxy, "http://127.0.0.1:8888/");
+        assert_eq!(exceptions, ["example.com", "localhost"]);
+        assert!(static_proxy(&sample.replace("Enable : 1", "Enable : 0")).is_none());
+        assert!(static_proxy(&sample.replace("127.0.0.1", "evil.invalid/extra")).is_none());
+        assert!(static_proxy(&sample.replace("8888", "0")).is_none());
+    }
+    fn mock_response(status: &str, extra: &str, bytes: &str) -> Response {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/asset", listener.local_addr().unwrap());
+        let raw = format!("HTTP/1.1 {status}\r\nConnection: close\r\n{extra}\r\n{bytes}");
+        let sending = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            let mut read = BufReader::new(&mut peer);
+            loop {
+                line.clear();
+                if read.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            peer.write_all(raw.as_bytes()).unwrap();
+        });
+        let data = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(4))
+            .build()
+            .unwrap()
+            .get(endpoint)
+            .send()
+            .unwrap();
+        sending.join().unwrap();
+        data
+    }
+
+    #[test]
+    fn truncated_download_resumes_only_with_the_exact_remaining_range() {
+        use std::io::ErrorKind;
+        let fragment = || Download {
+            response: mock_response("200 OK", "Content-Length: 8\r\n", "abcd"),
+            url: "https://github.com/R-Open-Source/Rift/releases/download/v1.2.3/test.zip".into(),
+            expected: 8,
+            read: 0,
+            retries: 0,
+        };
+        let mut out = [0; 16];
+        let mut valid = fragment();
+        assert_eq!(valid.read(&mut out).unwrap(), 4);
+        assert_eq!(&out[..4], b"abcd");
+        let received = valid
+            .read_with(&mut out[4..], |url, offset| {
+                assert!(url.ends_with("/v1.2.3/test.zip"));
+                assert_eq!(offset, 4);
+                Ok(mock_response(
+                    "206 Partial Content",
+                    "Content-Length: 4\r\nContent-Range: bytes 4-7/8\r\n",
+                    "efgh",
+                ))
+            })
+            .unwrap();
+        assert_eq!(received, 4);
+        assert_eq!(valid.read(&mut out[8..]).unwrap(), 0);
+        assert_eq!(&out[..8], b"abcdefgh");
+        assert_eq!(valid.retries, 1);
+        for (status, headers) in [
+            ("200 OK", "Content-Length: 8\r\n"),
+            ("206 Partial Content", "Content-Range: bytes 2-7/8\r\n"),
+        ] {
+            let mut invalid = fragment();
+            assert_eq!(invalid.read(&mut out).unwrap(), 4);
+            let result = invalid.read_with(&mut out[4..], |_, _| {
+                Ok(mock_response(status, headers, "abcdefgh"))
+            });
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
+            assert_eq!(invalid.read, 4);
+        }
+    }
 
     fn fixture() -> serde_json::Value {
         json!({"tag_name":"v1.10.0","draft":false,"prerelease":false,"assets":[
@@ -392,7 +725,8 @@ mod tests {
     fn release_manifest_only_accepts_stable_assets_for_this_platform() {
         let mut data =
             json!({"asset":asset_name(),"version":"1.2.0","size":112,"sha256":"a3".repeat(32)});
-        let read = |d: &serde_json::Value| parse_manifest(&serde_json::to_vec(d).unwrap(), "1.1.0");
+        let read =
+            |d: &serde_json::Value| parse_manifest(&serde_json::to_vec(d).unwrap(), "1.1.0", None);
         assert!(matches!(
             read(&data),
             Ok(Check::Available(Update {
@@ -412,6 +746,103 @@ mod tests {
         assert!(read(&data).is_err());
     }
 
+    #[test]
+    fn preview_feed_checks_each_tag_edition_and_digest_without_following_embedded_links() {
+        let feed = format!(
+            r#"<feed xmlns="http://www.w3.org/2005/Atom">
+          <link rel="alternate" href="{WEB}"/>
+          <entry><link rel="alternate" href="{WEB}/tag/v1.9.9"/>
+            <content><link rel="alternate" href="{WEB}/tag/v100.0.0"/></content>
+          </entry>
+          <entry><link rel="alternate" href="{WEB}/tag/v1.10.0"/></entry>
+          <entry><link rel="alternate" href="{WEB}/tag/v1.11.0"/></entry>
+          <entry><link rel="alternate" href="{WEB}/tag/v1.11.0"/></entry>
+          <entry><link rel="alternate" href="{WEB}/tag/v5.0.0/other"/></entry>
+          <entry><link rel="alternate" href="https://example.invalid/tag/v5.0.0"/></entry>
+        </feed>"#
+        );
+        let mut requested = Vec::new();
+        let manifest =
+            json!({"asset":asset_name(),"version":"1.10.0","size":112,"sha256":"b7".repeat(32)});
+        let result = feed_candidates(feed.as_bytes(), "1.9.8", |v| {
+            requested.push(v.to_string());
+            Ok((v.minor == 10).then(|| manifest.to_string().into_bytes()))
+        });
+        assert_eq!(requested, ["1.11.0", "1.10.0"]);
+        let Check::Available(update) = result.unwrap() else {
+            panic!("missing feed update")
+        };
+        assert_eq!(update.version(), "1.10.0");
+        assert!(matches!(
+            update.source,
+            Source::Github {
+                id: None,
+                prerelease: true
+            }
+        ));
+        for (key, value) in [
+            ("version", json!("1.10.0")),
+            ("asset", json!("another-edition.zip")),
+            ("sha256", json!("")),
+            ("size", json!(0)),
+        ] {
+            let mut bad = manifest.clone();
+            bad["version"] = json!("1.11.0");
+            bad[key] = value;
+            let result = feed_candidates(feed.as_bytes(), "1.9.8", |v| {
+                assert_eq!(v.minor, 11);
+                Ok(Some(bad.to_string().into_bytes()))
+            });
+            assert!(result.is_err(), "accepted changed {key}");
+        }
+        assert!(matches!(
+            feed_candidates(feed.as_bytes(), "1.11.0", |_| unreachable!()),
+            Ok(Check::Current)
+        ));
+        assert!(feed_candidates(feed.as_bytes(), "1.9.8", |_| Ok(None)).is_err());
+        let wrong = feed.replacen(WEB, "https://github.com/other/repo/releases", 1);
+        assert!(feed_candidates(wrong.as_bytes(), "1.0.0", |_| unreachable!()).is_err());
+        let dtd = format!("<!DOCTYPE foo>{feed}");
+        assert!(feed_candidates(dtd.as_bytes(), "1.0.0", |_| unreachable!()).is_err());
+    }
+
+    #[test]
+    fn preview_falls_back_on_quota_and_outages_but_rejects_bad_api_metadata() {
+        for status in ["403 Forbidden", "429 Too Many Requests", "502 Bad Gateway"] {
+            let response = mock_response(status, "", "unavailable");
+            assert!(matches!(
+                preview_or_feed(Ok(response), "1.0.0", || Ok(Check::Current)),
+                Ok(Check::Current)
+            ));
+        }
+        assert!(matches!(
+            preview_or_feed(Err("timeout".into()), "1.0.0", || Ok(Check::Current)),
+            Ok(Check::Current)
+        ));
+        for status in ["200 OK", "401 Unauthorized", "404 Not Found"] {
+            let response = mock_response(status, "", "invalid");
+            assert!(preview_or_feed(Ok(response), "1.0.0", || unreachable!()).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a public preview with a matching edition manifest"]
+    fn public_release_feed_resolves_the_published_manifest() {
+        let Check::Available(update) = feed_since("0.0.0").unwrap() else {
+            panic!("missing preview manifest")
+        };
+        let expected =
+            std::env::var("RIFT_TEST_PREVIEW_VERSION").unwrap_or_else(|_| VERSION.into());
+        assert_eq!(update.version(), expected);
+        assert!(matches!(
+            update.source,
+            Source::Github {
+                id: None,
+                prerelease: true
+            }
+        ));
+    }
+
     /// Post-publish smoke test. Fetch and verify the package in a disposable
     /// directory without ever installing or launching the downloaded program.
     #[test]
@@ -429,7 +860,7 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         let progress = Progress::default();
-        let stream = download(id, &update.version).unwrap();
+        let stream = download(id, &update.version, update.size()).unwrap();
         archive::prepare(stream, &update, &progress, dir.path()).unwrap();
         assert_eq!(progress.received(), update.size());
     }

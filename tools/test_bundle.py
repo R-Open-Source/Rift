@@ -24,9 +24,27 @@ class MacBundleTests(unittest.TestCase):
     def test_reject_stale_binary_even_when_build_is_skipped(self, version):
         version.return_value = "Rift 0.0.1\n"
         with self.assertRaises(RuntimeError):
-            bundle.verify_version(self.build)
-        version.return_value = f"Rift {bundle.VERSION}\n"
-        bundle.verify_version(self.build)
+            bundle.verify_version(self.build, "online")
+        version.side_effect = [f"Rift {bundle.VERSION}\n", "online\n", f"Rift {bundle.VERSION}\n", "offline\n"]
+        bundle.verify_version(self.build, "online")
+        with self.assertRaisesRegex(RuntimeError, "offline"):
+            bundle.verify_version(self.build, "online")
+
+    @patch("tools.bundle.subprocess.run")
+    def test_editions_do_not_overwrite_one_another(self, commands):
+        for edition in bundle.EDITIONS:
+            (self.build / "rift").write_bytes(edition.encode())
+            bundle.package_mac(self.build, release_asset=True, edition=edition)
+        outputs = self.build / "updates"
+        self.assertEqual(len(list(outputs.glob("*.zip"))), 2)
+        for edition in bundle.EDITIONS:
+            path = outputs / bundle.asset_name(edition)
+            bundle.verify_archive(path)
+            with zipfile.ZipFile(path) as archive:
+                self.assertEqual(archive.read("Rift.app/Contents/MacOS/rift"), edition.encode())
+                info = plistlib.loads(archive.read("Rift.app/Contents/Info.plist"))
+                self.assertEqual(info["RiftEdition"], edition)
+                self.assertEqual(info["CFBundleIdentifier"], bundle.BUNDLE_ID)
 
     @patch("tools.bundle.subprocess.run")
     @patch("tools.bundle.subprocess.check_output")
@@ -39,15 +57,15 @@ class MacBundleTests(unittest.TestCase):
         del legacy["RiftBuildRoot"]
         info.write_bytes(plistlib.dumps(legacy))
         main = "Contents/MacOS/rift"
-        processes.return_value = f"{first / main}\n"
+        processes.return_value = f"{(first / main).as_posix()}\n"
         (self.build / "rift").write_bytes(b"new app")
         second = bundle.package_mac(self.build)
         self.assertNotEqual(second, first)
         self.assertEqual((first / main).read_bytes(), b"app")
         self.assertEqual((second / main).read_bytes(), b"new app")
-        processes.return_value += f"{second / main}\n"
+        processes.return_value += f"{(second / main).as_posix()}\n"
         self.assertNotIn(bundle.mac_destination(self.build), (first, second))
-        processes.return_value = f"{second / main}\n"
+        processes.return_value = f"{(second / main).as_posix()}\n"
         self.assertEqual(bundle.package_mac(self.build), first)
         self.assertEqual((first / main).read_bytes(), b"new app")
         self.assertIn("--verify", commands.call_args.args[0])
@@ -59,7 +77,7 @@ class MacBundleTests(unittest.TestCase):
         (self.build / "rtermx-plugins" / "plugin.toml").write_text("obsolete")
         (self.build / "rtermx-plugin-s3").write_bytes(b"obsolete")
         app = bundle.package_mac(self.build)
-        files = {str(p.relative_to(app)) for p in app.rglob("*") if p.is_file()}
+        files = {p.relative_to(app).as_posix() for p in app.rglob("*") if p.is_file()}
         self.assertEqual(files, {"Contents/MacOS/rift", "Contents/Info.plist",
                                  "Contents/Resources/rift-icon.png",
                                  *(f"Contents/Resources/Licenses/{name}" for name in bundle.LICENSES)})
@@ -85,7 +103,7 @@ class MacBundleTests(unittest.TestCase):
         del legacy["RiftUpdateFormat"]
         path.write_bytes(plistlib.dumps(legacy))
         exe = current / "Contents/MacOS/rift"
-        processes.return_value = f"{exe}\n"
+        processes.return_value = f"{exe.as_posix()}\n"
         (self.build / "rift").write_bytes(b"next")
         latest = bundle.package_mac(self.build)
         self.assertEqual(latest, self.build / "rift-next/Rift.app")
@@ -102,7 +120,7 @@ class MacBundleTests(unittest.TestCase):
         processes.return_value = ""
         first = bundle.package_mac(self.build)
         exe = first / "Contents/MacOS/rift"
-        processes.return_value = f"{exe}\n"
+        processes.return_value = f"{exe.as_posix()}\n"
         (self.build / "rift").write_bytes(b"new app")
         self.assertEqual(bundle.package_mac(self.build), first)
         self.assertEqual(exe.read_bytes(), b"app")
@@ -117,6 +135,14 @@ class MacBundleTests(unittest.TestCase):
             info = plistlib.loads(archive.read("Rift.app/Contents/Info.plist"))
             self.assertEqual(info["RiftBuild"], data["build"])
             self.assertEqual(info["RiftBuildRoot"], bundle.build_root_id(self.build))
+
+    @patch("tools.bundle.subprocess.run")
+    def test_staging_a_different_edition_does_not_switch_the_development_channel(self, commands):
+        path = self.build / ".rift-updates"
+        for edition in bundle.EDITIONS:
+            bundle.package_mac(self.build, stage_update=True, edition=edition)
+        for edition, name in (("offline", "latest-offline.json"), ("online", "latest.json")):
+            self.assertEqual(json.loads((path / name).read_bytes())["asset"], bundle.asset_name(edition))
 
     @patch("tools.bundle.subprocess.run")
     def test_distributed_asset_has_no_local_update_channel(self, _commands):

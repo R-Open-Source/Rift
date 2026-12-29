@@ -1,0 +1,168 @@
+manifest_version = 2
+app_id = "rift"
+service_id = "rift"
+name = "Rift 连接库同步"
+release = "0.2.6"
+min_reign = "0.4.0-pre.1"
+kind = "service"
+route_major = 1
+api_major = 1
+data_version = 1
+isolation = "personal"
+
+[database]
+engine = "sqlite"
+schema_version = 1
+backup_before_migration = true
+
+[storage]
+files = false
+cache = false
+
+[logging]
+level = "info"
+retention_days = 14
+max_size_mb = 32
+
+[audit]
+enabled = true
+
+[config.read_only]
+kind = "boolean"
+label = "暂停连接库写入，保留读取和设备撤销"
+default = false
+
+[[capabilities]]
+id = "connect"
+label = "识别当前个人空间，验证和配对设备"
+
+[[capabilities]]
+id = "sync"
+label = "读取和更新已配对设备的加密连接库"
+
+[[capabilities]]
+id = "manage"
+label = "启用个人同步，由主设备邀请或移除设备"
+
+[[operations]]
+name = "space.describe"
+mode = "unary"
+codec = "json"
+protection = "transport"
+scope = "rift:connect"
+request_max = 8192
+response_max = 8192
+deadline_ms = 30000
+retry = "safe"
+
+[[operations]]
+name = "bootstrap.create"
+mode = "unary"
+codec = "json"
+protection = "transport"
+scope = "rift:manage"
+request_max = 8192
+response_max = 8192
+deadline_ms = 30000
+retry = "never"
+
+[[operations]]
+name = "identity.bind"
+mode = "bidi"
+codec = "bytes"
+protection = "end_to_end"
+scope = "rift:connect"
+message_max = 1024
+idle_ms = 15000
+lifetime_ms = 30000
+bytes_per_second = 8192
+deadline_ms = 30000
+retry = "never"
+
+[[operations]]
+name = "pairing.get"
+mode = "unary"
+codec = "bytes"
+protection = "end_to_end"
+scope = "rift:connect"
+request_max = 8192
+response_max = 8192
+deadline_ms = 30000
+retry = "safe"
+
+[[operations]]
+name = "devices.enroll"
+mode = "unary"
+codec = "bytes"
+protection = "end_to_end"
+scope = "rift:connect"
+request_max = 8192
+response_max = 8192
+deadline_ms = 30000
+retry = "never"
+
+[[operations]]
+name = "directory.refresh"
+mode = "unary"
+codec = "bytes"
+protection = "end_to_end"
+scope = "rift:connect"
+request_max = 8192
+response_max = 65536
+deadline_ms = 30000
+retry = "safe"
+
+[[operations]]
+name = "devices.invite"
+mode = "unary"
+codec = "bytes"
+protection = "end_to_end"
+scope = "rift:manage"
+request_max = 8192
+response_max = 8192
+deadline_ms = 30000
+retry = "never"
+
+[[operations]]
+name = "devices.remove"
+mode = "unary"
+codec = "bytes"
+protection = "end_to_end"
+scope = "rift:manage"
+request_max = 8192
+response_max = 8192
+deadline_ms = 30000
+retry = "never"
+
+[[operations]]
+name = "devices.leave"
+mode = "unary"
+codec = "bytes"
+protection = "end_to_end"
+scope = "rift:connect"
+request_max = 8192
+response_max = 8192
+deadline_ms = 30000
+retry = "never"
+
+[[operations]]
+name = "library.get"
+mode = "unary"
+codec = "bytes"
+protection = "end_to_end"
+scope = "rift:sync"
+request_max = 8192
+response_max = 2105344
+deadline_ms = 30000
+retry = "safe"
+
+[[operations]]
+name = "library.put"
+mode = "unary"
+codec = "bytes"
+protection = "end_to_end"
+scope = "rift:sync"
+request_max = 2105344
+response_max = 8192
+deadline_ms = 30000
+retry = "keyed"

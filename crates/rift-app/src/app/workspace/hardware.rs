@@ -351,6 +351,7 @@ impl RiftApp {
         let listing = self.active_tab().is_none()
             && !self.showing_credentials()
             && !self.showing_devices()
+            && !self.showing_reign()
             && self.settings.settings().connection_list_view
             && self
                 .store

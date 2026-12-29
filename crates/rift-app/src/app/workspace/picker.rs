@@ -181,8 +181,10 @@ impl RiftApp {
             .collect();
         let mut tabs = Vec::new();
         for tab in self
-            .tabs
-            .iter()
+            .panes
+            .ordered_indices(&self.tabs)
+            .into_iter()
+            .map(|i| &self.tabs[i])
             .filter(|t| !is_utility(t) && !matches!(t.kind, TabKind::NewSession { .. }))
         {
             let title = tab.display_title();

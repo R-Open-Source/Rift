@@ -4,6 +4,8 @@
 
 **SSH 客户端直接内置。** 桌面端与 [Android 和 iOS](docs/mobile.md) 共享 SSH 和终端核心，连接时不要求本机安装 OpenSSH。手机首版提供独立 SSH 直连，支持密码和私钥登录。
 
+**Offline 和 Online 都可以免登录使用。** Offline 不带 Reign。Online 在「连接中心 → 账号与同步」提供可选登录和手动同步。直接打开终端、SSH 或文件传输不需要配置服务器。部署方式和设备权限见 [Reign 接入说明](docs/reign.md)。
+
 从 rTermX 升级时，请首次打开新版 `Rift.app`。Rift 沿用旧配置目录和系统凭据，保留连接、设置和导入的字体。脚本中的命令改用 `rift ctl`，原有 `RTERMX_CONTROL_DIR` 仍然可用。
 
 启动后进入「连接中心」。点开连接会切到对应的终端或文件传输页。默认使用顶部标签。点「＋」打开「新建会话」页，选择「本机终端」才会启动本地 Shell。在「终端设置 → 会话导航」选择「顶栏」或「侧栏」，也可按 **⌘B** 切换。应用记住这项选择，进入连接中心、切换会话或调整窗口大小都不会自动切换布局。
@@ -37,7 +39,10 @@
 - 右键本地或 SSH 标签可以复制会话、重命名或关闭。副本紧挨原标签，使用独立进程。复制本地会话会尝试沿用当前目录，复制 SSH 会沿用登录配置和跳板路径重新连接。共享终端由对端持有进程，只支持重命名和关闭。
 - 标签左侧是关闭按钮和系统图标。空间足够时标题完整显示，空间不足时从中间省略。双击会话名称可直接改名。回车或点别处保存，**Esc** 取消，清空后确认恢复默认名称。改名只影响这个标签，连接中心里的名称保持原样。
 
-## 会话分栏
+## 标签排序与会话分栏
+
+- 在顶栏左右拖动标签，或在侧栏上下拖动，松手后移到指示线的位置。拖到边缘可自动滚动，拖到顶栏末尾空白处可放到最后。数字快捷键按新顺序切换会话。「连接中心」和「文件传输」固定在前面。
+- 同一分栏的标签连在一起，按窗格顺序排列。拖到组外可移动整组，在组内拖动可以调整窗格顺序。单击组内名称可切换焦点。
 
 - 打开两个终端，把顶栏或侧栏里的会话标签拖进终端，看到半透明预览后松开。靠左、靠右并排显示，靠上、靠下上下排列。拖当前标签时，另一个窗格优先显示上次使用的终端。松手前按 **Esc** 可以取消。
 - 拖动分隔线调节大小，双击分隔线恢复均分。把另一个标签拖入任一窗格即可继续拆分。点击窗格切换输入焦点，顶部细线标出当前窗格。
@@ -47,7 +52,7 @@
 
 - 连接中心占用主工作区，不计入会话数。已打开的终端和文件传输继续在后台运行。点顶部标签、侧栏的会话或按 Esc 可切回原处。
 - 会话标签和「＋」使用顶栏，标签过多时可横向滚动。连接中心的搜索、协议筛选、视图切换和「新建连接」在下方单独一行。也可按 **⌘N / Ctrl+Shift+N** 新建连接。
-- 连接中心可以切换「连接」「登录凭据」「远程设备」。分组只在「连接」页展示。顶部卡片列出分组名和连接数，点击筛选，再点一次恢复全部。分组过多时可横向滚动或点击翻页。点「…」可以搜索、新建、重命名或移除分组。移除分组会将成员移到「未分组」，保留连接和凭据。
+- 连接中心可以切换「连接」「登录凭据」「远程设备」，Online 另有「账号与同步」。分组只在「连接」页展示。顶部卡片列出分组名和连接数，点击筛选，再点一次恢复全部。分组过多时可横向滚动或点击翻页。点「…」可以搜索、新建、重命名或移除分组。移除分组会将成员移到「未分组」，保留连接和凭据。
 - 下方统一展示连接，不再按分组或协议重复分段。置顶连接在前，名称忽略大小写并按数字大小排序。`user@host` 先比较完整用户名，再比较主机和端口。例如 `ifly@host`、`ifly3@host`、`ifly10@host` 依次排列。搜索时按匹配度排序。
 - 本机直接显示系统图标。SSH 首次登录后会记住识别到的系统，连接中心、标签和会话搜索使用同一套图标。各桌面平台复用现有 SSH 连接，在独立的非交互通道读取系统名称和发行版信息。服务器禁用命令通道时尝试识别登录欢迎语。无法判断时保留通用图标。浏览连接中心不会主动登录主机。
 - Linux 优先按 `os-release` 的 `ID` 显示发行版图标，没有对应图标时再按 `ID_LIKE` 的顺序匹配。CachyOS 等 Arch 衍生版使用 Arch 图标。已保存的 SSH 主机在下次登录时自动刷新图标。
@@ -114,7 +119,7 @@ Rift 用内置客户端建立 SSH 连接。桌面版读取已有的 `~/.ssh/know
 
 ## 远程终端与 RiftServer
 
-两台电脑上的 Rift 可以共享正在运行的本地或已认证 SSH 终端。服务端支持 Docker 自建，详见[部署、配对和同步说明](docs/rift-server.md)。请在两端安装包含远程设备功能的版本。
+远程终端由独立 RiftServer 配对和主机共享开关控制。登录 Reign 不会自动授权终端。两台电脑上的 Rift 可以共享正在运行的本地或已认证 SSH 终端。服务端支持 Docker 自建，详见[部署、配对和同步说明](docs/rift-server.md)。请在两端安装包含远程设备功能的版本。
 
 1. 在「连接中心 → 远程设备」填入 RiftServer 生成的首台配对码。主设备配对后，点「复制配对码」邀请下一台电脑。
 2. 在主机选中要共享的会话，设置「只读」或「可输入」。默认关闭。另一台电脑点击对应终端即可接入原生标签页，关闭查看端标签不会结束原进程。
@@ -285,10 +290,10 @@ Powerline 圆角和箭头按字符格绘制。btop 等全屏程序大面积使�
 
 ## 应用内更新
 
-点右下角齿轮，在「更新通道」选择「正式版」或「预发布版」，再点「检查更新」查询 [GitHub Releases](https://github.com/R-Open-Source/Rift/releases)。正式版通道只检查正式发布。默认的预发布版通道同时检查正式版与预发布版，选择兼容本机的较新版本。`rift --version` 查看当前版本，`rift --check-update` 按已保存通道检查 GitHub。
+点右下角齿轮，在「更新通道」选择「正式版」或「预发布版」，再点「检查更新」查询 [GitHub Releases](https://github.com/R-Open-Source/Rift/releases)。正式版通道只检查正式发布。默认的预发布版通道同时检查正式版与预发布版，选择兼容本机的较新版本。`rift --version` 查看当前版本，`rift --edition` 区分 Offline 和 Online，`rift --check-update` 按已保存通道检查 GitHub。
 
-- 启动后和连续运行期间每 12 小时按所选通道自动检查更新。仅在点击安装后下载。关闭「自动检查」仍可手动检查。发现新版时齿轮上出现小圆点。本地开发包的更新单独显示。
-- 客户端固定使用官方仓库，校验系统架构、版本、文件名、大小、SHA-256 和压缩包内容。正式版通道遇到 GitHub API 限流时尝试同一仓库的正式版清单。SHA-256 用于校验文件完整性，发布者信任依赖仓库和 HTTPS。
+- Online 在启动后和连续运行期间每 12 小时按所选通道自动检查更新。Offline 只手动检查。两版分别更新，0.2.5 及以前版本沿用原包名升级到可免登录的 Online。仅在点击安装后下载。关闭「自动检查」仍可手动检查。发现新版时齿轮上出现小圆点。本地开发包的更新单独显示。
+- 客户端固定使用官方仓库，校验系统架构、版本、文件名、大小、SHA-256 和压缩包内容。GitHub API 暂时不可用或达到请求上限时，正式版通道只查询同一仓库的正式版清单。预发布版通道会从该仓库的发布订阅源读取版本号，并核对对应版本和发行类型的清单。SHA-256 用于校验文件完整性，发布者信任依赖仓库和 HTTPS。
 - 新版先在安装目录旁校验，再整体替换程序，连接、密钥和字体目录保持原样。macOS 还会校验应用标识、版本、代码签名和已有的签名团队。macOS 和 Linux 通过文件系统原子交换，Windows 先移开旧程序再还原到同一路径。安装目录需要有写权限。
 - 更新就绪后可点「重启更新」或「撤销更新」，也可以保留当前会话，等下次手动启动。若有活动终端或端口转发，重启前会列出影响并要求确认。进行中的文件操作、远程编辑等任务需要先完成。新版窗口启动成功后原窗口才退出，若启动失败会尝试恢复旧版。
 
@@ -297,7 +302,9 @@ Powerline 圆角和箭头按字符格绘制。btop 等全屏程序大面积使�
 SSH、SFTP、SMB 和 S3 直接编入主程序。工作区声明的最低 Rust 版本为 1.93，建议使用当前稳定版构建。更新时继续沿用原来的连接和系统凭据，旧的扩展目录不会被扫描。可用 Python 3 打包。macOS 默认生成 `target/release/Rift.app`，完成本地临时签名和资源完整性检查。此构建供本机调试使用，未做 Developer ID 签名和公证。
 
 ```bash
-python3 tools/bundle.py --release
+python3 tools/bundle.py --release --edition offline
+# 或构建带可选账号功能的版本
+python3 tools/bundle.py --release --edition online
 ```
 
 macOS 本地开发版会在「终端设置」的版本号旁显示当前运行包的构建时间。即使版本号相同，也可以借此确认当前打开的是哪一版。当前开发版运行时，再次执行打包命令会在同一个构建目录生成 `.rift-updates`。原窗口自动发现后，点击「更新本地版」即可。也可以执行 `python3 tools/bundle.py --release --stage-update` 明确生成本地更新。只有本地开发包在原构建目录中才会读取该目录。首次从没有更新功能或无法识别新版更新包格式的旧包迁移时，打包脚本会保留原窗口使用的应用，另行生成可直接打开的新版应用。请使用脚本最后打印的路径。
@@ -306,22 +313,26 @@ macOS 本地开发版会在「终端设置」的版本号旁显示当前运行�
 
 在 [Releases](https://github.com/R-Open-Source/Rift/releases) 选择标有 Pre-release 的版本。
 
-- **Windows x64** 首次安装请下载 `Rift-Setup-版本号-x64.exe`，按中文向导安装。默认装在当前用户的 `%LOCALAPPDATA%\Programs\Rift`，无需管理员权限。开始菜单里可以启动 Rift，也可以选择创建桌面快捷方式。卸载请使用 Windows「设置 → 应用 → 已安装的应用」，卸载会保留连接配置和系统凭据。
-- **Android ARM64** 下载 `Rift-版本号-android-arm64.apk`，支持 Android 9 及以上版本。使用同一签名的后续版本可覆盖安装。iOS 目前提供 Xcode 工程，详见[移动端说明](docs/mobile.md)。
-- **macOS 和 Linux** 请下载与处理器架构匹配的 ZIP。Windows 也保留免安装 ZIP，应用内更新使用该压缩包。
-- `SHA256SUMS` 可校验所有下载文件。每个 ZIP 还附有同名 JSON 校验清单。应用内的自动检查不会安装预发布版。
+- **macOS** 选 `Rift-版本号-Online-macOS-arm64.dmg` 或同名 Offline 镜像。Intel Mac 选 `x86_64`。退出旧版后，打开 DMG，将 `Rift.app` 拖到「应用程序」，在 Finder 选择「替换」。如果旧版在其他目录，要覆盖原副本就拖到那个目录。安装包为本地签名，尚未通过 Apple 公证。
+- **Windows x64** 下载 `Rift-Setup-版本号-x64.exe`（Online）或 `Rift-Offline-Setup-版本号-x64.exe`，按中文向导安装。默认位置是当前用户的 `%LOCALAPPDATA%\Programs\Rift`。再次运行向导可覆盖安装。卸载保留连接配置和系统凭据。
+- **Android ARM64** 下载 `Rift-版本号-Online-android-arm64.apk` 或相应 Offline 版，支持 Android 9 及以上。使用同一签名即可覆盖安装。iOS 提供 Xcode 工程，详见[移动端说明](docs/mobile.md)。
+- **Linux 和免安装桌面版** 请按架构下载 `rift-系统-架构.zip`（Online）或 `rift-offline-系统-架构.zip`。这些包也用于应用内更新。
+- 同步服务管理员使用 [Reign 服务包](docs/reign.md)。普通用户无需下载 `.reign`、`.rgi` 和公钥文件。
+- `SHA256SUMS` 可校验下载文件。桌面更新 ZIP 各附有同名 JSON 清单。
 
-维护者可手动运行[跨平台打包任务](.github/workflows/preview.yml)，从同一提交构建并校验各平台安装包。任务只有读取源码的权限，文件核对完成后再单独发布。发布后运行 `cargo test -p rift-desktop published_package_passes_the_native_update_path -- --ignored`，可用客户端的更新流程下载并校验当前平台的公开安装包。测试仅解压到临时目录。
+维护者可手动运行[跨平台打包任务](.github/workflows/preview.yml)，从同一提交构建并校验各平台安装包。任务只有读取源码的权限，文件核对完成后再单独发布。发布后运行 `cargo test -p rift-desktop published_package_passes_the_native_update_path -- --ignored`，可用客户端的更新流程下载并校验当前平台的 Offline 包。再加上 `--features online`（放到 `--` 前）验证 Online 包。测试仅解压到临时目录。
 
 ### 准备正式更新
 
 将工作区版本递增到新的正式版本，在各目标系统的原生架构上执行以下命令。
 
 ```bash
-python3 tools/bundle.py --release --update-asset
+python3 tools/bundle.py --release --update-asset --edition both
 ```
 
-Windows x64 构建机安装 Inno Setup 6.5 或更新版本后，运行 `python -m tools.windows_installer` 即可用同一个 ZIP 生成安装向导。仓库内附 [Inno Setup 6.7.1 的简体中文语言文件](vendor/inno-setup/ChineseSimplified.isl)及[许可](vendor/inno-setup/license.txt)，生成安装向导和安装软件时都无需另行下载语言包。
+macOS 生成两份用于 Finder 拖放覆盖的磁盘映像，依次运行 `python3 -m pip install --require-hashes -r tools/dmg-requirements.txt` 和 `python3 -m tools.macos_dmg`。该脚本会挂载检查签名、架构、版本和安装路径，并与 ZIP 逐文件核对。
+
+Windows x64 构建机安装 Inno Setup 6.5 或更新版本后，运行 `python -m tools.windows_installer` 即可分别从两份 ZIP 生成对应的安装向导。仓库内附 [Inno Setup 6.7.1 的简体中文语言文件](vendor/inno-setup/ChineseSimplified.isl)及[许可](vendor/inno-setup/license.txt)，生成安装向导和安装软件时都无需另行下载语言包。
 
 `target/release/updates/` 下会生成对应平台的更新包和清单，例如 `rift-macos-aarch64.zip` 和 `rift-macos-aarch64.json`。在 GitHub 创建与工作区版本一致的 `vX.Y.Z` 正式 Release，保持文件名不变，同时附上各平台的 ZIP 和 JSON。先准备好所有文件再发布。该命令只生成文件，不上传或发布。正式分发包不读取本地开发更新。默认 macOS 包只有本地临时签名，需要对外分发时还要完成开发者签名和公证，并以最终包生成清单。
 
@@ -384,10 +395,13 @@ crates/
 ├── rift-mobile/     # Android 和 iOS 共用的终端接口与原生语言绑定
 ├── rift-desktop/    # PTY、系统凭据、本机控制、远程编辑与应用更新
 ├── rift-link/       # 设备配对、加密同步、QUIC 终端传输和路径选择
+├── rift-account/    # 可选 Reign 客户端与同步协议
+├── rift-library/    # 两种同步方式共用的加密与连接库合并
 └── rift-app/        # GPUI 工作区、文本输入、终端绘制与后台操作
 apps/android/          # Kotlin / Jetpack Compose
 apps/ios/              # SwiftUI / UIKit
-server/                # RiftServer 设备目录、SQLite 与私有中继
+server/                # 独立 RiftServer 设备目录、SQLite 与私有中继
+server/reign/          # Reign v2 受管同步服务及签名声明
 tools/bundle.py        # 打包桌面应用
 ```
 
@@ -396,3 +410,5 @@ tools/bundle.py        # 打包桌面应用
 ## License
 
 Copyright © 2026 AyasukaRan · [GNU AGPL v3.0](LICENSE) (AGPL-3.0-only)
+
+Rift 采用系列 [ROUTE-EXCEPTION](ROUTE-EXCEPTION)，允许链接未修改的官方 Route Runtime。Online 客户端和受管服务使用 [Route v1.0.0-pre.2](docs/route/UPSTREAM)，随附[二进制许可](docs/route/BINARY-LICENSE)和[第三方声明](docs/route/THIRD-PARTY-NOTICES)。

@@ -150,6 +150,9 @@ impl RiftApp {
                     cx.notify();
                 });
             }
+            if !cfg!(feature = "online") {
+                return;
+            }
             let mut delay = Duration::from_secs(5);
             loop {
                 cx.background_executor().timer(delay).await;
@@ -205,7 +208,7 @@ impl RiftApp {
         self.updates.check_serial += 1;
         if self.updates.can_check() || matches!(self.updates.state, State::Checking) {
             self.updates.state = State::Idle;
-            if self.settings.settings().auto_check_updates {
+            if cfg!(feature = "online") && self.settings.settings().auto_check_updates {
                 self.check_updates(false, cx);
             }
         }
@@ -336,6 +339,10 @@ impl RiftApp {
             })
         {
             return Err("请先完成文件操作或结束远程编辑，再重启更新");
+        }
+        #[cfg(feature = "online")]
+        if self.reign.busy() {
+            return Err("账号或同步操作还未结束，请稍后重启");
         }
         if self.show_new_profile_modal || self.management.blocks_restart() {
             return Err("请先完成连接或端口转发的编辑和配置，再重启更新");
@@ -497,31 +504,33 @@ impl RiftApp {
                     .child("更新通道")
                     .child(channel),
             )
-            .child(
-                div()
-                    .id("update-auto")
-                    .debug_selector(|| "update-auto".into())
-                    .h(px(32.))
-                    .px(px(5.))
-                    .flex()
-                    .items_center()
-                    .gap(px(7.))
-                    .button_motion()
-                    .rounded(px(7.))
-                    .hover(move |s| s.bg(p.bg_surface_alt))
-                    .text_size(px(12.))
-                    .text_color(p.text_secondary)
-                    .child("自动检查")
-                    .child(workspace::motion::switch(self.ui.motion.frame.automatic, p))
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        app.settings.settings_mut().auto_check_updates = !auto;
-                        app.persist_settings();
-                        if !auto && app.updates.last_check.is_none() {
-                            app.check_updates(true, cx);
-                        }
-                        cx.notify();
-                    })),
-            );
+            .when(cfg!(feature = "online"), |s| {
+                s.child(
+                    div()
+                        .id("update-auto")
+                        .debug_selector(|| "update-auto".into())
+                        .h(px(32.))
+                        .px(px(5.))
+                        .flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .button_motion()
+                        .rounded(px(7.))
+                        .hover(move |s| s.bg(p.bg_surface_alt))
+                        .text_size(px(12.))
+                        .text_color(p.text_secondary)
+                        .child("自动检查")
+                        .child(workspace::motion::switch(self.ui.motion.frame.automatic, p))
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.settings.settings_mut().auto_check_updates = !auto;
+                            app.persist_settings();
+                            if !auto && app.updates.last_check.is_none() {
+                                app.check_updates(true, cx);
+                            }
+                            cx.notify();
+                        })),
+                )
+            });
         let mut color = p.text_secondary;
         let mut fraction = None;
         let message = match &self.updates.state {
@@ -637,6 +646,15 @@ impl RiftApp {
             }
             State::Failed(err) => {
                 color = p.danger;
+                buttons = buttons.child(action_button(
+                    "update-manual",
+                    "手动下载",
+                    false,
+                    p,
+                    cx.listener(|_, _, _, cx| {
+                        cx.open_url("https://github.com/R-Open-Source/Rift/releases")
+                    }),
+                ));
                 err.clone()
             }
             State::Current(label) => label.to_string(),
@@ -678,12 +696,16 @@ impl RiftApp {
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .child("终端设置"),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(p.text_muted)
-                                    .child(format!("v{VERSION}")),
-                            )
+                            .child(div().text_size(px(12.)).text_color(p.text_muted).child(
+                                format!(
+                                    "v{VERSION} · {}",
+                                    if cfg!(feature = "online") {
+                                        "Online"
+                                    } else {
+                                        "Offline"
+                                    }
+                                ),
+                            ))
                             .when_some(self.updates.running_build.as_ref(), |s, date| {
                                 s.child(
                                     div()
@@ -784,16 +806,20 @@ mod tests {
         let check = cx.debug_bounds("update-check").unwrap();
         assert!(check.right() <= px(500.) && build.right() <= px(500.));
         assert!(build.right() <= check.left() || build.bottom() <= check.top());
-        let switch = cx.debug_bounds("update-auto").unwrap().center();
-        cx.simulate_click(switch, gpui::Modifiers::none());
-        cx.run_until_parked();
-        assert!(cx.debug_bounds("running-local-build").is_some());
-        assert!(
-            !SettingsStore::load_or_default(&path)
-                .unwrap()
-                .settings()
-                .auto_check_updates
-        );
+        if cfg!(feature = "online") {
+            let switch = cx.debug_bounds("update-auto").unwrap().center();
+            cx.simulate_click(switch, gpui::Modifiers::none());
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("running-local-build").is_some());
+            assert!(
+                !SettingsStore::load_or_default(&path)
+                    .unwrap()
+                    .settings()
+                    .auto_check_updates
+            );
+        } else {
+            assert!(cx.debug_bounds("update-auto").is_none());
+        }
         let click = |cx: &mut gpui::VisualTestContext, id: &'static str| {
             let button = cx.debug_bounds(id).unwrap();
             cx.simulate_click(button.center(), gpui::Modifiers::none());

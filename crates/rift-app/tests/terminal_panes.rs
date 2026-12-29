@@ -143,6 +143,191 @@ const SECOND: &str = "printf 'READY two'; exec cat > two";
 const MOUSE: &str =
     r"printf '\033[?1049h\033[?1002h\033[?1015h\033[?1006hREADY mouse'; exec cat > mouse";
 
+const THIRD: &str = "printf 'READY third'; exec cat > three";
+
+fn start_tab_drag(cx: &mut VisualTestContext, from: &'static str, to: Point<Pixels>) {
+    let start = rect(cx, from).center();
+    cx.simulate_mouse_down(start, Left, Modifiers::none());
+    cx.simulate_mouse_move(start + point(px(6.), px(2.)), Left, Modifiers::none());
+    cx.run_until_parked();
+    cx.simulate_mouse_move(to, Left, Modifiers::none());
+    cx.run_until_parked();
+}
+
+fn toggle_navigation(view: &Entity<RiftApp>, cx: &mut VisualTestContext) {
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-b"
+    } else {
+        "ctrl-shift-b"
+    });
+    settle(view, cx);
+}
+
+#[gpui::test]
+fn dragging_tabs_reorders_both_bars_and_shortcuts_without_switching_shells(
+    cx: &mut TestAppContext,
+) {
+    let (root, view, cx) = open(cx, &[FIRST, SECOND, THIRD]);
+    let original = view.read_with(cx, |app, _| pids(app));
+    click(cx, "tab-select-2");
+    let first = rect(cx, "tab-select-1");
+    let to = point(first.left() + px(24.), first.center().y);
+    start_tab_drag(cx, "tab-select-3", to);
+    assert!(rect(cx, "tab-insert-1").center().x < first.left() + px(4.));
+    assert!(cx.debug_bounds("pane-preview-2").is_none());
+    cx.simulate_mouse_up(to, Left, Modifiers::none());
+    settle(&view, cx);
+    assert!(rect(cx, "tab-select-3").left() < rect(cx, "tab-select-1").left());
+    assert_eq!(view.read_with(cx, |app, _| app.active_tab().unwrap().id), 2);
+    assert!(cx.debug_bounds("tab-insert-1").is_none());
+    cx.simulate_input("still-two");
+    wait_for(&view, cx, |_| {
+        fs::read(root.path().join("two")).is_ok_and(|b| b == b"still-two")
+    });
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-1"
+    } else {
+        "ctrl-shift-1"
+    });
+    settle(&view, cx);
+    assert_eq!(view.read_with(cx, |app, _| app.active_tab().unwrap().id), 3);
+    toggle_navigation(&view, cx);
+    assert!(rect(cx, "tab-select-3").top() < rect(cx, "tab-select-1").top());
+    let second = rect(cx, "tab-select-2");
+    let to = point(second.center().x, second.bottom() - px(5.));
+    start_tab_drag(cx, "tab-select-3", to);
+    assert!(rect(cx, "tab-insert-2").center().y > second.bottom() - px(4.));
+    cx.simulate_mouse_up(to, Left, Modifiers::none());
+    settle(&view, cx);
+    assert!(rect(cx, "tab-select-3").top() > rect(cx, "tab-select-2").top());
+    toggle_navigation(&view, cx);
+    assert!(rect(cx, "tab-select-3").left() > rect(cx, "tab-select-2").left());
+    assert_eq!(view.read_with(cx, |app, _| pids(app)), original);
+    assert!(cx.debug_bounds("pane-divider-1").is_none());
+}
+
+#[gpui::test]
+fn split_tabs_stay_joined_move_as_one_and_reorder_their_panes(cx: &mut TestAppContext) {
+    let (_root, view, cx) = open(cx, &[FIRST, SECOND, THIRD]);
+    let original = view.read_with(cx, |app, _| pids(app));
+    let full = rect(cx, "terminal-viewport");
+    drag(
+        cx,
+        "tab-select-1",
+        point(full.right() - px(60.), full.center().y),
+        Some("pane-preview-3"),
+    );
+    settle(&view, cx);
+    // The existing target keeps its location. The former middle tab cannot
+    // separate the two members of a split.
+    let left = rect(cx, "tab-select-3");
+    let right = rect(cx, "tab-select-1");
+    assert!(rect(cx, "tab-select-2").right() < left.left());
+    assert_eq!(left.right(), right.left());
+    let single = rect(cx, "tab-select-2");
+    drag(
+        cx,
+        "tab-select-1",
+        point(single.left() + px(15.), single.center().y),
+        None,
+    );
+    settle(&view, cx);
+    assert!(rect(cx, "tab-select-1").right() < rect(cx, "tab-select-2").left());
+    assert_eq!(
+        rect(cx, "tab-select-3").right(),
+        rect(cx, "tab-select-1").left()
+    );
+    let other = rect(cx, "tab-select-3");
+    drag(
+        cx,
+        "tab-select-1",
+        point(other.left() + px(24.), other.center().y),
+        None,
+    );
+    settle(&view, cx);
+    assert_eq!(
+        rect(cx, "tab-select-1").right(),
+        rect(cx, "tab-select-3").left()
+    );
+    assert!(rect(cx, "terminal-pane-1").left() < rect(cx, "terminal-pane-3").left());
+    assert_eq!(view.read_with(cx, |app, _| app.active_tab().unwrap().id), 1);
+    click(cx, "tab-select-3");
+    assert_eq!(view.read_with(cx, |app, _| app.active_tab().unwrap().id), 3);
+    assert_eq!(view.read_with(cx, |app, _| pids(app)), original);
+    toggle_navigation(&view, cx);
+    assert_eq!(
+        rect(cx, "tab-select-1").bottom(),
+        rect(cx, "tab-select-3").top()
+    );
+    click(cx, "tab-close-1");
+    settle(&view, cx);
+    assert!(cx.debug_bounds("pane-divider-1").is_none());
+    assert_eq!(view.read_with(cx, |app, _| pids(app)), original[1..]);
+    assert_eq!(view.read_with(cx, |app, _| app.active_tab().unwrap().id), 3);
+    assert!(rect(cx, "tab-select-3").bottom() < rect(cx, "tab-select-2").top());
+}
+
+#[gpui::test]
+fn dragging_through_overflow_reveals_hidden_tabs_and_respects_the_pinned_controls(
+    cx: &mut TestAppContext,
+) {
+    let (_root, view, cx) = open(cx, &[FIRST, SECOND, THIRD, FIRST, SECOND, THIRD]);
+    cx.simulate_resize(size(px(515.), px(380.)));
+    settle(&view, cx);
+    let bounds = rect(cx, "workspace-tabs");
+    let pinned = rect(cx, "show-transfers");
+    assert!(rect(cx, "tab-select-1").left() < bounds.left());
+    let to = point(bounds.left() + px(3.), bounds.center().y);
+    start_tab_drag(cx, "tab-select-6", to);
+    for _ in 0..65 {
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        if rect(cx, "tab-select-1").left() >= bounds.left() {
+            break;
+        }
+    }
+    assert_eq!(rect(cx, "tab-insert-1").left(), bounds.left());
+    cx.simulate_mouse_up(to, Left, Modifiers::none());
+    settle(&view, cx);
+    assert_eq!(rect(cx, "tab-select-6").left(), bounds.left());
+    assert!(rect(cx, "tab-select-6").right() < rect(cx, "tab-select-1").left());
+    assert_eq!(rect(cx, "show-transfers"), pinned);
+    assert_eq!(view.read_with(cx, |app, _| app.active_tab().unwrap().id), 6);
+    cx.simulate_resize(size(px(1350.), px(480.)));
+    settle(&view, cx);
+    let tail = rect(cx, "titlebar-drag-area");
+    drag(cx, "tab-select-6", tail.center(), None);
+    settle(&view, cx);
+    assert!(rect(cx, "tab-select-5").right() < rect(cx, "tab-select-6").left());
+    // A drop on a fixed navigation button must not switch pages or move it.
+    let first = rect(cx, "tab-select-1");
+    let pinned = rect(cx, "show-transfers");
+    drag(cx, "tab-select-6", pinned.center(), None);
+    settle(&view, cx);
+    assert_eq!(rect(cx, "tab-select-1"), first);
+    assert_eq!(rect(cx, "show-transfers"), pinned);
+    assert_eq!(view.read_with(cx, |app, _| app.active_tab().unwrap().id), 6);
+}
+
+#[gpui::test]
+fn cancelling_a_tab_reorder_preserves_order_and_does_not_type_escape(cx: &mut TestAppContext) {
+    let (root, view, cx) = open(cx, &[FIRST, SECOND]);
+    let first = rect(cx, "tab-select-1");
+    let to = point(first.left() + px(22.), first.center().y);
+    start_tab_drag(cx, "tab-select-2", to);
+    assert!(cx.debug_bounds("tab-insert-1").is_some());
+    cx.simulate_keystrokes("escape");
+    cx.simulate_mouse_up(to, Left, Modifiers::none());
+    settle(&view, cx);
+    assert!(cx.debug_bounds("tab-insert-1").is_none());
+    assert_eq!(rect(cx, "tab-select-1"), first);
+    cx.simulate_input("ok");
+    wait_for(&view, cx, |_| {
+        fs::read(root.path().join("two")).is_ok_and(|b| b.ends_with(b"ok"))
+    });
+    assert_eq!(fs::read(root.path().join("two")).unwrap(), b"ok");
+}
+
 #[gpui::test]
 fn drag_tab_resize_focus_close_and_detach_preserve_the_existing_shells(cx: &mut TestAppContext) {
     let (root, view, cx) = open(
@@ -189,6 +374,14 @@ fn drag_tab_resize_focus_close_and_detach_preserve_the_existing_shells(cx: &mut 
         Some("pane-preview-3"),
     );
     settle(&view, cx);
+    assert_eq!(
+        rect(cx, "tab-select-3").right(),
+        rect(cx, "tab-select-2").left()
+    );
+    assert_eq!(
+        rect(cx, "tab-select-2").right(),
+        rect(cx, "tab-select-1").left()
+    );
     let top = rect(cx, "terminal-pane-3");
     let bottom = rect(cx, "terminal-pane-2");
     assert!(top.bottom() <= bottom.top() + px(1.));

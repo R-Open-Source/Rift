@@ -13,6 +13,8 @@ mod icons;
 mod management;
 mod panes;
 mod pointer;
+#[cfg(feature = "online")]
+mod reign;
 mod update;
 mod workspace;
 
@@ -76,6 +78,9 @@ pub enum FocusedTarget {
     ConnectionSearch,
     DeviceName,
     PairCode,
+    ReignOrigin,
+    ReignName,
+    ReignCode,
     GroupQuery,
     SessionSearch,
     FontSearch,
@@ -135,6 +140,8 @@ pub struct RiftApp {
     panes: panes::Panes,
     pointer: pointer::Pointer,
     devices: cloud::Devices,
+    #[cfg(feature = "online")]
+    reign: reign::Panel,
     #[cfg(unix)]
     control: control::LocalControl,
     file_ui: FileUi,
@@ -215,6 +222,8 @@ impl RiftApp {
         let mut app = Self {
             ui: Workspace::default(),
             devices: Default::default(),
+            #[cfg(feature = "online")]
+            reign: Default::default(),
             #[cfg(unix)]
             control: Default::default(),
             vault: rift_desktop::CredentialVault::in_memory(),
@@ -290,10 +299,15 @@ impl RiftApp {
                 .map(|home| PathBuf::from(home).join(".ssh"));
         #[cfg(unix)]
         app.restore_control();
-        if !app.settings.settings().device_paused {
+        #[cfg(feature = "online")]
+        if app.settings.settings().reign_authorized {
+            app.restore_reign(cx);
+        }
+        if cfg!(feature = "online") && !app.settings.settings().device_paused {
             app.restore_device(cx);
         }
         app.ui.unified_titlebar = cfg!(target_os = "macos");
+        app.set_windows_caption(cfg!(windows));
         app.schedule_update_checks(cx);
         app.sync_motion_preference(cx);
         if let Some(note) = startup_note {
@@ -302,6 +316,14 @@ impl RiftApp {
         app
     }
 
+    /// Select the Windows non-client controls when the host supplies a
+    /// transparent native title bar without AppKit traffic lights.
+    pub fn set_windows_caption(&mut self, enabled: bool) {
+        self.ui.windows_caption = enabled;
+        if enabled {
+            self.ui.unified_titlebar = false;
+        }
+    }
     pub fn set_ssh_options(&mut self, options: rift_desktop::SshOptions) {
         self.ssh_options = options;
     }
@@ -894,8 +916,13 @@ impl RiftApp {
         if idx >= self.tabs.len() {
             return None;
         }
+        let adjacent = if self.active_tab == Some(idx) {
+            self.adjacent_session(idx)
+        } else {
+            None
+        };
         let mut removed = self.tabs.remove(idx);
-        let neighbor = self.panes.detach(removed.id);
+        let neighbor = self.panes.closed(removed.id);
         if let TabKind::LocalTerminal { session, .. } = &mut removed.kind {
             session.unpublish();
             if let Some(remote) = session.remote() {
@@ -931,6 +958,7 @@ impl RiftApp {
                 .position(|t| Some(t.id) == picker.flatten()),
             Some(active) if active == idx => neighbor
                 .or(return_tab)
+                .or(adjacent)
                 .and_then(|id| self.tabs.iter().position(|tab| tab.id == id))
                 .or_else(|| Some(idx.min(self.tabs.len() - 1))),
             Some(active) if active > idx => Some(active - 1),
@@ -966,7 +994,7 @@ impl RiftApp {
             return;
         }
         let next = match self.active_tab().map(|t| &t.kind) {
-            None if self.showing_devices() => FocusedTarget::None,
+            None if self.showing_devices() || self.showing_reign() => FocusedTarget::None,
             None => FocusedTarget::ConnectionSearch,
             Some(TabKind::NewSession { .. }) => FocusedTarget::SessionSearch,
             Some(TabKind::LocalTerminal { .. }) => FocusedTarget::TerminalViewport,
@@ -1168,6 +1196,9 @@ impl RiftApp {
                     | FocusedTarget::SessionSearch
                     | FocusedTarget::DeviceName
                     | FocusedTarget::PairCode
+                    | FocusedTarget::ReignName
+                    | FocusedTarget::ReignOrigin
+                    | FocusedTarget::ReignCode
                     | FocusedTarget::FontSearch
                     | FocusedTarget::HostPickerSearch
                     | FocusedTarget::GroupQuery
@@ -1386,6 +1417,16 @@ impl RiftApp {
             }
             FocusedTarget::DeviceName => Some(&mut self.devices.name),
             FocusedTarget::PairCode => Some(&mut self.devices.code),
+            #[cfg(feature = "online")]
+            FocusedTarget::ReignOrigin => Some(&mut self.reign.origin),
+            #[cfg(feature = "online")]
+            FocusedTarget::ReignName => Some(&mut self.reign.name),
+            #[cfg(feature = "online")]
+            FocusedTarget::ReignCode => Some(&mut self.reign.code),
+            #[cfg(not(feature = "online"))]
+            FocusedTarget::ReignOrigin | FocusedTarget::ReignName | FocusedTarget::ReignCode => {
+                None
+            }
             FocusedTarget::ConnectionSearch => Some(&mut self.search_query),
             FocusedTarget::GroupQuery => Some(&mut self.ui.groups.input),
             FocusedTarget::FontSearch => Some(&mut self.fonts.query),

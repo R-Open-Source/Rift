@@ -18,6 +18,8 @@ struct Info {
     executable: String,
     #[serde(rename = "CFBundleShortVersionString")]
     version: String,
+    #[serde(rename = "RiftEdition")]
+    edition: String,
     #[serde(rename = "RiftBuildRoot")]
     local_root: Option<String>,
     #[serde(rename = "RiftBuild")]
@@ -33,6 +35,9 @@ fn read_info(bundle: &Path) -> Result<Info> {
     let info: Info = serde_json::from_slice(&output.stdout).map_err(|_| "应用信息无效")?;
     if !output.status.success() || info.id != BUNDLE_ID || info.executable != "rift" {
         return Err("更新包与当前应用不匹配".into());
+    }
+    if info.edition != super::EDITION {
+        return Err("更新包的 Online / Offline 版本与当前应用不符".into());
     }
     Ok(info)
 }
@@ -72,7 +77,11 @@ impl Location {
             return Ok(None);
         };
         let dir = self.parent().join(".rift-updates");
-        let path = dir.join("latest.json");
+        let path = dir.join(if cfg!(feature = "online") {
+            "latest.json"
+        } else {
+            "latest-offline.json"
+        });
         if dir.is_symlink() || path.is_symlink() {
             return Err("本地更新目录不能是符号链接".into());
         }

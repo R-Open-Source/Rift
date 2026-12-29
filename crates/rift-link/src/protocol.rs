@@ -7,7 +7,7 @@ use std::time::Duration;
 
 pub const CONTROL: &[u8] = b"rift/directory/1";
 pub const TERMINAL: &[u8] = b"rift/terminal/1";
-pub const MAX_DOCUMENT: usize = 2 * 1024 * 1024;
+pub use rift_library::MAX_DOCUMENT;
 pub const MAX_CARD: usize = 16 * 1024;
 pub const MAX_DEVICES: usize = 24;
 pub const MAX_WIRE: usize = MAX_DOCUMENT + 4096;

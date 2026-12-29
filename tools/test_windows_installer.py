@@ -68,6 +68,15 @@ class WindowsInstallerTests(unittest.TestCase):
         self.assertEqual(setup.read_bytes(), b"installer")
         self.assertFalse(list(self.build.rglob("ChineseSimplified.isl")))
 
+    def test_offline_requires_its_own_package_and_record(self):
+        with self.assertRaisesRegex(ValueError, "发行版本"):
+            win.unpack(self.archive, self.payload, "offline")
+        with patch.object(bundle.sys, "platform", "win32"), patch.object(bundle.platform, "machine", return_value="AMD64"):
+            offline = bundle.update_asset(self.build, edition="offline")
+        self.assertEqual(offline.name, "rift-offline-windows-x86_64.zip")
+        self.assertNotEqual(offline, self.archive)
+        win.unpack(offline, self.payload, "offline")
+
     def test_bad_digest_never_reaches_installer(self):
         with self.archive.open("ab") as stream:
             stream.write(b"corrupt")

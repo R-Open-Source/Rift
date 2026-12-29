@@ -1,17 +1,17 @@
 use super::*;
 use gpui::{FontWeight, StatefulInteractiveElement};
 
-fn key(id: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
+pub(in crate::app) fn key(id: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
     let id = id.into();
     div().id(id.clone()).debug_selector(move || id.to_string())
 }
-fn row() -> gpui::Div {
+pub(in crate::app) fn row() -> gpui::Div {
     div().flex().items_center().gap(px(10.)).min_w(px(0.))
 }
-fn col() -> gpui::Div {
+pub(in crate::app) fn col() -> gpui::Div {
     div().flex().flex_col().min_w(px(0.))
 }
-fn panel(p: ThemePalette) -> gpui::Div {
+pub(in crate::app) fn panel(p: ThemePalette) -> gpui::Div {
     col()
         .w_full()
         .flex_shrink_0()
@@ -23,7 +23,7 @@ fn panel(p: ThemePalette) -> gpui::Div {
         .border_color(p.border.opacity(0.72))
         .rounded(px(12.))
 }
-fn title(text: impl Into<SharedString>, p: ThemePalette) -> gpui::Div {
+pub(in crate::app) fn title(text: impl Into<SharedString>, p: ThemePalette) -> gpui::Div {
     div()
         .min_w(px(0.))
         .truncate()
@@ -32,7 +32,7 @@ fn title(text: impl Into<SharedString>, p: ThemePalette) -> gpui::Div {
         .font_weight(FontWeight::SEMIBOLD)
         .child(text.into())
 }
-fn info(text: impl Into<SharedString>, p: ThemePalette) -> gpui::Div {
+pub(in crate::app) fn info(text: impl Into<SharedString>, p: ThemePalette) -> gpui::Div {
     div()
         .min_w(px(0.))
         .text_size(px(12.))
@@ -40,7 +40,7 @@ fn info(text: impl Into<SharedString>, p: ThemePalette) -> gpui::Div {
         .text_color(p.text_secondary)
         .child(text.into())
 }
-fn symbol(icon: Icon, p: ThemePalette) -> gpui::Div {
+pub(in crate::app) fn symbol(icon: Icon, p: ThemePalette) -> gpui::Div {
     div()
         .flex_shrink_0()
         .size(px(34.))

@@ -8,6 +8,8 @@ enum Section {
     Connections,
     Credentials,
     Devices,
+    #[cfg(feature = "online")]
+    Reign,
 }
 
 #[derive(Default)]
@@ -90,6 +92,17 @@ pub(super) fn connection_address(profile: &ConnectionProfile) -> String {
 impl RiftApp {
     pub(in crate::app) fn showing_credentials(&self) -> bool {
         self.active_tab.is_none() && self.ui.library.section == Section::Credentials
+    }
+
+    pub(in crate::app) fn showing_reign(&self) -> bool {
+        #[cfg(feature = "online")]
+        {
+            self.active_tab.is_none() && self.ui.library.section == Section::Reign
+        }
+        #[cfg(not(feature = "online"))]
+        {
+            false
+        }
     }
 
     pub(in crate::app) fn showing_devices(&self) -> bool {
@@ -266,6 +279,10 @@ impl RiftApp {
     ) -> bool {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
+        #[cfg(feature = "online")]
+        if self.showing_reign() {
+            return self.reign_key(event, window, cx);
+        }
         if self.showing_devices() {
             return self.device_key(event, window, cx);
         }
@@ -373,7 +390,15 @@ impl RiftApp {
         let width = available - rail;
         let pad = if width < 540. { 14. } else { 26. };
         let stacked = rail == 0. && width - 2. * pad < 400.;
-        let content = if self.showing_devices() {
+        let auxiliary = self.showing_devices() || self.showing_reign();
+        let content = if auxiliary {
+            #[cfg(feature = "online")]
+            if self.showing_reign() {
+                self.render_reign(width, p, cx)
+            } else {
+                self.render_devices(width, p, cx)
+            }
+            #[cfg(not(feature = "online"))]
             self.render_devices(width, p, cx)
         } else if self.showing_credentials() {
             self.render_keychain(width, p, cx)
@@ -406,7 +431,7 @@ impl RiftApp {
                     .flex_1()
                     .min_w(px(0.))
                     .min_h(px(0.))
-                    .when(stacked && !self.showing_devices(), |s| {
+                    .when(stacked && !auxiliary, |s| {
                         s.child(
                             div()
                                 .mt(px(9.))
@@ -415,16 +440,34 @@ impl RiftApp {
                                 .child(self.library_sections(width - 2. * pad, false, p, cx)),
                         )
                     })
-                    .when(!self.showing_devices() || rail == 0., |s| {
-                        s.child(div().mt(px(10.)).pl(px(pad)).flex_shrink_0().child(
-                            if self.showing_devices() {
-                                self.library_sections((width - 2. * pad).min(264.), false, p, cx)
+                    .when(!auxiliary || rail == 0., |s| {
+                        s.child(
+                            div()
+                                .mt(px(10.))
+                                .pl(px(pad))
+                                .flex_shrink_0()
+                                .child(if auxiliary {
+                                    self.library_sections(
+                                        (width - 2. * pad).min(if cfg!(feature = "online") {
+                                            368.
+                                        } else {
+                                            264.
+                                        }),
+                                        false,
+                                        p,
+                                        cx,
+                                    )
                                     .into_any_element()
-                            } else {
-                                self.library_toolbar(width - pad * 2., rail > 0. || stacked, p, cx)
+                                } else {
+                                    self.library_toolbar(
+                                        width - pad * 2.,
+                                        rail > 0. || stacked,
+                                        p,
+                                        cx,
+                                    )
                                     .into_any_element()
-                            },
-                        ))
+                                }),
+                        )
                     })
                     .child(content),
             )
@@ -438,7 +481,7 @@ impl RiftApp {
         p: ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let labels = vertical || width >= 235.;
+        let labels = vertical || width >= if cfg!(feature = "online") { 335. } else { 235. };
         let mut tabs = element("library-sections")
             .w(px(width))
             .relative()
@@ -483,6 +526,8 @@ impl RiftApp {
                 "远程设备",
                 Icon::Devices,
             ),
+            #[cfg(feature = "online")]
+            (Section::Reign, "library-reign", "账号与同步", Icon::Cloud),
         ] {
             let selected = self.ui.library.section == section;
             let color = if selected { p.accent } else { p.text_secondary };
@@ -518,6 +563,14 @@ impl RiftApp {
                             Section::Credentials if !app.showing_credentials() => {
                                 app.open_keychain(cx)
                             }
+                            #[cfg(feature = "online")]
+                            Section::Reign if !app.showing_reign() => {
+                                app.enter_library(false);
+                                app.ui.library.section = Section::Reign;
+                                app.set_focused_target(FocusedTarget::None);
+                                app.sync_text_editor();
+                                cx.notify();
+                            }
                             Section::Devices if !app.showing_devices() => {
                                 app.show_devices(window, cx)
                             }
@@ -546,6 +599,8 @@ impl RiftApp {
         };
         let sections = if rail {
             0.
+        } else if cfg!(feature = "online") {
+            if width >= 755. { 360. } else { 120. }
         } else if width >= 755. {
             254.
         } else {

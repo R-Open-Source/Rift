@@ -675,6 +675,9 @@ pub struct AppSettings {
     pub device_paused: bool,
     #[serde(default)]
     pub sync_connections: bool,
+    /// A login was explicitly authorized. No token, issuer or user id is stored here.
+    #[serde(default)]
+    pub reign_authorized: bool,
     /// Background checks only fetch public release metadata. Installation is manual.
     #[serde(default = "default_auto_check_updates")]
     pub auto_check_updates: bool,
@@ -761,6 +764,7 @@ impl Default for AppSettings {
             device_paired: false,
             device_paused: false,
             sync_connections: false,
+            reign_authorized: false,
             auto_check_updates: default_auto_check_updates(),
             update_channel: UpdateChannel::default(),
             terminal_animations: default_terminal_animations(),

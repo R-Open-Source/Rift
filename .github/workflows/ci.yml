@@ -19,7 +19,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # Reserve the ARM runner pool for native app packages and iOS
+        # simulators. Run the same Mac test suite on the Intel build host.
+        os: [ubuntu-latest, macos-15-intel]
 
     steps:
       - uses: actions/checkout@v4
@@ -62,11 +64,32 @@ jobs:
             fi
           done
 
+      - name: Validate both editions and installer boundaries
+        run: |
+          python3 -B -m unittest tools.test_bundle tools.test_windows_installer
+          # Match crate names only. On macOS, foreign-types contains the
+          # substring "reign-" and is also present in a clean offline build.
+          for crate in rift-app rift-mobile; do
+            deps="$(cargo tree --locked -e normal,build --prefix none --no-default-features -p "$crate")"
+            if grep -E '^(reign-[^ ]+|rift-account|route-sdk) ' <<<"$deps"; then exit 1; fi
+            online="$(cargo tree --locked -e normal,build --prefix none --features online -p "$crate")"
+            grep '^reign-client ' <<<"$online"
+            grep '^route-sdk ' <<<"$online"
+          done
+
       - name: Run Clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        run: |
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked -p rift-app -p rift-mobile --features online --all-targets -- -D warnings
 
       - name: Run workspace tests
-        run: cargo test --locked --workspace
+        run: |
+          cargo test --locked --workspace
+          cargo test --locked -p rift-app -p rift-mobile -p rift-desktop --features online --lib
+
+      - name: Check rendered title bar and optional account page
+        if: runner.os == 'macOS'
+        run: RIFT_CAPTURE_EDITIONS=1 cargo test --locked -p rift-app --features online --test text_rendering
 
   windows:
     name: Check Windows application
@@ -80,6 +103,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --locked -p rift-app --bin rift
+      - run: cargo build --locked -p rift-app --bin rift --features online
+      - name: Verify the native Windows caption and control hit tests
+        shell: pwsh
+        timeout-minutes: 3
+        run: ./tools/check-windows-frame.ps1 -Executable ./target/debug/rift.exe
       - name: Check Windows hardware summary
         shell: powershell
         timeout-minutes: 2

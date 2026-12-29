@@ -114,6 +114,7 @@ private fun Connections(model: SessionModel) {
                 }
                 Text("Rift", fontSize = 21.sp, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.weight(1f))
+                AccountAction(model)
                 if (editing) {
                     Text("SSH", color = Accent, fontWeight = FontWeight.Medium, fontSize = 12.sp,
                         modifier = Modifier.background(Accent.copy(alpha = 0.1f), RoundedCornerShape(8.dp))

@@ -8,7 +8,14 @@ signer="$HOME/Library/Application Support/Rift/Signing/Android/RiftAndroidSigner
 [[ "$(uname -s)" == Darwin && -x "$signer" && -z "${CI:-}" ]] || { echo "请在保管发行签名的 Mac 上运行" >&2; exit 1; }
 version=$(awk -F'"' '/^version = /{print $2;exit}' Cargo.toml)
 unsigned=apps/android/app/build/outputs/apk/release/app-release-unsigned.apk
-release="target/release/updates/Rift-$version-android-arm64.apk"
+edition=$(unzip -p "$unsigned" assets/rift-edition)
+case "$edition" in
+    offline) label=Offline ;;
+    online) label=Online ;;
+    *) echo "无法确认 Android 发行版本" >&2;exit 1 ;;
+esac
+[[ "$edition" == "$(cat apps/generated/android/assets/rift-edition)" && "$edition" == "${1:-$edition}" ]] || { echo "Android 发行版本不符" >&2; exit 1; }
+release="${CARGO_TARGET_DIR:-target}/release/updates/Rift-$version-$label-android-arm64.apk"
 [[ ! -e "$release" ]] || { echo "同版本文件已存在，请先核对保留版本" >&2; exit 1; }
 info=$("$tools/aapt2" dump badging "$unsigned")
 grep -F "name='org.ropensource.rift'" <<< "$info" | grep -F "versionName='$version'" >/dev/null
@@ -17,7 +24,7 @@ if grep -q '^application-debuggable' <<< "$info"; then echo "不能发布调试�
 "$tools/zipalign" -c -P 16 4 "$unsigned"
 mkdir -p "$(dirname "$release")"
 stage=$(mktemp -d "$(dirname "$release")/.apk.XXXXXXXX")
-trap 'rm -f "$stage/signed.apk"; rmdir "$stage"' EXIT
+trap 'if [[ -f "$stage/signed.apk" ]]; then unlink "$stage/signed.apk"; fi; rmdir "$stage"' EXIT
 "$signer" --sign "$unsigned" "$stage/signed.apk"
 "$tools/zipalign" -c -P 16 4 "$stage/signed.apk"
 cert=$("$tools/apksigner" verify --print-certs "$stage/signed.apk" | awk '/certificate SHA-256 digest:/ {print $NF}')

@@ -1,0 +1,36 @@
+Route linking permission, version 1.0
+
+Additional permission under section 7 of the GNU Affero General Public
+License, version 3 only (AGPLv3)
+
+Copyright holders who apply this permission to their material permit you
+to compile, link or combine that material with the unmodified official
+Route Runtime binary libraries distributed by R Open Source through
+https://github.com/R-Open-Source/Route-SDK/releases, and to run, modify
+and convey the resulting work, subject to the following terms.
+
+For purposes of this permission, an official Route Runtime remains
+unmodified when it is subjected to ordinary linking, relocation, dead
+code removal, symbol stripping, code signing or application packaging.
+
+You may omit the implementation source of just those Route Runtime
+binaries from the Corresponding Source you supply or offer under
+sections 6 and 13 of AGPLv3. This permission does not require those
+binaries themselves to be licensed under AGPLv3. All other requirements
+of AGPLv3 remain in effect. In particular, provide the complete
+Corresponding Source for the covered software, including your changes,
+the public SDK bindings, interface definitions and the scripts needed
+to build the combination. Identify the version of the Route Runtime
+used and the location of the matching official binary and its license.
+
+This permission does not apply to other proprietary libraries. It
+does not by itself grant any rights in the Route Runtime. See the
+separate Route Runtime binary license for those rights.
+
+You may remove this additional permission as provided by section 7.
+If you modify covered files, you may extend this permission to your
+changes if you have the necessary rights. You are not required to do so.
+
+AyasukaRan applies this additional permission to the material they
+license under AGPLv3 in this distribution. It does not change the terms
+of third-party components.

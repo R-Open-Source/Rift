@@ -13,10 +13,17 @@ case "${1:-}" in
     ios|simulator|device) platform=ios; lang=swift ;;
     *) echo "Usage: tools/mobile.sh android|ios|simulator|device" >&2; exit 1 ;;
 esac
+edition="${2:-${RIFT_EDITION:-offline}}"
+features=(--no-default-features)
+case "$edition" in
+    online) features+=(--features online);;
+    offline) ;;
+    *) echo "Choose offline or online" >&2; exit 1 ;;
+esac
 generated="$PWD/apps/generated/$platform"
 mkdir -p "$generated"
 cargo build --locked -p rift-mobile --bin rift-bindgen --features bindings
-cargo build --locked -p rift-mobile --lib
+cargo build --locked -p rift-mobile --lib "${features[@]}"
 "$target/debug/rift-bindgen" generate --metadata-no-deps --language "$lang" --config crates/rift-mobile/uniffi.toml \
     --no-format --out-dir "$generated" "$target/debug/$library"
 
@@ -38,12 +45,13 @@ if [[ "$platform" == android ]]; then
         cargo_target=$(echo "$triple" | tr '[:lower:]-' '[:upper:]_')
         env "AR_${triple//-/_}=$toolchain/llvm-ar" "CC_${triple//-/_}=$prefix-clang" \
             "CXX_${triple//-/_}=$prefix-clang++" "CARGO_TARGET_${cargo_target}_LINKER=$prefix-clang" \
-            cargo build --locked -p rift-mobile --lib --release --target "$triple"
+            cargo build --locked -p rift-mobile --lib "${features[@]}" --release --target "$triple"
         mkdir -p "$generated/jniLibs/$abi"
         cp "$target/$triple/release/librift_mobile.so" "$generated/jniLibs/$abi/"
         "$toolchain/llvm-strip" --strip-debug "$generated/jniLibs/$abi/librift_mobile.so"
     done
-    mkdir -p "$generated/res/drawable-nodpi"
+    mkdir -p "$generated/assets" "$generated/res/drawable-nodpi"
+    printf '%s\n' "$edition" > "$generated/assets/rift-edition"
     cp crates/rift-app/icons/rift.png "$generated/res/drawable-nodpi/rift.png"
 else
     [[ "$(uname -s)" == Darwin ]] || { echo "iOS requires Xcode on macOS" >&2; exit 1; }
@@ -56,6 +64,9 @@ else
     version=$(awk -F'"' '/^version = /{print $2;exit}' Cargo.toml)
     number=$(echo "$version" | awk -F. '{print $1*1000000+$2*1000+$3}')
     printf 'MARKETING_VERSION = %s\nCURRENT_PROJECT_VERSION = %s\n' "$version" "$number" > "$generated/Version.xcconfig"
+    if [[ "$edition" == online ]]; then
+        echo 'SWIFT_ACTIVE_COMPILATION_CONDITIONS = $(inherited) RIFT_ONLINE' >> "$generated/Version.xcconfig"
+    fi
     sim=aarch64-apple-ios-sim
     if [[ "$(uname -m)" == x86_64 ]]; then sim=x86_64-apple-ios; fi
     case "$1" in
@@ -66,7 +77,7 @@ else
     for triple in "${triples[@]}"; do
         dest=iphoneos
         if [[ "$triple" == "$sim" ]]; then dest=iphonesimulator; fi
-        cargo build --locked -p rift-mobile --lib --release --target "$triple"
+        cargo build --locked -p rift-mobile --lib "${features[@]}" --release --target "$triple"
         mkdir -p "$generated/$dest"
         cp "$target/$triple/release/librift_mobile.a" "$generated/$dest/"
     done

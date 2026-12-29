@@ -15,9 +15,22 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
 type Result<T> = std::result::Result<T, String>;
 
+pub const EDITION: &str = if cfg!(feature = "online") {
+    "online"
+} else {
+    "offline"
+};
+
 fn asset_name() -> String {
+    // Keep the pre-edition name for the optional online product, so older
+    // installations still find an update. Offline never offers that archive.
+    let product = if cfg!(feature = "online") {
+        "rift"
+    } else {
+        "rift-offline"
+    };
     format!(
-        "rift-{}-{}.zip",
+        "{product}-{}-{}.zip",
         std::env::consts::OS,
         std::env::consts::ARCH
     )

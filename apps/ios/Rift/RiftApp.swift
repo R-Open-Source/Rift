@@ -39,6 +39,9 @@ struct RiftApp: App {
 private struct Connections: View {
     @ObservedObject var model: SessionModel
     @State private var removing: Host?
+    #if RIFT_ONLINE
+    @State private var showingAccount = false
+    #endif
     @State private var pickingKey = false
     @State private var reveal = false
     @FocusState private var addressFocused: Bool
@@ -60,6 +63,14 @@ private struct Connections: View {
                     }
                     Text("Rift").font(.system(size: 21, weight: .bold))
                     Spacer()
+                    #if RIFT_ONLINE
+                    Button { showingAccount = true } label: {
+                        Image(systemName: "person.crop.circle").font(.system(size: 20))
+                            .foregroundStyle(Color.subtle).frame(width: 40, height: 40)
+                    }
+                    .accessibilityLabel("账号与同步").accessibilityIdentifier("reign.open")
+                    .sheet(isPresented: $showingAccount) { AccountSheet(model: model) }
+                    #endif
                     if model.editing {
                         Text("SSH").font(.system(size: 12, weight: .medium)).foregroundStyle(Color.ink)
                             .padding(.horizontal, 11).padding(.vertical, 7)

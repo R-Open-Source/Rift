@@ -210,11 +210,12 @@ fn get(url: String, archive: bool) -> Result<Response> {
 
 fn request(url: &str, archive: bool, offset: u64) -> Result<Response> {
     let api_metadata = url.starts_with(RELEASES) && !archive;
+    let atom = url == format!("{WEB}.atom");
     let client = Client::builder()
         .user_agent(concat!("rift/", env!("CARGO_PKG_VERSION")))
         .https_only(true)
         .redirect(Policy::custom(move |attempt| {
-            if !api_metadata && attempt.previous().len() < 5 && allowed(attempt.url()) {
+            if !api_metadata && !atom && attempt.previous().len() < 5 && allowed(attempt.url()) {
                 attempt.follow()
             } else {
                 attempt.stop()
@@ -234,6 +235,8 @@ fn request(url: &str, archive: bool, offset: u64) -> Result<Response> {
             ACCEPT,
             if api_metadata {
                 "application/vnd.github+json"
+            } else if atom {
+                "application/atom+xml"
             } else {
                 "application/octet-stream"
             },
@@ -291,10 +294,16 @@ struct Manifest {
     sha256: String,
 }
 
-fn parse_manifest(bytes: &[u8], current: &str) -> Result<Check> {
+fn parse_manifest(bytes: &[u8], current: &str, tag: Option<&semver::Version>) -> Result<Check> {
     let manifest: Manifest = serde_json::from_slice(bytes).map_err(|_| "无法读取更新清单")?;
     let v = version(&manifest.version)?;
-    if manifest.asset != asset_name() || !v.pre.is_empty() || !v.build.is_empty() {
+    if manifest.asset != asset_name()
+        || !v.build.is_empty()
+        || match tag {
+            Some(expected) => *expected != v,
+            None => !v.pre.is_empty(),
+        }
+    {
         return Err("更新清单与当前平台或发布渠道不匹配".into());
     }
     if !v.cmp_precedence(&version(current)?).is_gt() {
@@ -306,7 +315,9 @@ fn parse_manifest(bytes: &[u8], current: &str) -> Result<Check> {
         &manifest.sha256,
         Source::Github {
             id: None,
-            prerelease: false,
+            // The feed does not distinguish stable and preview releases.
+            // Treat these as previews and keep the stable channel on /latest.
+            prerelease: tag.is_some(),
         },
     )
     .map(Check::Available)
@@ -317,29 +328,115 @@ pub(super) fn published() -> Result<Check> {
 }
 
 fn published_since(current: &str) -> Result<Check> {
-    let response = get(format!("{RELEASES}?per_page=20"), false)?;
-    parse_published(&metadata(response)?, current)
+    let api = get(format!("{RELEASES}?per_page=20"), false);
+    preview_or_feed(api, current, || feed_since(current))
+}
+
+fn preview_or_feed(
+    response: Result<Response>,
+    current: &str,
+    fallback: impl FnOnce() -> Result<Check>,
+) -> Result<Check> {
+    match response {
+        Ok(r) if !unavailable(r.status()) => parse_published(&metadata(r)?, current),
+        _ => fallback(),
+    }
+}
+
+fn unavailable(status: StatusCode) -> bool {
+    status.is_server_error()
+        || matches!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::FORBIDDEN
+        )
+}
+
+// The public release feed remains available to clients on a shared API quota.
+// Only accept plain version tags in top-level entries. Downloads are constructed
+// from the fixed origin and our own edition, never from a link in the feed.
+fn feed_since(current: &str) -> Result<Check> {
+    let feed = metadata(get(format!("{WEB}.atom"), false)?)?;
+    let name = asset_name().replace(".zip", ".json");
+    feed_candidates(&feed, current, |tag| {
+        let response = get(format!("{WEB}/download/v{tag}/{name}"), false)?;
+        if response.status() == StatusCode::NOT_FOUND {
+            Ok(None)
+        } else {
+            metadata(response).map(Some)
+        }
+    })
+}
+
+fn feed_candidates(
+    bytes: &[u8],
+    current: &str,
+    mut fetch: impl FnMut(&semver::Version) -> Result<Option<Vec<u8>>>,
+) -> Result<Check> {
+    const ATOM: &str = "http://www.w3.org/2005/Atom";
+    const INVALID: &str = "无法确认 GitHub 发布订阅源";
+    let doc = roxmltree::Document::parse_with_options(
+        std::str::from_utf8(bytes).map_err(|_| INVALID)?,
+        roxmltree::ParsingOptions {
+            nodes_limit: 8192,
+            ..Default::default()
+        },
+    )
+    .map_err(|_| INVALID)?;
+    let feed = doc.root_element();
+    if !feed.has_tag_name((ATOM, "feed"))
+        || !feed.children().any(|node| {
+            node.has_tag_name((ATOM, "link"))
+                && node.attribute("rel") == Some("alternate")
+                && node.attribute("href") == Some(WEB)
+        })
+    {
+        return Err(INVALID.into());
+    }
+    let prefix = format!("{WEB}/tag/v");
+    let mut versions: Vec<_> = feed
+        .children()
+        .filter(|e| e.has_tag_name((ATOM, "entry")))
+        .filter_map(|e| {
+            let link = e.children().find(|n| {
+                n.has_tag_name((ATOM, "link")) && n.attribute("rel") == Some("alternate")
+            })?;
+            let raw = link.attribute("href")?.strip_prefix(&prefix)?;
+            let tag = version(raw).ok()?;
+            (tag.build.is_empty() && raw.len() <= 96 && tag.to_string() == raw).then_some(tag)
+        })
+        .collect();
+    if versions.is_empty() {
+        return Err(INVALID.into());
+    }
+    versions.sort_unstable_by(|a, b| b.cmp(a));
+    versions.dedup();
+    let installed = version(current)?;
+    let mut missing = None;
+    // Bound extra lookups when a new platform has no historical assets.
+    for tag in versions
+        .iter()
+        .take(4)
+        .take_while(|v| v.cmp_precedence(&installed).is_gt())
+    {
+        if let Some(bytes) = fetch(tag)? {
+            return parse_manifest(&bytes, current, Some(tag));
+        }
+        missing.get_or_insert_with(|| format!("GitHub v{tag} 暂未提供适用于本机的更新包"));
+    }
+    missing.map_or(Ok(Check::Current), Err)
 }
 
 pub(super) fn latest() -> Result<Check> {
     match get(format!("{RELEASES}/latest"), false) {
         Ok(response) if response.status() == StatusCode::NOT_FOUND => Ok(Check::NoRelease),
-        Ok(response)
-            if !response.status().is_server_error()
-                && !matches!(
-                    response.status(),
-                    StatusCode::TOO_MANY_REQUESTS | StatusCode::FORBIDDEN
-                ) =>
-        {
-            parse(&metadata(response)?, VERSION)
-        }
+        Ok(response) if !unavailable(response.status()) => parse(&metadata(response)?, VERSION),
         _ => {
             let name = asset_name().replace(".zip", ".json");
             let response = get(format!("{WEB}/latest/download/{name}"), false)?;
             if response.status() == StatusCode::NOT_FOUND {
                 return Ok(Check::NoRelease);
             }
-            parse_manifest(&metadata(response)?, VERSION)
+            parse_manifest(&metadata(response)?, VERSION, None)
         }
     }
 }
@@ -628,7 +725,8 @@ mod tests {
     fn release_manifest_only_accepts_stable_assets_for_this_platform() {
         let mut data =
             json!({"asset":asset_name(),"version":"1.2.0","size":112,"sha256":"a3".repeat(32)});
-        let read = |d: &serde_json::Value| parse_manifest(&serde_json::to_vec(d).unwrap(), "1.1.0");
+        let read =
+            |d: &serde_json::Value| parse_manifest(&serde_json::to_vec(d).unwrap(), "1.1.0", None);
         assert!(matches!(
             read(&data),
             Ok(Check::Available(Update {
@@ -646,6 +744,103 @@ mod tests {
         data["version"] = json!("2.0.0");
         data["asset"] = json!("other.zip");
         assert!(read(&data).is_err());
+    }
+
+    #[test]
+    fn preview_feed_checks_each_tag_edition_and_digest_without_following_embedded_links() {
+        let feed = format!(
+            r#"<feed xmlns="http://www.w3.org/2005/Atom">
+          <link rel="alternate" href="{WEB}"/>
+          <entry><link rel="alternate" href="{WEB}/tag/v1.9.9"/>
+            <content><link rel="alternate" href="{WEB}/tag/v100.0.0"/></content>
+          </entry>
+          <entry><link rel="alternate" href="{WEB}/tag/v1.10.0"/></entry>
+          <entry><link rel="alternate" href="{WEB}/tag/v1.11.0"/></entry>
+          <entry><link rel="alternate" href="{WEB}/tag/v1.11.0"/></entry>
+          <entry><link rel="alternate" href="{WEB}/tag/v5.0.0/other"/></entry>
+          <entry><link rel="alternate" href="https://example.invalid/tag/v5.0.0"/></entry>
+        </feed>"#
+        );
+        let mut requested = Vec::new();
+        let manifest =
+            json!({"asset":asset_name(),"version":"1.10.0","size":112,"sha256":"b7".repeat(32)});
+        let result = feed_candidates(feed.as_bytes(), "1.9.8", |v| {
+            requested.push(v.to_string());
+            Ok((v.minor == 10).then(|| manifest.to_string().into_bytes()))
+        });
+        assert_eq!(requested, ["1.11.0", "1.10.0"]);
+        let Check::Available(update) = result.unwrap() else {
+            panic!("missing feed update")
+        };
+        assert_eq!(update.version(), "1.10.0");
+        assert!(matches!(
+            update.source,
+            Source::Github {
+                id: None,
+                prerelease: true
+            }
+        ));
+        for (key, value) in [
+            ("version", json!("1.10.0")),
+            ("asset", json!("another-edition.zip")),
+            ("sha256", json!("")),
+            ("size", json!(0)),
+        ] {
+            let mut bad = manifest.clone();
+            bad["version"] = json!("1.11.0");
+            bad[key] = value;
+            let result = feed_candidates(feed.as_bytes(), "1.9.8", |v| {
+                assert_eq!(v.minor, 11);
+                Ok(Some(bad.to_string().into_bytes()))
+            });
+            assert!(result.is_err(), "accepted changed {key}");
+        }
+        assert!(matches!(
+            feed_candidates(feed.as_bytes(), "1.11.0", |_| unreachable!()),
+            Ok(Check::Current)
+        ));
+        assert!(feed_candidates(feed.as_bytes(), "1.9.8", |_| Ok(None)).is_err());
+        let wrong = feed.replacen(WEB, "https://github.com/other/repo/releases", 1);
+        assert!(feed_candidates(wrong.as_bytes(), "1.0.0", |_| unreachable!()).is_err());
+        let dtd = format!("<!DOCTYPE foo>{feed}");
+        assert!(feed_candidates(dtd.as_bytes(), "1.0.0", |_| unreachable!()).is_err());
+    }
+
+    #[test]
+    fn preview_falls_back_on_quota_and_outages_but_rejects_bad_api_metadata() {
+        for status in ["403 Forbidden", "429 Too Many Requests", "502 Bad Gateway"] {
+            let response = mock_response(status, "", "unavailable");
+            assert!(matches!(
+                preview_or_feed(Ok(response), "1.0.0", || Ok(Check::Current)),
+                Ok(Check::Current)
+            ));
+        }
+        assert!(matches!(
+            preview_or_feed(Err("timeout".into()), "1.0.0", || Ok(Check::Current)),
+            Ok(Check::Current)
+        ));
+        for status in ["200 OK", "401 Unauthorized", "404 Not Found"] {
+            let response = mock_response(status, "", "invalid");
+            assert!(preview_or_feed(Ok(response), "1.0.0", || unreachable!()).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a public preview with a matching edition manifest"]
+    fn public_release_feed_resolves_the_published_manifest() {
+        let Check::Available(update) = feed_since("0.0.0").unwrap() else {
+            panic!("missing preview manifest")
+        };
+        let expected =
+            std::env::var("RIFT_TEST_PREVIEW_VERSION").unwrap_or_else(|_| VERSION.into());
+        assert_eq!(update.version(), expected);
+        assert!(matches!(
+            update.source,
+            Source::Github {
+                id: None,
+                prerelease: true
+            }
+        ));
     }
 
     /// Post-publish smoke test. Fetch and verify the package in a disposable

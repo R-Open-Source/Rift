@@ -19,7 +19,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15]
+        # Reserve the ARM runner pool for native app packages and iOS
+        # simulators. Run the same Mac test suite on the Intel build host.
+        os: [ubuntu-latest, macos-15-intel]
 
     steps:
       - uses: actions/checkout@v4

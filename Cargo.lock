@@ -7722,6 +7722,7 @@ dependencies = [
  "rift-protocols",
  "rift-ssh",
  "rift-terminal",
+ "roxmltree",
  "rustix",
  "same-file",
  "security-framework 3.7.0",

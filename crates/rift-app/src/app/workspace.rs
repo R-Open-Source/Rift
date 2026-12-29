@@ -630,6 +630,7 @@ impl RiftApp {
         {
             self.shortcut_capture = None;
         }
+        self.prepare_panes(cx);
         self.process_ssh_events(cx);
         self.observe_terminal_systems(cx);
         self.ensure_local_hardware(cx);
@@ -648,6 +649,7 @@ impl RiftApp {
                 }
                 if !window.is_window_active() {
                     app.text_editor.menu = None;
+                    app.pointer = Default::default();
                     app.hide_credential();
                     if app.terminal_view_state.borrow().is_selecting() {
                         app.cancel_terminal_gesture();
@@ -672,7 +674,14 @@ impl RiftApp {
         if self.active_tab().is_some_and(|t| !is_utility(t)) {
             self.ui.last_session = active_id;
         }
-        if self.ui.revealed_tab.map(|r| r.0) != active_id {
+        if self.ui.revealed_tab.map(|r| r.0) != active_id
+            && !self
+                .ui
+                .revealed_tab
+                .zip(active_id)
+                .is_some_and(|(r, new)| self.panes.together(r.0, new))
+        {
+            self.pointer = Default::default();
             self.cancel_terminal_gesture();
             self.terminal_view_state.borrow_mut().reset_motion();
         }
@@ -1132,6 +1141,12 @@ impl RiftApp {
                 title = format!("{title}  {ordinal}");
             }
             let session = !is_utility(tab) && !matches!(tab.kind, TabKind::NewSession { .. });
+            let drag_label = title.clone();
+            let draggable = matches!(tab.kind, TabKind::LocalTerminal { .. })
+                && self
+                    .tabs
+                    .iter()
+                    .any(|t| t.id != id && matches!(t.kind, TabKind::LocalTerminal { .. }));
             let renaming = active && session && self.focused_target == FocusedTarget::TabName;
             let title_field = if renaming {
                 div()
@@ -1215,6 +1230,16 @@ impl RiftApp {
                             }),
                         )
                     })
+                    .when(draggable && !renaming, |s| {
+                        self.draggable_session(s, id, drag_label, icon, p)
+                    })
+                    .when(
+                        !active
+                            && self
+                                .active_tab()
+                                .is_some_and(|t| self.panes.together(id, t.id)),
+                        |s| s.bg(p.accent.opacity(0.075)),
+                    )
                     .when(session && !active, |s| {
                         s.drag_over::<files::TerminalPick>(move |s, _, _, _| {
                             s.bg(p.accent_soft)
@@ -1712,6 +1737,16 @@ impl RiftApp {
                     .tabs
                     .iter()
                     .any(|tab| tab.id == id && tab.remote().is_none());
+                if self.panes.split(id) {
+                    menu_body = menu_body.child(
+                        row("tab-menu-detach".into(), Icon::Expand, "退出分栏").on_click(
+                            cx.listener(move |app, _, window, cx| {
+                                app.restore_workspace_focus();
+                                app.detach_pane(id, window, cx);
+                            }),
+                        ),
+                    );
+                }
                 for (action, name, icon, label) in [
                     (
                         tabs::Action::Duplicate,
@@ -2023,7 +2058,20 @@ impl RiftApp {
         } else {
             shell.to_string()
         };
+        let split = self.panes.split(tab.id);
+        let active = self.active_tab().is_some_and(|t| t.id == tab.id);
         let compact = width < 340.;
+        let id = tab.id;
+        let label = if split
+            && screen.alive
+            && tab.remote().is_none()
+            && !self.file_ui.ssh_warning.contains_key(&tab.id)
+            && (tab.protocol() != ProtocolKind::Ssh || tab.ssh_session().is_some())
+        {
+            tab.display_title()
+        } else {
+            label
+        };
         let mut bar = div()
             .h(px(TERMINAL_FOOTER))
             .flex_shrink_0()
@@ -2040,8 +2088,34 @@ impl RiftApp {
                     .max_w(gpui::relative(if screen.alive { 0.45 } else { 0.76 }))
                     .truncate()
                     .text_color(p.text_secondary)
+                    .when(!active, |s| {
+                        s.cursor_pointer().on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |app, _, window, cx| {
+                                app.focus_terminal_pane(id, window, cx);
+                            }),
+                        )
+                    })
                     .child(label),
             );
+        if split {
+            bar = bar.child(
+                icon_button(
+                    format!("detach-pane-{id}"),
+                    Icon::Expand,
+                    "退出分栏",
+                    p,
+                    cx.listener(move |app, _, window, cx| app.detach_pane(id, window, cx)),
+                )
+                .size(px(21.)),
+            );
+        }
+        if !active {
+            return bar
+                .child(div().flex_1())
+                .child(format!("{} × {}", screen.cols, screen.rows))
+                .into_any_element();
+        }
         if screen.scrollback_offset > 0 {
             bar = bar.child(
                 div()

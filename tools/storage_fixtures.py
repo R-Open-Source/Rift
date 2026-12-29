@@ -245,6 +245,28 @@ async def run(base):
             if process.command is None:
                 with (base / f"{name}.shells").open("a") as log:
                     log.write("shell\n")
+                recording = base / f"{name}.mouse-input"
+                if recording.is_file():
+                    # Emulate a raw TUI followed by a shell. Only test bytes
+                    # are recorded and no input is evaluated or executed.
+                    process.channel.set_echo(False)
+                    process.channel.set_line_mode(False)
+                    process.stdout.write("\x1b[?1049h\x1b[?1002h\x1b[?1015h\x1b[?1006hREADY")
+                    with recording.open("ab", buffering=0) as sink, (base / f"{name}.sizes").open("w") as sizes:
+                        print(*process.term_size[:2], file=sizes, flush=True)
+                        while True:
+                            try:
+                                chunk = await process.stdin.read(4096)
+                            except asyncssh.TerminalSizeChanged as resize:
+                                print(*resize.term_size[:2], file=sizes, flush=True)
+                                continue
+                            if not chunk:
+                                break
+                            sink.write(chunk.encode())
+                            if "q" in chunk:
+                                process.stdout.write("\x1b[?1006l\x1b[?1015l\x1b[?1002l\x1b[?1049lshell ready")
+                    process.exit(0)
+                    return
                 process.stdout.write("SSH 测试会话已就绪\n")
                 while True:
                     try:

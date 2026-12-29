@@ -243,12 +243,12 @@ impl RiftApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(browser) = tab.files() else {
-            return self.render_terminal_tab(tab, width, p, cx);
+            return self.render_pane_group(tab, width, p, cx);
         };
         let shift = self.ui.motion.frame.panel;
         let side = self.terminal_panel_width(width);
         if !browser.visible {
-            let terminal = self.render_terminal_tab(tab, width, p, cx);
+            let terminal = self.render_pane_group(tab, width, p, cx);
             let workspace = if shift > 0. {
                 // The file channel remains available in the background. Only
                 // a paint layer retreats; no hidden rows can intercept a click.
@@ -273,7 +273,7 @@ impl RiftApp {
             };
             return self.with_transfer_bar(workspace, browser, p, cx);
         }
-        let terminal = self.render_terminal_tab(tab, width - side, p, cx);
+        let terminal = self.render_pane_group(tab, width - side, p, cx);
         let panel = self.render_file_pane(browser, RIGHT, side, true, p, cx);
         let layout = div()
             .size_full()

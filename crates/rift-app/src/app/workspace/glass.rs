@@ -289,10 +289,11 @@ impl RiftApp {
             // Never reflow the PTY as output changes. When the last few
             // columns are occupied, use only the existing 16px right inset.
             if self.ui.tool_peek.is_none()
-                && self
+                && (self
                     .terminal_view_state
                     .borrow()
                     .occupied(rect, self.terminal_preedit())
+                    || self.panes.occupied(rect))
             {
                 let hover_zone = Bounds::new(
                     rect.origin - point(px(3.), px(4.)),

@@ -54,6 +54,51 @@ impl TerminalViewState {
         self.symbol_fonts = names.into_iter().map(|name| font(name.clone())).collect();
     }
 
+    pub(crate) fn sibling(&self) -> Self {
+        Self {
+            symbol_fonts: self.symbol_fonts.clone(),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn belongs_to(&self, id: u64) -> bool {
+        self.tab_id == id && self.snapshot.is_some()
+    }
+
+    pub(crate) fn cell_height(&self) -> f32 {
+        self.line_height.max(1.)
+    }
+
+    // Mouse reporting addresses the cell under the pointer, whereas a text
+    // selection rounds to the nearest insertion boundary.
+    pub(crate) fn mouse_cell(
+        &self,
+        id: u64,
+        pos: Point<Pixels>,
+        clamp: bool,
+    ) -> Option<(u16, u16)> {
+        let bounds = self.bounds?;
+        let s = self.snapshot.as_ref()?;
+        if self.tab_id != id
+            || !s.alive
+            || s.scrollback_offset != 0
+            || s.cols == 0
+            || s.rows == 0
+            || self.line_height <= 0.
+            || self.cell_width <= 0.
+        {
+            return None;
+        }
+        let x = (f32::from(pos.x - bounds.left()) / self.cell_width).floor();
+        let y = (f32::from(pos.y - bounds.top()) / self.line_height - self.offset_rows).floor();
+        let w = f32::from(s.cols);
+        let h = f32::from(s.rows);
+        if !clamp && (x < 0. || y < 0. || x >= w || y >= h || !bounds.contains(&pos)) {
+            return None;
+        }
+        Some((x.clamp(0., w - 1.) as u16, y.clamp(0., h - 1.) as u16))
+    }
+
     fn position(&self, pos: Point<Pixels>) -> Option<(usize, usize)> {
         let bounds = self.bounds?;
         let screen = self.snapshot.as_ref()?;

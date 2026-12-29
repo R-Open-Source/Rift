@@ -336,6 +336,11 @@ fn main() {
         "expected Metal headless renderer on macOS, got error: {init_err:?}"
     );
 
+    #[cfg(unix)]
+    if has_renderer && std::env::var_os("RIFT_CAPTURE_PANES").is_some() {
+        capture_terminal_panes(&mut cx, &fixtures::start(true));
+        return;
+    }
     if has_renderer && std::env::var_os("RIFT_CAPTURE_CREDENTIALS").is_some() {
         capture_host_library(&mut cx);
         return;
@@ -3200,4 +3205,192 @@ fn capture_devices(cx: &mut HeadlessAppContext) {
         .unwrap();
     host.close();
     runtime.block_on(server.shutdown()).unwrap();
+}
+
+/// Optional native renderer check with a real monitor in one pane and a
+/// loopback SSH session in the other. Never read a user's btop configuration.
+#[cfg(unix)]
+fn capture_terminal_panes(cx: &mut HeadlessAppContext, fixture: &fixtures::Fixture) {
+    use gpui::{
+        Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
+    };
+    use rift_core::{SshAuth, SshConfig};
+    let root = fixture.base.join("home");
+    std::fs::create_dir_all(root.join("btop")).unwrap();
+    std::fs::write(root.join("btop/btop.conf"),
+        "shown_boxes = \"cpu mem\"\nshow_disks = false\ndisable_mouse = false\ntheme_background = false\n").unwrap();
+    let window = cx
+        .open_window(size(px(1480.), px(836.)), |w, cx| {
+            let view = cx.new(|cx| {
+                let mut app = RiftApp::new(ProfileStore::new_in_memory(), cx);
+                app.set_ssh_options(rift_desktop::SshOptions {
+                    isolated_hosts: Some(fixture.base.join("pretrusted")),
+                });
+                app.open_profile_async(
+                    ConnectionProfile::new(
+                        "stage",
+                        "构建服务器",
+                        ConnectionConfig::Ssh(SshConfig {
+                            host: "127.0.0.1".into(),
+                            username: "fixture".into(),
+                            port: fixture.ports[0],
+                            auth: SshAuth::PrivateKey {
+                                key_path: fixture.base.join("identity"),
+                                has_passphrase: false,
+                            },
+                            ..Default::default()
+                        }),
+                    ),
+                    cx,
+                );
+                app
+            });
+            w.focus(&view.read(cx).focus_handle(cx), cx);
+            view
+        })
+        .unwrap();
+    let view = window.entity(cx).unwrap();
+    let frame = |cx: &mut HeadlessAppContext| {
+        cx.run_until_parked();
+        cx.advance_clock(Duration::from_millis(250));
+        cx.update_window(window.into(), |_, w, cx| {
+            let _ = w.draw(cx);
+        })
+        .unwrap();
+    };
+    let ready = |cx: &mut HeadlessAppContext, idx: usize, needle: &str| {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            frame(cx);
+            let ok = cx.read_entity(&view, |app, _| {
+                let TabKind::LocalTerminal { session, .. } = &app.tabs()[idx].kind else {
+                    return false;
+                };
+                session.snapshot().lines.iter().any(|l| l.contains(needle))
+            });
+            if ok {
+                break;
+            }
+            assert!(Instant::now() < deadline, "waiting for {needle}");
+            thread::sleep(Duration::from_millis(40));
+        }
+        frame(cx);
+    };
+    ready(cx, 0, "SSH 测试会话已就绪");
+    cx.read_entity(&view, |app, _| {
+        app.tabs()[0].write_terminal_bytes(b"ll-demo\r").unwrap()
+    });
+    ready(cx, 0, "server.toml");
+    cx.update_entity(&view, |app, cx| {
+        app.open_embedded_local_terminal(
+            "btop".into(),
+            LocalTerminalConfig {
+                shell: Some("/bin/sh".into()),
+                args: vec!["-c".into(), "exec btop".into()],
+                working_dir: Some(root.clone()),
+                env: [
+                    ("HOME".into(), root.display().to_string()),
+                    ("XDG_CONFIG_HOME".into(), root.display().to_string()),
+                    ("LANG".into(), "en_US.UTF-8".into()),
+                    ("LC_ALL".into(), "en_US.UTF-8".into()),
+                ]
+                .into(),
+                ..Default::default()
+            },
+        );
+        cx.notify();
+    });
+    ready(cx, 1, "menu");
+    save_review_image!(
+        "monitor.png",
+        &cx.capture_screenshot(window.into()).unwrap()
+    );
+    let send = |cx: &mut HeadlessAppContext, event| {
+        cx.update_window(window.into(), |_, w, cx| {
+            w.dispatch_event(event, cx);
+        })
+        .unwrap();
+        frame(cx);
+    };
+    // Drag the SSH tab to the left half of the current local terminal.
+    let pos = |x, y| point(px(x), px(y));
+    let button = MouseButton::Left;
+    let modifiers = Modifiers::none();
+    send(
+        cx,
+        PlatformInput::MouseDown(MouseDownEvent {
+            position: pos(263., 23.),
+            button,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        }),
+    );
+    for position in [pos(263., 38.), pos(318., 264.), pos(236., 375.)] {
+        send(
+            cx,
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                pressed_button: Some(button),
+                modifiers,
+            }),
+        );
+    }
+    save_review_image!(
+        "pane-drag.png",
+        &cx.capture_screenshot(window.into()).unwrap()
+    );
+    send(
+        cx,
+        PlatformInput::MouseUp(MouseUpEvent {
+            position: pos(236., 375.),
+            button,
+            modifiers,
+            click_count: 1,
+        }),
+    );
+    ready(cx, 1, "menu");
+    thread::sleep(Duration::from_millis(480));
+    frame(cx);
+    save_review_image!("panes.png", &cx.capture_screenshot(window.into()).unwrap());
+    let menu_x = cx.read_entity(&view, |app, cx| {
+        let TabKind::LocalTerminal { session, .. } = &app.tabs()[1].kind else {
+            unreachable!()
+        };
+        let screen = session.snapshot();
+        assert!(screen.cols < 120, "terminal did not split");
+        let system = cx.text_system();
+        let settings = app.settings().settings();
+        let face = system.resolve_font(&font(resolve_terminal_font_family(
+            &settings.embedded_font_family,
+            &system.all_font_names(),
+        )));
+        let cw = f32::from(
+            system
+                .advance(face, px(settings.embedded_font_size), 'M')
+                .unwrap()
+                .width,
+        );
+        let start = screen.lines[0]
+            .split_once("menu")
+            .unwrap()
+            .0
+            .chars()
+            .count();
+        740. + 16. + (start as f32 + 1.5) * cw
+    });
+    click_at(cx, window, menu_x, 65.);
+    ready(cx, 1, "┬ ┬┌─┐┬  ┌─┐");
+    save_review_image!(
+        "panes-menu.png",
+        &cx.capture_screenshot(window.into()).unwrap()
+    );
+    cx.update_entity(&view, |app, cx| {
+        while !app.tabs().is_empty() {
+            app.close_tab_async(0, cx);
+        }
+    });
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, w, _| w.remove_window())
+        .unwrap();
 }

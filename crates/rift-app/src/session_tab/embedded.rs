@@ -111,6 +111,13 @@ impl EmbeddedSession {
     pub fn write_str(&self, text: &str) -> Result<(), ProtocolError> {
         self.write_bytes(text.as_bytes())
     }
+    pub(crate) fn mouse_protocol(&self) -> Option<rift_terminal::MouseProtocol> {
+        match self {
+            Self::Local { pty, .. } => pty.mouse_protocol(),
+            Self::Ssh { channel, .. } => channel.mouse_protocol(),
+            Self::Remote(s) => s.mouse_protocol(),
+        }
+    }
     pub fn scroll(&self, delta: i32) {
         match self {
             Self::Local { pty, .. } => pty.scroll(delta),

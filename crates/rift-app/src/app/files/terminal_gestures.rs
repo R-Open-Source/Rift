@@ -90,6 +90,7 @@ impl RiftApp {
         };
         if session.remote().is_some()
             || screen.alternate_screen
+            || (screen.mouse_tracking && screen.scrollback_offset == 0)
             || !screen.alive
             || (tab.protocol() == ProtocolKind::Ssh && tab.ssh_session().is_none())
         {

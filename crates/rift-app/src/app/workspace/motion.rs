@@ -253,7 +253,7 @@ impl RiftApp {
         let active = self.active_tab();
         let now = cx.background_executor().now();
         let current = Destination {
-            id: active.map(|t| t.id),
+            id: active.map(|t| self.panes.root(t.id)),
             credentials: self.showing_credentials(),
             order: if active.is_some_and(WorkspaceTab::is_transfer) {
                 1

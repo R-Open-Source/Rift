@@ -11,6 +11,8 @@ use files::FileUi;
 mod host;
 mod icons;
 mod management;
+mod panes;
+mod pointer;
 mod update;
 mod workspace;
 
@@ -130,6 +132,8 @@ pub enum FocusedTarget {
 /// Main `rift` desktop application view built with **GPUI**.
 pub struct RiftApp {
     ui: Workspace,
+    panes: panes::Panes,
+    pointer: pointer::Pointer,
     devices: cloud::Devices,
     #[cfg(unix)]
     control: control::LocalControl,
@@ -240,6 +244,8 @@ impl RiftApp {
             pty_dirty,
             _repaint_task: repaint_task,
             resolved_terminal_font,
+            panes: Default::default(),
+            pointer: Default::default(),
             terminal_view_state: std::rc::Rc::new(std::cell::RefCell::new(
                 crate::terminal_view::TerminalViewState::with_fonts(&available_fonts),
             )),
@@ -889,6 +895,7 @@ impl RiftApp {
             return None;
         }
         let mut removed = self.tabs.remove(idx);
+        let neighbor = self.panes.detach(removed.id);
         if let TabKind::LocalTerminal { session, .. } = &mut removed.kind {
             session.unpublish();
             if let Some(remote) = session.remote() {
@@ -922,7 +929,8 @@ impl RiftApp {
                 .tabs
                 .iter()
                 .position(|t| Some(t.id) == picker.flatten()),
-            Some(active) if active == idx => return_tab
+            Some(active) if active == idx => neighbor
+                .or(return_tab)
                 .and_then(|id| self.tabs.iter().position(|tab| tab.id == id))
                 .or_else(|| Some(idx.min(self.tabs.len() - 1))),
             Some(active) if active > idx => Some(active - 1),
@@ -1640,11 +1648,18 @@ impl RiftApp {
             return div().into_any_element();
         };
         let snapshot = std::rc::Rc::new(session.snapshot());
-        let focused =
-            self.focused_target == FocusedTarget::TerminalViewport && !self.show_new_profile_modal;
+        let active = self.active_tab().is_some_and(|t| t.id == tab.id);
+        let state = self.view_for_terminal(tab.id);
+        let tracking = snapshot.mouse_tracking
+            && snapshot.scrollback_offset == 0
+            && snapshot.alive
+            && session.remote().is_none_or(|s| s.status().writable);
+        let focused = active
+            && self.focused_target == FocusedTarget::TerminalViewport
+            && !self.show_new_profile_modal;
         let tab_id = tab.id;
         let entity = cx.entity().downgrade();
-        let frame = self.terminal_view_state.borrow_mut().frame(
+        let frame = state.borrow_mut().frame(
             tab_id,
             &snapshot,
             cx.background_executor().now(),
@@ -1653,10 +1668,12 @@ impl RiftApp {
                 && self.terminal_preedit().is_empty(),
             focused,
         );
-        self.terminal_view_state
-            .borrow_mut()
-            .update_snapshot(tab_id, snapshot.clone());
-        let links = self.terminal_links(tab, &snapshot, frame.offset_rows, palette, cx);
+        state.borrow_mut().update_snapshot(tab_id, snapshot.clone());
+        let links = if active && !tracking {
+            self.terminal_links(tab, &snapshot, frame.offset_rows, palette, cx)
+        } else {
+            Vec::new()
+        };
         let footer =
             self.render_terminal_footer(tab, &snapshot, session.shell(), width, palette, cx);
         let surface = crate::terminal_view::Surface::new(
@@ -1672,9 +1689,13 @@ impl RiftApp {
             self.settings.settings().terminal_cursor_style,
             focused,
             session.remote().is_some(),
-            self.terminal_preedit().to_string(),
+            if focused {
+                self.terminal_preedit().to_string()
+            } else {
+                String::new()
+            },
             surface,
-            self.terminal_view_state.clone(),
+            state,
             move |size, cx| {
                 let _ = entity.update(cx, |this, cx| {
                     if let Some(tab) = this.tabs.iter().find(|tab| tab.id == tab_id) {
@@ -1687,8 +1708,14 @@ impl RiftApp {
         );
         let movement = self.ui.motion.frame;
         let viewport = div()
-            .id("terminal-viewport")
-            .debug_selector(|| "terminal-viewport".to_string())
+            .id(("terminal-viewport", tab_id))
+            .debug_selector(move || {
+                if active {
+                    "terminal-viewport".to_string()
+                } else {
+                    format!("terminal-viewport-{tab_id}")
+                }
+            })
             .relative()
             .flex_1()
             .min_h(px(0.0))
@@ -1697,28 +1724,39 @@ impl RiftApp {
             .px(px(workspace::TERMINAL_PAD_X))
             .py(px(workspace::TERMINAL_PAD_Y))
             .bg(surface.background)
-            .cursor_text()
-            .on_mouse_down(MouseButton::Right, cx.listener(Self::terminal_right_click))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
-                    this.begin_terminal_selection(event, None, window, cx);
-                }),
-            )
-            .child(self.terminal_selection_events(cx))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, event: &gpui::MouseUpEvent, _, cx| {
-                    this.finish_terminal_selection(event.modifiers == gpui::Modifiers::none(), cx)
-                }),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.finish_terminal_selection(false, cx)),
-            )
-            .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
-                this.scroll_terminal_wheel(event, cx);
-            }))
+            .when(!tracking, |s| s.cursor_text())
+            .when(active && tracking, |s| {
+                s.on_mouse_move(cx.listener(move |app, e: &gpui::MouseMoveEvent, _, cx| {
+                    app.terminal_motion(tab_id, e, cx)
+                }))
+            })
+            .when(active, |s| s.child(self.terminal_selection_events(cx)))
+            .on_scroll(cx.listener(move |app, event: &gpui::ScrollEvent, _, cx| {
+                app.terminal_wheel(tab_id, event, cx)
+            }));
+        let mut viewport = viewport;
+        for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
+            viewport = viewport
+                .on_mouse_down(
+                    button,
+                    cx.listener(move |app, e: &gpui::MouseDownEvent, window, cx| {
+                        app.terminal_press(tab_id, e, window, cx)
+                    }),
+                )
+                .on_mouse_up(
+                    button,
+                    cx.listener(move |app, e: &gpui::MouseUpEvent, _, cx| {
+                        app.terminal_release(tab_id, e, true, cx)
+                    }),
+                )
+                .on_mouse_up_out(
+                    button,
+                    cx.listener(move |app, e: &gpui::MouseUpEvent, _, cx| {
+                        app.terminal_release(tab_id, e, false, cx)
+                    }),
+                );
+        }
+        let viewport = viewport
             .child(
                 div()
                     .relative()
@@ -1729,7 +1767,7 @@ impl RiftApp {
                     .child(canvas)
                     .children(links),
             )
-            .child(self.render_terminal_input_bridge(cx));
+            .when(active, |s| s.child(self.render_terminal_input_bridge(cx)));
         let area = div()
             .flex_1()
             .min_w(px(0.))
@@ -1739,7 +1777,7 @@ impl RiftApp {
             .relative()
             .child(viewport);
         area.child(footer)
-            .children(self.terminal_targets(palette, cx))
+            .when(active, |s| s.children(self.terminal_targets(palette, cx)))
             .into_any_element()
     }
 

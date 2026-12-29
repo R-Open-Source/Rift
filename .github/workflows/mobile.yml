@@ -23,6 +23,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ios
+          cache-on-failure: true
       - name: Build Swift bindings and both Rust libraries
         run: |
           xcodebuild -version
@@ -34,7 +35,8 @@ jobs:
             -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/Device" \
             CODE_SIGNING_ALLOWED=NO -quiet build
           app="$RUNNER_TEMP/Device/Build/Products/Release-iphoneos/Rift.app"
-          lipo -verify_arch arm64 "$app/Rift"
+          test "$(lipo "$app/Rift" -archs)" = arm64
+          test "$(/usr/libexec/PlistBuddy -c 'Print MinimumOSVersion' "$app/Info.plist")" = "17.0"
           version=$(awk -F'"' '/^version = /{print $2;exit}' Cargo.toml)
           test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Info.plist")" = "$version"
       - name: Verify direct SSH and saved login in the iOS Simulator
@@ -50,7 +52,7 @@ jobs:
             -destination "platform=iOS Simulator,id=$device" -derivedDataPath "$RUNNER_TEMP/Simulator" \
             -parallel-testing-enabled NO -resultBundlePath "$RUNNER_TEMP/Rift.xcresult" test
           app="$RUNNER_TEMP/Simulator/Build/Products/Debug-iphonesimulator/Rift.app"
-          lipo -verify_arch arm64 "$app/Rift"
+          test "$(lipo "$app/Rift" -archs)" = arm64
           ditto -c -k --keepParent "$app" "$RUNNER_TEMP/Rift-Simulator.zip"
       - name: Export UI test screenshots
         if: always()
@@ -58,7 +60,7 @@ jobs:
           if [[ -d "$RUNNER_TEMP/Rift.xcresult" ]]; then
             xcrun xcresulttool export attachments --path "$RUNNER_TEMP/Rift.xcresult" --output-path "$RUNNER_TEMP/ios-proof"
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: success()
         with:
           name: rift-ios-simulator
@@ -66,7 +68,7 @@ jobs:
             ${{ runner.temp }}/Rift-Simulator.zip
             ${{ runner.temp }}/ios-proof/
           retention-days: 3
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: failure()
         with:
           name: ios-test-result

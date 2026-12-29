@@ -47,6 +47,9 @@ if [[ "$platform" == android ]]; then
     cp crates/rift-app/icons/rift.png "$generated/res/drawable-nodpi/rift.png"
 else
     [[ "$(uname -s)" == Darwin ]] || { echo "iOS requires Xcode on macOS" >&2; exit 1; }
+    # Keep Rust and its C/assembly dependencies on the same deployment
+    # target as the Swift app even when building with a newer SDK.
+    export IPHONEOS_DEPLOYMENT_TARGET=17.0
     mkdir -p "$generated/Assets.xcassets"
     cp -R apps/ios/Rift/Assets.xcassets/. "$generated/Assets.xcassets/"
     cp assets/rift-icon.png "$generated/Assets.xcassets/AppIcon.appiconset/Rift.png"

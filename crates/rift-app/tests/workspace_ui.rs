@@ -83,6 +83,14 @@ fn connection_menu_preserves_the_profile_until_delete_is_confirmed(cx: &mut Test
     );
     assert!(cx.debug_bounds("open-local-default").is_none());
     click(cx, "profile-more-demo");
+    click(cx, "details-demo");
+    let dialog = cx.debug_bounds("profile-details").unwrap();
+    assert!(dialog.contains(&cx.debug_bounds("details-value-0-0").unwrap().center()));
+    assert!(cx.debug_bounds("details-value-0-2").is_some());
+    assert!(cx.debug_bounds("details-value-1-0").is_none());
+    click(cx, "details-close");
+    assert!(cx.debug_bounds("profile-details").is_none());
+    click(cx, "profile-more-demo");
     click(cx, "edit-demo");
     assert!(view.read_with(cx, |app, _| app.is_editing_profile()));
     click(cx, "modal-cancel");
@@ -482,9 +490,7 @@ fn cursor_choice_persists_and_leaves_active_session_in_place(cx: &mut TestAppCon
 }
 
 #[gpui::test]
-fn window_material_switches_leave_the_terminal_opaque_until_explicitly_selected(
-    cx: &mut TestAppContext,
-) {
+fn session_navigation_is_independent_of_material_and_update_settings(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(|_, cx| RiftApp::new(ProfileStore::new_in_memory(), cx));
     cx.simulate_resize(size(px(1080.), px(700.)));
     view.update(cx, |app, cx| {
@@ -505,28 +511,54 @@ fn window_material_switches_leave_the_terminal_opaque_until_explicitly_selected(
     assert!(view.read_with(cx, |app, _| app.sidebar_collapsed()));
     click(cx, "navigation-side");
     assert!(view.read_with(cx, |app, _| app.settings().settings().terminal_animations));
-    for (id, sidebar_translucent, terminal_translucent) in [
-        ("material-solid", false, false),
-        ("material-chrome", true, false),
-        ("material-full", true, true),
-        ("material-solid", false, false),
+    for id in ["material-solid", "material-chrome", "material-full"] {
+        assert!(cx.debug_bounds(id).is_none());
+    }
+    assert!(cx.debug_bounds("update-stable").is_some());
+    assert!(cx.debug_bounds("update-preview").is_some());
+}
+
+#[gpui::test]
+fn previously_saved_window_materials_still_apply_without_a_settings_row(cx: &mut TestAppContext) {
+    use rift_core::{SettingsStore, WindowMaterial};
+    for (material, sidebar_translucent, terminal_translucent) in [
+        (WindowMaterial::Solid, false, false),
+        (WindowMaterial::FrostedChrome, true, false),
+        (WindowMaterial::FrostedWindow, true, true),
     ] {
-        click(cx, id);
-        click(cx, "tab-select-1");
+        let mut settings = SettingsStore::new_in_memory();
+        settings.settings_mut().window_material = material;
+        settings.settings_mut().sidebar_collapsed = false;
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            RiftApp::with_dependencies(
+                ProfileStore::new_in_memory(),
+                settings,
+                std::sync::Arc::new(rift_desktop::SystemTerminalLauncher),
+                cx,
+            )
+        });
+        cx.simulate_resize(size(px(1080.), px(700.)));
+        view.update(cx, |app, cx| {
+            app.open_embedded_local_terminal("material-test".into(), shell());
+            cx.notify();
+        });
+        cx.run_until_parked();
         let sidebar = background_alpha(cx, 100., 350.);
         let terminal = background_alpha(cx, 710., 425.);
-        assert!(sidebar > 0.5 && terminal > 0.5, "missing backdrop on {id}");
+        assert!(
+            sidebar > 0.5 && terminal > 0.5,
+            "missing backdrop on {material:?}"
+        );
         assert_eq!(
             sidebar < 0.99,
             sidebar_translucent,
-            "{id}, sidebar alpha {sidebar}"
+            "{material:?}, sidebar alpha {sidebar}"
         );
         assert_eq!(
             terminal < 0.99,
             terminal_translucent,
-            "{id}, terminal alpha {terminal}"
+            "{material:?}, terminal alpha {terminal}"
         );
-        click(cx, "btn-terminals");
     }
 }
 
@@ -2117,7 +2149,11 @@ fn connection_metadata_and_dropdowns_are_shared_without_losing_drafts(cx: &mut T
     assert!(cx.debug_bounds("modal-ssh-password-options").is_none());
     click(cx, "host-gateways");
     let popup = cx.debug_bounds("host-picker-panel").unwrap();
-    assert!(popup.bottom() <= cx.debug_bounds("modal-jump-host").unwrap().top());
+    let field = cx.debug_bounds("modal-jump-host").unwrap();
+    assert!(
+        popup.bottom() <= field.top() || popup.top() >= field.bottom(),
+        "{popup:?} overlaps {field:?}"
+    );
     click(cx, "host-via-gw");
     click(cx, "modal-save");
     view.read_with(cx, |app, _| {

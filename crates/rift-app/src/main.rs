@@ -14,7 +14,10 @@ fn main() {
     }
     if arg.as_ref().is_some_and(|a| a == "--check-update") {
         use rift_desktop::update::{Check, Updater, VERSION};
-        match Updater::current().check() {
+        let channel = rift_core::SettingsStore::load_default()
+            .settings()
+            .update_channel;
+        match Updater::current().check_channel(channel) {
             Ok(Check::Available(update)) => println!(
                 "Rift v{VERSION} · GitHub {} v{}",
                 if update.is_prerelease() {

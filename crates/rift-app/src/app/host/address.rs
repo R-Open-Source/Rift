@@ -68,7 +68,7 @@ fn parse(label: &str) -> Option<Address> {
     {
         return None;
     }
-    let mut address = format!("ssh://{authority}");
+    let mut address = authority.to_owned();
     if let Some(port) = explicit_port {
         if has_port || !port.bytes().all(|c| c.is_ascii_digit()) {
             return None;
@@ -76,9 +76,7 @@ fn parse(label: &str) -> Option<Address> {
         address.push(':');
         address.push_str(port);
     }
-    let ConnectionConfig::Ssh(ssh) = parse_quick_uri(&address).ok()?.config else {
-        return None;
-    };
+    let ssh = rift_core::SshConfig::from_address(&address).ok()?;
     let host = &ssh.host;
     if server.starts_with('[') {
         host.parse::<std::net::Ipv6Addr>().ok()?;

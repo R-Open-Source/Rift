@@ -1,5 +1,8 @@
-//! Native single-line editing and IME integration shared by every workspace field.
+//! Native editing and IME integration shared by every workspace field.
+#[path = "private_key_input.rs"]
+mod private_key_input;
 use std::ops::Range;
+use zeroize::{Zeroize, Zeroizing};
 
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, Element, ElementId, ElementInputHandler,
@@ -26,6 +29,9 @@ pub(super) fn field_label(target: FocusedTarget) -> Option<&'static str> {
         FocusedTarget::ProfileAccessId => "访问密钥 ID",
         FocusedTarget::ProfileToken => "会话令牌",
         FocusedTarget::KeyConfirmation => "确认口令",
+        FocusedTarget::PrivateKeyText => "私钥 *",
+        FocusedTarget::PublicKeyText => "公钥（可选）",
+        FocusedTarget::CertificateText => "证书（可选）",
         FocusedTarget::ProfileHost => "主机地址",
         FocusedTarget::ProfilePort => "端口",
         FocusedTarget::ProfileUsername => "用户名",
@@ -51,6 +57,13 @@ pub(super) fn field_label(target: FocusedTarget) -> Option<&'static str> {
 }
 
 impl FocusedTarget {
+    pub(super) fn key_area(self) -> bool {
+        matches!(
+            self,
+            Self::PrivateKeyText | Self::PublicKeyText | Self::CertificateText
+        )
+    }
+
     pub(super) fn is_secret(self) -> bool {
         matches!(
             self,
@@ -61,6 +74,7 @@ impl FocusedTarget {
                 | Self::ProfileAccessId
                 | Self::ProfileToken
                 | Self::KeyConfirmation
+                | Self::PrivateKeyText
         )
     }
 }
@@ -83,15 +97,30 @@ pub(super) struct TextEditor {
     reversed: bool,
     marked: Option<Range<usize>>,
     layout: Option<ShapedLine>,
+    key_views: Vec<private_key_input::KeyView>,
     bounds: Option<Bounds<Pixels>>,
     scroll_x: Pixels,
     fields: Vec<(FocusedTarget, ShapedLine, Bounds<Pixels>, Pixels)>,
     pub(super) selecting: bool,
 }
 
+impl Drop for TextEditor {
+    fn drop(&mut self) {
+        self.clear_secret();
+    }
+}
+
 impl TextEditor {
     pub(super) fn reveal_form_field(&self, target: FocusedTarget, scroll: &gpui::ScrollHandle) {
-        let Some((_, _, field, _)) = self.fields.iter().find(|(id, ..)| *id == target) else {
+        let field = if target.key_area() {
+            self.key_view(target).map(|view| &view.bounds)
+        } else {
+            self.fields
+                .iter()
+                .find(|(id, ..)| *id == target)
+                .map(|(_, _, bounds, _)| bounds)
+        };
+        let Some(field) = field else {
             return;
         };
         let view = scroll.bounds();
@@ -181,6 +210,9 @@ impl TextEditor {
     }
 
     pub(super) fn index_at(&self, position: Point<Pixels>) -> usize {
+        if self.target.key_area() {
+            return self.key_index_at(position);
+        }
         match (&self.layout, self.bounds) {
             (Some(line), Some(bounds)) => clamp_boundary(
                 &self.content,
@@ -208,7 +240,17 @@ impl TextEditor {
     fn replace(&mut self, range: Range<usize>, text: &str) {
         let start = clamp_boundary(&self.content, range.start);
         let end = clamp_boundary(&self.content, range.end).max(start);
-        self.content.replace_range(start..end, text);
+        if self.target.is_secret() {
+            let mut changed =
+                String::with_capacity(self.content.len() - (end - start) + text.len());
+            changed.push_str(&self.content[..start]);
+            changed.push_str(text);
+            changed.push_str(&self.content[end..]);
+            self.content.zeroize();
+            self.content = changed;
+        } else {
+            self.content.replace_range(start..end, text);
+        }
         self.selection = start + text.len()..start + text.len();
         self.reversed = false;
         self.marked = None;
@@ -332,11 +374,12 @@ impl RiftApp {
                 self.text_editor.source_tab = source_tab;
             }
         } else {
-            let content = self.focused_string_mut().cloned().unwrap_or_default();
+            let content = Zeroizing::new(self.focused_string_mut().cloned().unwrap_or_default());
             let source_tab = (self.focused_target == FocusedTarget::TerminalCommand)
                 .then(|| self.active_tab().map(|tab| tab.id))
                 .flatten();
             if self.text_editor.source_tab != source_tab {
+                self.text_editor.clear_secret();
                 self.text_editor.target = FocusedTarget::None;
             }
             self.text_editor.sync(self.focused_target, &content);
@@ -344,13 +387,62 @@ impl RiftApp {
         }
     }
 
+    fn field_input(&mut self, text: &str, range: &Range<usize>) -> Option<Zeroizing<String>> {
+        if self.host_form.key_text.is_some()
+            && !self.focused_target.is_secret()
+            && (text.contains("PRIVATE KEY-----")
+                || text.trim_start().starts_with("PuTTY-User-Key-File-"))
+        {
+            self.draft.error = Some("请将私钥粘贴到「私钥」框".into());
+            return None;
+        }
+        if self.focused_target.key_area() {
+            let private = self.focused_target == FocusedTarget::PrivateKeyText;
+            let limit = if private { 1024 * 1024 } else { 65536 };
+            if self.text_editor.content.len().saturating_sub(range.len()) + text.len() > limit {
+                self.draft.error = Some(
+                    if private {
+                        "私钥文件不能超过 1 MB"
+                    } else {
+                        "公钥或证书不能超过 64 KB"
+                    }
+                    .into(),
+                );
+                return None;
+            }
+            self.draft.error = None;
+            let mut clean = Zeroizing::new(String::with_capacity(text.len()));
+            let mut chars = text.chars().peekable();
+            while let Some(ch) = chars.next() {
+                if ch == '\r' {
+                    chars.next_if_eq(&'\n');
+                    clean.push('\n');
+                } else {
+                    clean.push(ch);
+                }
+            }
+            Some(clean)
+        } else {
+            Some(Zeroizing::new(text.replace(['\r', '\n'], " ")))
+        }
+    }
+
     fn store_edited_text(&mut self) {
-        let text = self.text_editor.content.clone();
+        let secret = self.focused_target.is_secret();
+        let mut text = Zeroizing::new(self.text_editor.content.clone());
         if let Some(value) = self.focused_string_mut() {
-            if *value == text {
+            if *value == *text {
                 return;
             }
-            *value = text;
+            if secret {
+                value.zeroize();
+            }
+            *value = std::mem::take(&mut *text);
+        }
+        if (self.focused_target.key_area() || self.focused_target == FocusedTarget::ProfileName)
+            && let Some(key) = self.host_form.key_text.as_mut()
+        {
+            key.detach();
         }
         if self.text_editor.marked.is_none() {
             self.profile_field_edited(self.focused_target);
@@ -444,8 +536,11 @@ impl RiftApp {
                         .marked
                         .clone()
                         .unwrap_or_else(|| editor.selection.clone());
-                    editor.replace(range, &text.replace(['\n', '\r'], " "));
-                    self.store_edited_text();
+                    let text = Zeroizing::new(text);
+                    if let Some(text) = self.field_input(&text, &range) {
+                        self.text_editor.replace(range, &text);
+                        self.store_edited_text();
+                    }
                 }
             }
             _ => {}
@@ -479,6 +574,15 @@ impl RiftApp {
         }
         let editor = &mut self.text_editor;
         match key {
+            "enter" if editor.target.key_area() => {
+                let range = editor.selection.clone();
+                if let Some(text) = self.field_input("\n", &range) {
+                    self.text_editor.replace(range, &text);
+                }
+            }
+            "up" | "down" | "home" | "end" if editor.target.key_area() => {
+                editor.move_key_line(key, mods.shift);
+            }
             "left" | "right" | "home" | "end" => {
                 let to = match key {
                     "home" => 0,
@@ -668,8 +772,11 @@ impl EntityInputHandler for RiftApp {
                 .map(|r| self.text_editor.utf16_to_bytes(r))
                 .or_else(|| self.text_editor.marked.clone())
                 .unwrap_or_else(|| self.text_editor.selection.clone());
-            self.text_editor
-                .replace(range, &text.replace(['\r', '\n'], " "));
+            let Some(text) = self.field_input(text, &range) else {
+                cx.notify();
+                return;
+            };
+            self.text_editor.replace(range, &text);
             self.store_edited_text();
             if committing {
                 // Committing a verbatim preedit has no content change to report.
@@ -693,7 +800,10 @@ impl EntityInputHandler for RiftApp {
             .map(|r| self.text_editor.utf16_to_bytes(r))
             .or_else(|| self.text_editor.marked.clone())
             .unwrap_or_else(|| self.text_editor.selection.clone());
-        let text = text.replace(['\r', '\n'], " ");
+        let Some(text) = self.field_input(text, &range) else {
+            cx.notify();
+            return;
+        };
         let start = range.start;
         self.text_editor.replace(range, &text);
         if !text.is_empty() {
@@ -723,6 +833,9 @@ impl EntityInputHandler for RiftApp {
                 .or_else(|| Some(Bounds::new(bounds.origin, size(px(1.), px(20.)))));
         }
         let editor = &self.text_editor;
+        if self.focused_target.key_area() {
+            return editor.key_bounds(editor.utf16_to_bytes(range));
+        }
         let line = editor.layout.as_ref()?;
         let bounds = editor.bounds.unwrap_or(bounds);
         let range = editor.utf16_to_bytes(range);

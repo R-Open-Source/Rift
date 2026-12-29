@@ -472,6 +472,7 @@ impl WorkspaceTab {
                 *files = None;
             }
             *ssh = next;
+            self.operation_id += 1;
         }
         Ok(())
     }

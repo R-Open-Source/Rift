@@ -244,17 +244,41 @@ impl RiftApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let button: SharedString = match kind {
+            Picker::Identity => "host-identities".into(),
             Picker::Gateway => "host-gateways".into(),
             Picker::Key => "host-keys".into(),
             Picker::Group => "host-groups".into(),
             Picker::Tags => "host-tags".into(),
             _ => format!("{id}-options").into(),
         };
+        let identity = kind == Picker::Identity && self.host_form.selected.is_some();
         div()
             .relative()
             .w_full()
             .flex_shrink_0()
-            .child(field.pr(px(30.)))
+            .child(field.pr(px(if identity { 56. } else { 30. })))
+            .when(identity, |s| {
+                s.child(
+                    div().absolute().right(px(30.)).top(px(5.)).child(
+                        icon_button(
+                            "credential-unselect",
+                            Icon::Close,
+                            "改为手动输入",
+                            p,
+                            cx.listener(|app, _, window, cx| {
+                                cx.stop_propagation();
+                                app.close_host_picker();
+                                app.host_form.reset_choice();
+                                app.focused_target = FocusedTarget::ProfilePassword;
+                                app.sync_text_editor();
+                                window.focus(&app.focus_handle, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .size(px(24.)),
+                    ),
+                )
+            })
             .child(self.host_form.anchors.marker(kind))
             .child(
                 div()
@@ -275,6 +299,7 @@ impl RiftApp {
     ) -> impl IntoElement + use<> {
         let active = self.host_form.picker == Some(kind);
         let text = match kind {
+            Picker::Identity => "选择通用凭据",
             Picker::Gateway => "选择跳板机",
             Picker::Key => "选择私钥",
             Picker::Group => "选择分组",
@@ -300,39 +325,6 @@ impl RiftApp {
                 cx.stop_propagation();
                 app.toggle_picker(kind, w, cx)
             }))
-    }
-
-    pub(in crate::app) fn identity_button(
-        &self,
-        p: ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let selected = self
-            .host_form
-            .selected
-            .as_ref()
-            .map_or("选择通用凭据", |s| s.name.as_str());
-        control("host-identities")
-            .relative()
-            .h(px(31.))
-            .px(px(7.))
-            .max_w(px(180.))
-            .flex()
-            .items_center()
-            .gap(px(5.))
-            .rounded(px(6.))
-            .text_size(px(12.))
-            .text_color(p.accent)
-            .button_motion()
-            .hover(move |s| s.bg(p.accent_soft))
-            .child(self.host_form.anchors.marker(Picker::Identity))
-            .child(Icon::Identity.draw(15., p.accent))
-            .child(div().min_w(px(0.)).truncate().child(selected.to_owned()))
-            .child(Icon::Down.draw(13., p.accent))
-            .tooltip(hint("填入通用凭据", p))
-            .on_click(
-                cx.listener(|app, _, window, cx| app.toggle_picker(Picker::Identity, window, cx)),
-            )
     }
 
     pub(super) fn host_dropdown(
@@ -572,6 +564,19 @@ impl RiftApp {
                     )
                     .when(kind == Picker::Key, |s| {
                         s.child(
+                            control("host-import-key")
+                                .px(px(6.))
+                                .text_size(px(12.))
+                                .text_color(p.accent)
+                                .button_motion()
+                                .child("导入密钥")
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.create_from_picker(Picker::Key);
+                                    app.host_form.key_text = Some(Default::default());
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
                             control("host-browse-key")
                                 .px(px(8.))
                                 .text_size(px(12.))

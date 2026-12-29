@@ -1,4 +1,3 @@
-# rift-host-info-v2
 # One short-lived, read-only request. Output only OS identifiers, product
 # names, memory capacity and whole-drive counts. Do not forward hardware or volume identifiers.
 export LC_ALL=C PATH=/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin
@@ -22,15 +21,31 @@ case "$os" in
         cpu=$(awk -F ': *' '/^model name[ \t]*:|^Hardware[ \t]*:/ {print $2;exit}' /proc/cpuinfo)
         if [ -z "$cpu" ]; then cpu=$(lscpu | awk -F ': *' '/^Model name:/ {print $2;exit}'); fi
         if [ -n "$cpu" ]; then printf 'cpu %s\n' "$cpu"; fi
-        # Count physical (socket, core) pairs, not logical CPUs or a model's advertised core count.
-        cores=$(lscpu -p=socket,core | awk -F, '
-            /^[0-9]+,[0-9]+$/ && !seen[$1,$2]++ {n++} END {if(n)print n}')
-        if [ -z "$cores" ]; then
-            cores=$(awk -F ': *' '/^physical id/ {socket=$2}
-                /^core id/ && socket!="" && !seen[socket,$2]++ {n++}
-                /^$/ {socket=""} END {if(n)print n}' /proc/cpuinfo)
+        # Each online logical CPU contributes one thread. Physical core IDs
+        # may repeat on another package. Do not infer SMT or sockets from a SKU.
+        topology=$(lscpu -p=socket,core | awk -F, '
+            !/^#/ && NF == 2 {
+                threads++
+                if ($1 !~ /^[0-9]+$/) {missing=1;next}
+                if (!packages[$1]++) sockets++
+                if ($2 !~ /^[0-9]+$/) {partial=1;next}
+                if (!seen[$1,$2]++) cores++
+            }
+            END {if (threads) print "cpu-threads",threads
+                 if (!missing && sockets) print "cpu-sockets",sockets
+                 if (!missing && !partial && cores) print "cpu-cores",cores}')
+        if [ -n "$topology" ]; then
+            printf '%s\n' "$topology"
+        else
+            awk -F ': *' '
+                /^processor[ \t]*:/ {threads++}
+                /^physical id/ {socket=$2; if(!packages[socket]++) sockets++}
+                /^core id/ && socket!="" && !seen[socket,$2]++ {cores++}
+                /^$/ {socket=""}
+                END {if(threads) print "cpu-threads",threads
+                     if(sockets) print "cpu-sockets",sockets
+                     if(cores) print "cpu-cores",cores}' /proc/cpuinfo
         fi
-        if [ -n "$cores" ]; then printf 'cpu-cores %s\n' "$cores"; fi
         awk '/^MemTotal:/ {printf "ram %.0f\n", $2*1024}' /proc/meminfo
         # systemd may expose DIMM metadata without requiring root.
         if command -v udevadm >/dev/null; then
@@ -51,61 +66,122 @@ case "$os" in
                 print "gpu " model
             }' | head -n 16
         fi
-        # Keep physical members and array levels separate. The same drive or md
-        # target can appear under several parents. Never return device IDs.
+        # Trace / back through partitions, device mapper, LVM and md. Names
+        # are only join keys inside this pipeline. The client gets no paths.
+        root_source=$(findmnt -nro SOURCE --target / | head -n 1 | cut -d '[' -f 1)
+        # /dev/root and a UUID alias may have disappeared after boot. The
+        # kernel device number still identifies the mounted filesystem.
+        if [ -z "$root_source" ] || [ "$root_source" = /dev/root ] || [ "${root_source#/dev/}" = "$root_source" ]; then
+            devno=$(awk '$5=="/" {print $3;exit}' /proc/self/mountinfo)
+            root_source=/dev/block/$devno
+        fi
         {
             if command -v lsblk >/dev/null; then
+                lsblk -sbnro KNAME,TYPE,SIZE,ROTA,MODEL "$root_source" |
+                    awk '$2=="disk" {print "root",$1;print}'
                 lsblk -bnro KNAME,TYPE,SIZE,ROTA,MODEL
             else
+                rootdev=$(readlink -f "$root_source")
                 for disk in /sys/block/*; do
                     [ -e "$disk/device" ] && [ -r "$disk/size" ] || continue
                     read -r size < "$disk/size" || continue
                     rota=$(cat "$disk/queue/rotational") || rota=unknown
-                    printf '%s disk %s %s %s\n' "$(basename "$disk")" "$((size * 512))" "$rota" "$(cat "$disk/device/model")"
+                    name=$(basename "$disk")
+                    [ "$rootdev" = "/dev/$name" ] || [ -f "$disk/$(basename "$rootdev")/partition" ] && printf 'root %s\n' "$name"
+                    printf '%s disk %s %s %s\n' "$name" "$((size * 512))" "$rota" "$(cat "$disk/device/model")"
                 done
             fi
         } | awk '
-          $2 ~ /^raid[0-9]+$/ {levels[$2]=1;next}
-          $2=="disk" && $3>0 && !seen[$1]++ {
-            if ($1~/^(zram|ram|loop|fd|sr|nbd|rbd|zd|drbd|dm-|md)[0-9]/ || $1~/^mmcblk[0-9]+(boot[0-9]+|rpmb)$/) next
-            line=tolower($0);gsub(/\\x20/," ",line)
-            if(match(line,/raid[ _-]*[0-9]+([+][01])?/)) {
-              level=substr(line,RSTART,RLENGTH);gsub(/[ _-]/,"",level)
-              if(level~/^raid([01456]|10|50|60|0[+]1|1[+]0)$/) levels[level]=1
-              else levels["controller"]=1
-              logical+=$3;next
+            $1=="root" {os[$2]=1;next}
+            $2 ~ /^raid[0-9]+$/ {levels[$2]=1;next}
+            $2=="disk" && $3>0 && !seen[$1]++ {
+                if ($1~/^(zram|ram|loop|fd|sr|nbd|rbd|zd|drbd|dm-|md)[0-9]/ || $1~/^mmcblk[0-9]+(boot[0-9]+|rpmb)$/) next
+                model=$5
+                for(i=6;i<=NF;i++) model=model " " $i
+                gsub(/\\x20/," ",model)
+                line=tolower(model)
+                if(match(line,/raid[ _-]*[0-9]+([+][01])?/)) {
+                    level=substr(line,RSTART,RLENGTH);gsub(/[ _-]/,"",level)
+                    if(level~/^raid([01456]|10|50|60|0[+]1|1[+]0)$/) levels[level]=1
+                    else levels["controller"]=1
+                    kind="logical"
+                } else if(line~/megaraid|logical volume|perc [hse][0-9]|raid volume/) {
+                    levels["controller"]=1;kind="logical"
+                } else if ($1~/^(vd|xvd)[a-z]/ || line~/qemu|vmware|virtual disk|virtual hd|vbox|virtio|elastic block store|persistentdisk/) kind="virtual"
+                else if ($4=="0") kind="ssd"
+                else if ($4=="1") kind="hdd"
+                else kind="unknown"
+                if (kind=="logical") logical+=$3
+                else if (kind=="ssd") {ssd++;solid+=$3}
+                else if (kind=="hdd") {hdd++;spinning+=$3}
+                else {unknown++;other+=$3}
+                if (records++<128) printf "drive %s %d %.0f %s\n",kind,os[$1]+0,$3,substr(model,1,80)
             }
-            if(line~/megaraid|logical volume|perc [hse][0-9]|raid volume/) {levels["controller"]=1;logical+=$3;next}
-            if ($1~/^(vd|xvd)[a-z]/ || line~/qemu|vmware|virtual disk|virtual hd|vbox|virtio|elastic block store|persistentdisk/) {unknown++;other+=$3}
-            else if ($4=="0") {ssd++;solid+=$3}
-            else if ($4=="1") {hdd++;spinning+=$3}
-            else {unknown++;other+=$3}
-          }
-          END {print "drives", ssd+0,hdd+0,unknown+0
-               printf "drive-bytes %.0f %.0f %.0f %.0f\n",solid,spinning,other,logical
-               for(level in levels)print "raid", level}'
-        for level in /sys/block/md*/md/level; do
-            [ -r "$level" ] && read -r kind < "$level" && printf 'raid %s\n' "$kind"
+            END {print "drives",ssd+0,hdd+0,unknown+0
+                 printf "drive-bytes %.0f %.0f %.0f %.0f\n",solid,spinning,other,logical
+                 for(level in levels)print "raid",level}'
+        # If sysfs isn't mounted (e.g. a restricted environment), mdstat
+        # still records the active software layout and member slots.
+        if [ -r /proc/mdstat ]; then
+            awk '/^md[^ ]* *: *active / {
+                 level="";n=0
+                 for(i=4;i<=NF;i++) {
+                    if($i~/^raid[0-9]+$/) level=$i
+                    if($i~/\[[0-9]+\]/ && $i!~/\(S\)/) n++
+                 }
+                 if(level) print $1,level,n
+            }' /proc/mdstat | while read -r md level members; do
+                [ -r "/sys/block/$md/md/level" ] || printf 'array %s %s\n' "$level" "$members"
+            done
+        fi
+        for path in /sys/block/md*/md; do
+            [ -r "$path/level" ] || continue
+            read -r level < "$path/level" || continue
+            printf 'array %s %s\n' "$level" "$(cat "$path/raid_disks")"
         done
+        # Smart Array drivers may publish the level without a vendor utility.
+        for level in /sys/class/scsi_disk/*/device/raid_level; do
+            [ -r "$level" ] && printf 'raid %s\n' "$(cat "$level")"
+        done
+        if grep -qsE '^(megaraid_sas|aacraid|hpsa|smartpqi|3w-9xxx|mpi3mr)$' /sys/class/scsi_host/host*/proc_name ||
+           grep -qs '^0x0104' /sys/bus/pci/devices/*/class; then
+            printf 'raid-controller yes\n'
+        fi
+        rift_raid_info
         ;;
     Darwin)
         printf 'cpu %s\n' "$(sysctl -n machdep.cpu.brand_string)"
         printf 'cpu-cores %s\n' "$(sysctl -n hw.physicalcpu)"
+        printf 'cpu-threads %s\n' "$(sysctl -n hw.logicalcpu)"
+        printf 'cpu-sockets %s\n' "$(sysctl -n hw.packages)"
         printf 'ram %s\n' "$(sysctl -n hw.memsize)"
         ioreg -r -c IOAccelerator -d 1 | awk -F ' = ' '
           /"model" = / {gsub(/"/,"",$2);print "gpu "$2}
           /"gpu-core-count" = / {print "gpu-cores "$2}' | head -n 16
         system_profiler SPMemoryDataType -json | awk -F '"' '
           /"dimm_type"/ && $4~/^(LP)?DDR/ {print "ram-type " $4; exit}'
+        # A booted APFS snapshot belongs to a synthesized container. Resolve
+        # the physical stores of that container before matching whole disks.
+        system_disks=$(diskutil info / | awk '
+            /APFS Physical Store:/ {name=$NF; sub(/s[0-9]+$/,"",name); print name; seen=1}
+            /Part of Whole:/ {whole=$NF}
+            END {if(!seen && whole) print whole}')
         diskutil list physical | awk '/^\/dev\/disk[0-9]+ / && !seen[$1]++ {print $1}' |
             while IFS= read -r disk; do
-                diskutil info "$disk" | awk '
+                boot=0
+                if printf '%s\n' "$system_disks" | grep -Fxq "$(basename "$disk")"; then boot=1; fi
+                diskutil info "$disk" | awk -v boot="$boot" '
                     /Solid State:/ {state=$NF}
+                    /Device \/ Media Name:/ {sub(/^.*Name:[ \t]+/,"");model=$0}
                     /Disk Size:|Total Size:/ && match($0,/\([0-9]+ Bytes\)/) {bytes=substr($0,RSTART+1,RLENGTH-8)}
-                    END {print (state=="" ? "Unknown" : state),bytes+0}'
-            done | awk '$1=="Yes" {ssd++;solid+=$2;next} $1=="No" {hdd++;spinning+=$2;next} {unknown++;other+=$2}
-                         END {print "drives",ssd+0,hdd+0,unknown+0
-                              printf "drive-bytes %.0f %.0f %.0f 0\n",solid,spinning,other}'
+                    END {printf "%s %d %.0f %s\n",(state=="Yes" ? "ssd" : (state=="No" ? "hdd" : "unknown")),boot,bytes+0,substr(model,1,80)}'
+            done | awk '
+                {print "drive",$0}
+                $1=="ssd" {ssd++;solid+=$3;next}
+                $1=="hdd" {hdd++;spinning+=$3;next}
+                {unknown++;other+=$3}
+                END {print "drives",ssd+0,hdd+0,unknown+0
+                     printf "drive-bytes %.0f %.0f %.0f 0\n",solid,spinning,other}'
         diskutil appleRAID list | awk '
             /Type:[[:space:]]*Mirror/ {print "raid 1"}
             /Type:[[:space:]]*Stripe/ {print "raid 0"}'

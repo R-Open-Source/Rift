@@ -62,6 +62,15 @@ impl RiftApp {
         match field {
             ProfileGroup => Some(Picker::Group),
             ProfileTags => Some(Picker::Tags),
+            FocusedTarget::ProfilePassword
+                if self.host_form.identity.is_none()
+                    && matches!(
+                        self.draft.protocol,
+                        ProtocolKind::Ssh | ProtocolKind::Smb | ProtocolKind::S3
+                    ) =>
+            {
+                Some(Picker::Identity)
+            }
             ProfileKeyPath => Some(Picker::Key),
             ProfileJumpHost => Some(Picker::Gateway),
             ProfilePort | ProfileS3Region | ProfileLocalShell => Some(Picker::Value(field)),
@@ -307,7 +316,7 @@ impl RiftApp {
                     || r.detail.to_lowercase().contains(&filter)
             });
         }
-        rows.sort_by_cached_key(|r| r.title.to_lowercase());
+        rows.sort_by_cached_key(|r| ConnectionName::new(&r.title));
         if picker == Picker::Tags
             && !query.is_empty()
             && !rows.iter().any(|row| row.title.to_lowercase() == filter)

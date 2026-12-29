@@ -336,6 +336,10 @@ fn main() {
         "expected Metal headless renderer on macOS, got error: {init_err:?}"
     );
 
+    if has_renderer && std::env::var_os("RIFT_CAPTURE_CREDENTIALS").is_some() {
+        capture_host_library(&mut cx);
+        return;
+    }
     #[cfg(unix)]
     if has_renderer && std::env::var_os("RIFT_CAPTURE_DEVICES").is_some() {
         capture_devices(&mut cx);
@@ -1491,7 +1495,7 @@ fn check_font_library(cx: &mut HeadlessAppContext, has_renderer: bool) {
     assert_eq!(fs::read(&path).unwrap(), source.as_slice());
     fs::rename(&path, tmp.path().join("original.ttf")).unwrap();
     let next = open(cx);
-    for y in (220..=480).step_by(20) {
+    for y in (170..=320).step_by(12) {
         click_at(cx, next, 834., y as f32);
         if next
             .entity(cx)
@@ -1528,6 +1532,65 @@ fn capture_host_library(cx: &mut HeadlessAppContext) {
     use rift_core::{LoginIdentity, SettingsStore, SshAuth};
     let mut store = ProfileStore::with_starter_profiles();
     let mut settings = SettingsStore::new_in_memory();
+    if std::env::var_os("RIFT_CAPTURE_CREDENTIALS").is_some() {
+        use rift_core::{DriveKind, HostArray, HostDrive, HostDrives, HostHardware};
+        use sha2::{Digest, Sha256};
+        settings.settings_mut().connection_list_view = true;
+        for user in ["ifly3", "ifly"] {
+            let profile = rift_core::parse_quick_uri(&format!("ssh://{user}@192.0.2.103")).unwrap();
+            store.add(profile).unwrap();
+            let destination = format!(
+                "{:x}",
+                Sha256::digest(format!("192.0.2.103\0{}\0{user}\0\0\0", 22).as_bytes())
+            );
+            settings
+                .settings_mut()
+                .ssh_systems
+                .insert(destination.clone(), "ubuntu".into());
+            settings.settings_mut().ssh_hardware.insert(
+                destination,
+                HostHardware {
+                    cpu: "Intel(R) Xeon(R) Platinum 8358P CPU @ 2.60GHz".into(),
+                    cpu_cores: Some(64),
+                    cpu_threads: Some(128),
+                    cpu_sockets: Some(2),
+                    gpu: "NVIDIA A30".into(),
+                    memory: "1.1 TB · DDR4".into(),
+                    drives: HostDrives {
+                        ssd: 2,
+                        ssd_bytes: 8_160_000_000_000,
+                        logical_bytes: 18_000_000_000_000,
+                        devices: vec![
+                            HostDrive {
+                                kind: DriveKind::Ssd,
+                                system: true,
+                                bytes: 480_000_000_000,
+                                model: String::new(),
+                            },
+                            HostDrive {
+                                kind: DriveKind::Logical,
+                                system: false,
+                                bytes: 18_000_000_000_000,
+                                model: String::new(),
+                            },
+                            HostDrive {
+                                kind: DriveKind::Ssd,
+                                system: false,
+                                bytes: 7_680_000_000_000,
+                                model: String::new(),
+                            },
+                        ],
+                        arrays: vec![HostArray {
+                            level: "RAID 5".into(),
+                            members: 4,
+                        }],
+                        ..Default::default()
+                    },
+                    last_rtt_ms: Some(8),
+                },
+            );
+        }
+    }
     store.create_group("生产环境").unwrap();
     store.create_group("个人项目").unwrap();
     for (id, name, user, key) in [
@@ -1611,6 +1674,51 @@ fn capture_host_library(cx: &mut HeadlessAppContext) {
         .unwrap();
         save_review_image!(filename, &cx.capture_screenshot(win.into()).unwrap());
     };
+    if std::env::var_os("RIFT_CAPTURE_CREDENTIALS").is_some() {
+        shot(cx, "connections.png");
+        click_button(
+            cx,
+            win,
+            309.,
+            257.,
+            gpui::Modifiers::none(),
+            gpui::MouseButton::Right,
+        );
+        shot(cx, "connections-menu.png");
+        click_at(cx, win, 379., 374.);
+        shot(cx, "host-details.png");
+        click_at(cx, win, 150., 522.);
+        cx.update_entity(&view, |app, cx| {
+            app.open_new_profile_modal(Some(rift_core::ProtocolKind::Ssh));
+            cx.notify();
+        });
+        shot(cx, "host-editor.png");
+        click_at(cx, win, 1211., 412.);
+        shot(cx, "identity-menu.png");
+        cx.update_window(win.into(), |_, w, cx| {
+            w.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx);
+        })
+        .unwrap();
+        shot(cx, "identity-picked.png");
+        cx.update_entity(&view, |app, cx| {
+            app.close_new_profile_modal();
+            app.open_keychain(cx);
+        });
+        shot(cx, "library-credentials.png");
+        click_at(cx, win, 367., 231.);
+        shot(cx, "key-import.png");
+        assert!(cx.read_entity(&view, |app, _| app.is_new_profile_modal_open()));
+        cx.update_entity(&view, |app, cx| {
+            app.close_new_profile_modal();
+            cx.notify();
+        });
+        cx.update_entity(&view, |app, cx| {
+            app.open_terminals_manager_tab();
+            cx.notify();
+        });
+        shot(cx, "settings.png");
+        return;
+    }
     shot(cx, "connection-groups.png");
     click_at(cx, win, 170., 158.);
     shot(cx, "group-menu.png");

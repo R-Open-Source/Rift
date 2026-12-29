@@ -1,8 +1,75 @@
 //! A single updater shared by the settings view and the floating gear.
 //! Opening or closing a tab does not start, cancel or install an update.
 use super::*;
+use rift_core::UpdateChannel;
 use rift_desktop::update::{Check, InstalledUpdate, Launch, Progress, Update, Updater, VERSION};
 use std::time::Instant;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Finish {
+    Undo,
+    Restart,
+}
+
+struct Pending {
+    version: String,
+    finish: Box<dyn Fn(Finish) -> Result<Launch, String> + Send + Sync>,
+}
+
+impl Pending {
+    fn new(version: String, installed: InstalledUpdate) -> Self {
+        Self {
+            version,
+            finish: Box::new(move |action| match action {
+                Finish::Restart => installed.relaunch(),
+                Finish::Undo => installed.rollback().map(|_| Launch::Restored),
+            }),
+        }
+    }
+}
+
+struct RestartActivity {
+    // Include the terminal generation so a newly reconnected tab isn't
+    // closed under consent given for its previous session.
+    terminals: Vec<(u64, u64, String, bool)>,
+    forwards: Vec<u64>,
+}
+
+impl RestartActivity {
+    fn warning(&self) -> Option<String> {
+        let mut actions = Vec::new();
+        if !self.terminals.is_empty() {
+            let mut names = self
+                .terminals
+                .iter()
+                .take(2)
+                .map(|(_, _, title, _)| {
+                    title
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(38)
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("、");
+            if self.terminals.len() > 2 {
+                names.push_str(" 等");
+            }
+            actions.push(format!(
+                "关闭 {} 个终端会话（{names}）",
+                self.terminals.len()
+            ));
+            if self.terminals.iter().any(|t| t.3) {
+                actions.push("停止会话共享".to_owned());
+            }
+        }
+        if !self.forwards.is_empty() {
+            actions.push(format!("停止 {} 条端口转发", self.forwards.len()));
+        }
+        (!actions.is_empty())
+            .then(|| format!("重启会{}。正在运行的命令可能中断。", actions.join("，并")))
+    }
+}
 
 enum State {
     Idle,
@@ -10,7 +77,7 @@ enum State {
     Current(&'static str),
     Available(Update),
     Downloading(Update, Arc<Progress>),
-    Installed(Arc<InstalledUpdate>, String),
+    Installed(Arc<Pending>, String),
     Applying(&'static str),
     Failed(String),
 }
@@ -19,6 +86,7 @@ pub(super) struct Updates {
     client: Updater,
     state: State,
     last_check: Option<Instant>,
+    check_serial: u64,
     running_build: Option<String>,
     // Development bundles can expose a staged package alongside GitHub results.
     local: Option<Update>,
@@ -39,6 +107,7 @@ impl Updates {
             client: Updater::current(),
             state: State::Idle,
             last_check: None,
+            check_serial: 0,
             running_build: None,
             local: None,
         }
@@ -125,11 +194,31 @@ impl RiftApp {
         .detach();
     }
 
+    fn set_update_channel(&mut self, channel: UpdateChannel, cx: &mut Context<Self>) {
+        if channel == self.settings.settings().update_channel {
+            return;
+        }
+        self.settings.settings_mut().update_channel = channel;
+        // Never roll back or cancel an installation when choosing a channel
+        // for future checks. Only a cached offer or a stale request expires.
+        self.updates.last_check = None;
+        self.updates.check_serial += 1;
+        if self.updates.can_check() || matches!(self.updates.state, State::Checking) {
+            self.updates.state = State::Idle;
+            if self.settings.settings().auto_check_updates {
+                self.check_updates(false, cx);
+            }
+        }
+    }
+
     fn check_updates(&mut self, automatic: bool, cx: &mut Context<Self>) {
         if !self.updates.can_check() {
             return;
         }
         self.updates.last_check = Some(Instant::now());
+        self.updates.check_serial += 1;
+        let serial = self.updates.check_serial;
+        let channel = self.settings.settings().update_channel;
         let client = self.updates.client.clone();
         let previous = std::mem::replace(&mut self.updates.state, State::Checking);
         cx.notify();
@@ -138,15 +227,14 @@ impl RiftApp {
                 .background_executor()
                 .spawn(async move {
                     let local = client.check_local();
-                    let github = if automatic {
-                        client.check_stable()
-                    } else {
-                        client.check()
-                    };
+                    let github = client.check_channel(channel);
                     (local, github)
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
+                if serial != app.updates.check_serial {
+                    return;
+                }
                 if automatic && !app.settings.settings().auto_check_updates {
                     app.updates.state = previous;
                     cx.notify();
@@ -159,7 +247,10 @@ impl RiftApp {
                     Ok(Check::Available(update)) => State::Available(update),
                     _ if automatic => previous,
                     Ok(Check::Current) => State::Current("GitHub · 已是最新版本"),
-                    Ok(Check::NoRelease) => State::Current("GitHub · 暂无发布版本"),
+                    Ok(Check::NoRelease) => State::Current(match channel {
+                        UpdateChannel::Stable => "GitHub · 暂无正式版",
+                        UpdateChannel::Preview => "GitHub · 暂无发布版本",
+                    }),
                     Err(err) => State::Failed(err),
                 };
                 cx.notify();
@@ -212,8 +303,19 @@ impl RiftApp {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.updates.state = match result {
-                    Ok(installed) => State::Installed(Arc::new(installed), String::new()),
-                    Err(_) if progress.cancelled() && update.is_local() => State::Idle,
+                    Ok(installed) => State::Installed(
+                        Arc::new(Pending::new(update.version(), installed)),
+                        String::new(),
+                    ),
+                    Err(_)
+                        if progress.cancelled()
+                            && (update.is_local()
+                                || (update.is_prerelease()
+                                    && app.settings.settings().update_channel
+                                        == UpdateChannel::Stable)) =>
+                    {
+                        State::Idle
+                    }
                     Err(_) if progress.cancelled() => State::Available(update),
                     Err(error) => State::Failed(error),
                 };
@@ -223,28 +325,115 @@ impl RiftApp {
         .detach();
     }
 
-    fn blocks_restart(&self) -> bool {
-        self.show_new_profile_modal
-            || self.fonts.busy
-            || self.management.blocks_restart()
-            || self.file_ui.blocks_restart() || self.tabs.iter().any(|tab| {
-            tab.loading.is_some()
-                || matches!(&tab.kind, TabKind::LocalTerminal {session, ..} if session.is_alive())
-                || tab.files().is_some_and(|files| {
+    /// A running terminal can be closed with consent. Work that may leave a
+    /// remote file partially written must finish before the app can restart.
+    fn restart_activity(&self) -> Result<RestartActivity, &'static str> {
+        if self.file_ui.blocks_restart()
+            || self.tabs.iter().any(|tab| {
+                tab.files().is_some_and(|files| {
                     files.transferring() || files.panes.iter().any(|pane| pane.loading.is_some())
                 })
+            })
+        {
+            return Err("请先完成文件操作或结束远程编辑，再重启更新");
+        }
+        if self.show_new_profile_modal || self.management.blocks_restart() {
+            return Err("请先完成连接或端口转发的编辑和配置，再重启更新");
+        }
+        if self.fonts.busy
+            || self.devices.blocks_restart()
+            || self.tabs.iter().any(|t| t.loading.is_some())
+        {
+            return Err("正在处理任务，请完成后再重启更新");
+        }
+        let terminals = self
+            .tabs
+            .iter()
+            .filter_map(|tab| match &tab.kind {
+                TabKind::LocalTerminal { session, .. } if session.is_alive() => Some((
+                    tab.id,
+                    tab.operation_id,
+                    tab.display_title(),
+                    tab.share().is_some(),
+                )),
+                _ => None,
+            })
+            .collect();
+        Ok(RestartActivity {
+            terminals,
+            forwards: self.management.active_rule_ids(),
         })
     }
 
-    fn finish_update(&mut self, restart: bool, cx: &mut Context<Self>) {
+    fn may_exit(&self, confirmed: &RestartActivity) -> bool {
+        self.restart_activity().is_ok_and(|now| {
+            now.terminals
+                .iter()
+                .all(|s| confirmed.terminals.contains(s))
+                && now
+                    .forwards
+                    .iter()
+                    .all(|id| confirmed.forwards.contains(id))
+        })
+    }
+
+    fn request_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let State::Installed(installed, error) = &mut self.updates.state else {
+            return;
+        };
+        error.clear();
+        let installed = installed.clone();
+        let activity = match self.restart_activity() {
+            Ok(activity) => activity,
+            Err(reason) => {
+                self.updates.state = State::Installed(installed, reason.into());
+                cx.notify();
+                return;
+            }
+        };
+        let Some(detail) = activity.warning() else {
+            self.finish_update(Some(activity), cx);
+            return;
+        };
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            &format!("重启 Rift 并更新到 v{}？", installed.version),
+            Some(&detail),
+            &[
+                gpui::PromptButton::cancel("取消"),
+                gpui::PromptButton::new("重启更新"),
+            ],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await != Ok(1) {
+                return;
+            }
+            let _ = this.update(cx, |app, cx| {
+                if !matches!(&app.updates.state, State::Installed(pending, _) if Arc::ptr_eq(&installed, pending)) {
+                    return;
+                }
+                if app.may_exit(&activity) {
+                    app.finish_update(Some(activity), cx);
+                } else {
+                    app.updates.state = State::Installed(installed, "会话或任务已变化，请重新确认重启".into());
+                    cx.notify();
+                }
+            });
+        }).detach();
+    }
+
+    fn finish_update(&mut self, restart: Option<RestartActivity>, cx: &mut Context<Self>) {
         let State::Installed(installed, _) = &self.updates.state else {
             return;
         };
-        if restart && self.blocks_restart() {
-            return;
-        }
         let installed = installed.clone();
-        self.updates.state = State::Applying(if restart {
+        let action = if restart.is_some() {
+            Finish::Restart
+        } else {
+            Finish::Undo
+        };
+        self.updates.state = State::Applying(if restart.is_some() {
             "正在启动新版…"
         } else {
             "正在恢复原版本…"
@@ -254,22 +443,20 @@ impl RiftApp {
             let task = installed.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    if restart {
-                        task.relaunch()
-                    } else {
-                        task.rollback().map(|_| Launch::Restored)
-                    }
-                })
+                .spawn(async move { (task.finish)(action) })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.updates.state = match result {
-                    Ok(Launch::Ready) if !app.blocks_restart() => {
+                    Ok(Launch::Ready)
+                        if restart
+                            .as_ref()
+                            .is_some_and(|activity| app.may_exit(activity)) =>
+                    {
                         cx.quit();
                         return;
                     }
                     Ok(Launch::Ready) => State::Current("新版已打开，当前会话已保留"),
-                    Ok(Launch::Restored) if restart => {
+                    Ok(Launch::Restored) if restart.is_some() => {
                         State::Failed("新版启动失败，已恢复原版本".into())
                     }
                     Ok(Launch::Restored) => State::Current("已撤销更新"),
@@ -283,28 +470,58 @@ impl RiftApp {
 
     pub(super) fn settings_header(&self, p: ThemePalette, cx: &mut Context<Self>) -> gpui::Div {
         let auto = self.settings.settings().auto_check_updates;
-        let mut buttons = div().flex().items_center().flex_wrap().gap(px(9.)).child(
-            div()
-                .id("update-auto")
-                .debug_selector(|| "update-auto".into())
-                .h(px(32.))
-                .px(px(5.))
-                .flex()
-                .items_center()
-                .gap(px(7.))
-                .button_motion()
-                .rounded(px(7.))
-                .hover(move |s| s.bg(p.bg_surface_alt))
-                .text_size(px(12.))
-                .text_color(p.text_secondary)
-                .child("自动检查")
-                .child(workspace::motion::switch(self.ui.motion.frame.automatic, p))
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    app.settings.settings_mut().auto_check_updates = !auto;
-                    app.persist_settings();
-                    cx.notify();
-                })),
+        let channel = self.setting_choices(
+            &[
+                ("update-stable", "正式版", UpdateChannel::Stable, None),
+                ("update-preview", "预发布版", UpdateChannel::Preview, None),
+            ],
+            self.settings.settings().update_channel,
+            &self.ui.motion.update_channel,
+            |app, channel, _, cx| app.set_update_channel(channel, cx),
+            p,
+            cx,
         );
+        let mut buttons = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(9.))
+            .text_size(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .flex_shrink_0()
+                    .text_color(p.text_secondary)
+                    .child("更新通道")
+                    .child(channel),
+            )
+            .child(
+                div()
+                    .id("update-auto")
+                    .debug_selector(|| "update-auto".into())
+                    .h(px(32.))
+                    .px(px(5.))
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .button_motion()
+                    .rounded(px(7.))
+                    .hover(move |s| s.bg(p.bg_surface_alt))
+                    .text_size(px(12.))
+                    .text_color(p.text_secondary)
+                    .child("自动检查")
+                    .child(workspace::motion::switch(self.ui.motion.frame.automatic, p))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.settings.settings_mut().auto_check_updates = !auto;
+                        app.persist_settings();
+                        if !auto && app.updates.last_check.is_none() {
+                            app.check_updates(true, cx);
+                        }
+                        cx.notify();
+                    })),
+            );
         let mut color = p.text_secondary;
         let mut fraction = None;
         let message = match &self.updates.state {
@@ -374,35 +591,34 @@ impl RiftApp {
                     )
                 }
             }
-            State::Installed(_, error) => {
-                buttons = buttons.child(action_button(
-                    "update-undo",
-                    "撤销更新",
-                    false,
-                    p,
-                    cx.listener(|app, _, _, cx| app.finish_update(false, cx)),
-                ));
-                let busy = self.blocks_restart();
-                if !busy {
-                    buttons = buttons.child(action_button(
-                        "update-restart",
-                        "立即重启",
-                        true,
-                        p,
-                        cx.listener(|app, _, _, cx| app.finish_update(true, cx)),
-                    ));
-                }
+            State::Installed(installed, error) => {
+                buttons = buttons.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .flex_shrink_0()
+                        .child(action_button(
+                            "update-undo",
+                            "撤销更新",
+                            false,
+                            p,
+                            cx.listener(|app, _, _, cx| app.finish_update(None, cx)),
+                        ))
+                        .child(action_button(
+                            "update-restart",
+                            "重启更新",
+                            true,
+                            p,
+                            cx.listener(|app, _, window, cx| app.request_restart(window, cx)),
+                        )),
+                );
                 if !error.is_empty() {
                     color = p.danger;
                     error.clone()
                 } else {
                     color = p.success;
-                    if busy {
-                        "已更新，当前会话保留，下次启动生效"
-                    } else {
-                        "已更新，重启后生效"
-                    }
-                    .to_owned()
+                    format!("v{} 已就绪，重启后生效", installed.version)
                 }
             }
             State::Applying(label) => label.to_string(),
@@ -539,7 +755,9 @@ mod tests {
     use super::*;
 
     #[gpui::test]
-    fn update_preferences_persist_and_live_terminals_block_restart(cx: &mut gpui::TestAppContext) {
+    fn update_preferences_persist_and_live_terminals_require_confirmation(
+        cx: &mut gpui::TestAppContext,
+    ) {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("settings.toml");
         let (view, cx) = cx.add_window_view(|_, cx| {
@@ -576,8 +794,29 @@ mod tests {
                 .settings()
                 .auto_check_updates
         );
+        let click = |cx: &mut gpui::VisualTestContext, id: &'static str| {
+            let button = cx.debug_bounds(id).unwrap();
+            cx.simulate_click(button.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+        };
+        click(cx, "update-stable");
+        assert_eq!(
+            SettingsStore::load_or_default(&path)
+                .unwrap()
+                .settings()
+                .update_channel,
+            UpdateChannel::Stable
+        );
+        click(cx, "update-preview");
+        assert_eq!(
+            SettingsStore::load_or_default(&path)
+                .unwrap()
+                .settings()
+                .update_channel,
+            UpdateChannel::Preview
+        );
         view.update(cx, |app, _| {
-            assert!(!app.blocks_restart());
+            assert!(app.restart_activity().unwrap().warning().is_none());
             app.open_embedded_local_terminal(
                 "test".into(),
                 LocalTerminalConfig {
@@ -586,8 +825,96 @@ mod tests {
                 },
             );
             app.open_terminals_manager_tab();
-            assert!(app.blocks_restart());
+            assert!(
+                app.restart_activity()
+                    .unwrap()
+                    .warning()
+                    .unwrap()
+                    .contains("test")
+            );
             assert!(matches!(app.updates.state, State::Idle));
         });
+        let actions = Arc::new(Mutex::new(Vec::new()));
+        let log = actions.clone();
+        view.update(cx, |app, cx| {
+            app.updates.state = State::Installed(
+                Arc::new(Pending {
+                    version: "1.2.3".into(),
+                    finish: Box::new(move |action| {
+                        log.lock().unwrap().push(action);
+                        Ok(Launch::Restored)
+                    }),
+                }),
+                String::new(),
+            );
+            cx.notify();
+        });
+        for width in [500., 680., 1260.] {
+            cx.simulate_resize(gpui::size(px(width), px(620.)));
+            cx.run_until_parked();
+            let restart = cx.debug_bounds("update-restart").unwrap();
+            let undo = cx.debug_bounds("update-undo").unwrap();
+            assert!(
+                undo.left() >= px(0.)
+                    && undo.right() <= restart.left()
+                    && restart.right() <= px(width),
+                "{width}: {undo:?} {restart:?}"
+            );
+        }
+        click(cx, "update-restart");
+        let (msg, detail) = cx.pending_prompt().unwrap();
+        assert!(msg.contains("1.2.3") && detail.contains("test"));
+        cx.simulate_prompt_answer("取消");
+        cx.run_until_parked();
+        assert!(actions.lock().unwrap().is_empty());
+        click(cx, "update-restart");
+        view.update(cx, |app, _| app.fonts.busy = true);
+        cx.simulate_prompt_answer("重启更新");
+        cx.run_until_parked();
+        assert!(actions.lock().unwrap().is_empty());
+        click(cx, "update-restart");
+        assert!(!cx.has_pending_prompt());
+        assert!(actions.lock().unwrap().is_empty());
+        view.update(cx, |app, _| app.fonts.busy = false);
+        click(cx, "update-restart");
+        cx.simulate_prompt_answer("重启更新");
+        cx.run_until_parked();
+        assert_eq!(*actions.lock().unwrap(), [Finish::Restart]);
+    }
+
+    #[gpui::test]
+    fn idle_update_restarts_immediately_and_can_retry_after_an_error(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let actions = Arc::new(Mutex::new(Vec::new()));
+        let log = actions.clone();
+        let (_view, cx) = cx.add_window_view(|_, cx| {
+            let mut app = RiftApp::new(ProfileStore::new_in_memory(), cx);
+            app.open_terminals_manager_tab();
+            app.updates.state = State::Installed(
+                Arc::new(Pending {
+                    version: "1.2.3".into(),
+                    finish: Box::new(move |action| {
+                        log.lock().unwrap().push(action);
+                        if action == Finish::Undo {
+                            Ok(Launch::Restored)
+                        } else {
+                            Err("启动失败".into())
+                        }
+                    }),
+                }),
+                String::new(),
+            );
+            app
+        });
+        cx.simulate_resize(gpui::size(px(880.), px(620.)));
+        cx.run_until_parked();
+        for id in ["update-restart", "update-undo"] {
+            let button = cx.debug_bounds(id).unwrap();
+            cx.simulate_click(button.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            assert!(!cx.has_pending_prompt());
+        }
+        assert_eq!(*actions.lock().unwrap(), [Finish::Restart, Finish::Undo]);
     }
 }

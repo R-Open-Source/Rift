@@ -128,7 +128,6 @@ impl RiftApp {
             .flex_shrink_0();
         let kind = self.draft.protocol;
         let panel = div().flex().flex_col().flex_shrink_0();
-        let selected = self.host_form.selected.as_ref();
         let saved = self
             .management
             .personal
@@ -138,54 +137,30 @@ impl RiftApp {
             .editing_login()
             .filter(|(_, key)| self.personal_is_saved(key))
         else {
-            let label = if selected.is_some() {
-                "已选通用凭据"
-            } else if let Some(Err(_)) = saved {
-                "无法读取凭据"
-            } else {
-                "登录信息"
+            let Some(Err(error)) = saved else {
+                return panel;
             };
             row = row
                 .child(
                     div()
                         .text_size(px(12.))
                         .text_color(p.text_secondary)
-                        .child(label),
+                        .child("无法读取凭据"),
                 )
                 .child(div().flex_1());
-            if let Some(Err(error)) = saved {
-                row = row.child(
-                    icon_button(
-                        "credential-retry",
-                        Icon::Restart,
-                        error.clone(),
-                        p,
-                        cx.listener(|app, _, _, cx| {
-                            app.management.personal = None;
-                            cx.notify();
-                        }),
-                    )
-                    .size(px(24.)),
-                );
-            }
-            if kind != ProtocolKind::Sftp {
-                row = row.child(self.identity_button(p, cx));
-            }
-            if selected.is_some() {
-                row = row.child(
-                    icon_button(
-                        "credential-unselect",
-                        Icon::Close,
-                        "取消使用通用凭据",
-                        p,
-                        cx.listener(|app, _, _, cx| {
-                            app.host_form.reset_choice();
-                            cx.notify();
-                        }),
-                    )
-                    .size(px(24.)),
-                );
-            }
+            row = row.child(
+                icon_button(
+                    "credential-retry",
+                    Icon::Restart,
+                    error.clone(),
+                    p,
+                    cx.listener(|app, _, _, cx| {
+                        app.management.personal = None;
+                        cx.notify();
+                    }),
+                )
+                .size(px(24.)),
+            );
             return panel.child(row);
         };
         let id = profile.id.clone();
@@ -254,9 +229,6 @@ impl RiftApp {
                 .size(px(25.)),
             )
             .child(div().flex_1());
-        if kind != ProtocolKind::Sftp {
-            row = row.child(self.identity_button(p, cx));
-        }
         self.with_credential_details(panel.child(row), &key, p, &self.host_form.scroll)
     }
 }

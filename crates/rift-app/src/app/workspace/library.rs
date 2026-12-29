@@ -235,19 +235,27 @@ impl RiftApp {
         cx.notify();
     }
 
-    /// A group is a filter, not a section in the results. Keyboard navigation
-    /// and both views use this same ordering. Search already ranks all matches.
+    /// The grid, list and keyboard navigation share one order. A search
+    /// match outranks a pinned item when the pin is a less relevant hit.
     fn library_profiles(&self) -> Vec<&ConnectionProfile> {
-        let mut profiles = self
+        let pins = &self.settings.settings().pinned_profiles;
+        let search = rift_core::ConnectionSearch::new(&self.search_query);
+        let protocol = self.filter.as_option();
+        let mut profiles: Vec<_> = self
             .store
-            .filter(self.filter.as_option(), &self.search_query);
-        profiles.retain(|p| self.ui.groups.matches(p));
-        if self.search_query.trim().is_empty() {
-            let pins = &self.settings.settings().pinned_profiles;
-            profiles
-                .sort_by_cached_key(|p| (!pins.contains(&p.id), p.display_name().to_lowercase()));
-        }
-        profiles
+            .profiles()
+            .iter()
+            .filter(|p| protocol.is_none_or(|kind| p.kind() == kind) && self.ui.groups.matches(p))
+            .filter_map(|p| search.profile(p).map(|rank| (rank, p)))
+            .collect();
+        profiles.sort_by_cached_key(|(rank, p)| {
+            (
+                *rank,
+                !pins.contains(&p.id),
+                ConnectionName::new(p.display_name()),
+            )
+        });
+        profiles.into_iter().map(|(_, p)| p).collect()
     }
 
     pub(super) fn handle_library_key(
@@ -1159,6 +1167,65 @@ impl RiftApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn profiles_sort_logins_and_hosts_naturally_without_losing_search_or_pins(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut store = ProfileStore::new_in_memory();
+        for (id, name) in [
+            ("three", "ifly3@192.0.2.103"),
+            ("ten", "ifly10@192.0.2.103"),
+            ("base", "ifly@192.0.2.103"),
+            ("first", "ifly@192.0.2.9"),
+        ] {
+            let mut profile = parse_quick_uri(&format!("ssh://{name}")).unwrap();
+            profile.id = id.to_owned();
+            store.add(profile).unwrap();
+        }
+        let (view, cx) = cx.add_window_view(|_, cx| RiftApp::new(store, cx));
+        view.update(cx, |app, _| {
+            let names = |app: &RiftApp| {
+                app.library_profiles()
+                    .into_iter()
+                    .map(|p| p.id.clone())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(names(app), ["first", "base", "three", "ten"]);
+            app.settings
+                .settings_mut()
+                .pinned_profiles
+                .insert("ten".into());
+            assert_eq!(names(app), ["ten", "first", "base", "three"]);
+            app.search_query = "ifly".into();
+            assert_eq!(names(app), ["first", "base", "ten", "three"]);
+        });
+    }
+
+    #[gpui::test]
+    fn connection_menu_opens_right_and_flips_at_window_edges(cx: &mut gpui::TestAppContext) {
+        let (view, cx) =
+            cx.add_window_view(|_, cx| RiftApp::new(ProfileStore::with_starter_profiles(), cx));
+        cx.simulate_resize(gpui::size(px(1080.), px(650.)));
+        cx.run_until_parked();
+        let row = cx.debug_bounds("open-local-default").unwrap();
+        let at = row.center();
+        cx.simulate_mouse_down(at, MouseButton::Right, gpui::Modifiers::none());
+        cx.run_until_parked();
+        let popup = cx.debug_bounds("workspace-popup").unwrap();
+        assert!(popup.left() > at.x, "{at:?} {popup:?}");
+        let corner = point(px(1068.), px(630.));
+        view.update(cx, |app, cx| {
+            app.open_menu(Menu::Profile("local-default".into()), corner);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let popup = cx.debug_bounds("workspace-popup").unwrap();
+        assert!(
+            popup.right() < corner.x && popup.bottom() <= corner.y,
+            "{popup:?}"
+        );
+    }
 
     #[gpui::test]
     fn titlebar_keeps_native_controls_and_search_reachable_with_many_sessions(

@@ -242,7 +242,7 @@ impl RiftApp {
             (
                 recent(&p.id).unwrap_or(usize::MAX),
                 !prefs.pinned_profiles.contains(&p.id),
-                p.name.to_lowercase(),
+                ConnectionName::new(p.display_name()),
             )
         });
         let has_recent = profiles.iter().any(|(_, p)| recent(&p.id).is_some());

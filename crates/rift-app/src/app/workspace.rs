@@ -78,6 +78,7 @@ pub(super) enum Menu {
         include_layout: bool,
     },
     Profile(String),
+    Details(String),
     Session(u64),
     Delete(String),
     Input,
@@ -362,15 +363,7 @@ fn profile_subtitle(profile: &ConnectionProfile) -> Option<String> {
                 shell
             })
         }
-        ConnectionConfig::Ssh(config) => {
-            let address = profile.endpoint_summary();
-            let target = address.strip_prefix("ssh://").unwrap_or(&address);
-            Some(if config.port == 22 {
-                target.strip_suffix(":22").unwrap_or(target).to_owned()
-            } else {
-                target.to_owned()
-            })
-        }
+        ConnectionConfig::Ssh(config) => Some(config.display_address()),
         _ => Some(profile.endpoint_summary()),
     }
 }
@@ -1741,7 +1734,20 @@ impl RiftApp {
                     );
                 }
             }
+            Menu::Details(id) => {
+                return overlay
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .px(px(18.))
+                    .bg(gpui::rgba(0x06070b66))
+                    .when_some(self.store.get(id), |s, profile| {
+                        s.child(self.profile_details(profile, height, p, cx))
+                    })
+                    .into_any_element();
+            }
             Menu::Profile(id) => {
+                let details = id.clone();
                 let edit = id.clone();
                 let delete = id.clone();
                 let pin = id.clone();
@@ -1808,6 +1814,14 @@ impl RiftApp {
                                 cx.notify();
                             },
                         )),
+                    )
+                    .child(
+                        row(format!("details-{id}").into(), Icon::Info, "详细信息").on_click(
+                            cx.listener(move |app, _, _, cx| {
+                                app.ui.menu = Some((Menu::Details(details.clone()), position));
+                                cx.notify();
+                            }),
+                        ),
                     )
                     .child(
                         row(format!("edit-{id}").into(), Icon::Edit, "编辑连接").on_click(
@@ -1952,20 +1966,26 @@ impl RiftApp {
                 }
             }
         }
+        let popup = match menu {
+            Menu::Profile(_) => anchored()
+                .anchor(Anchor::TopLeft)
+                .attach(
+                    gpui::Bounds::new(position, gpui::Size::default()),
+                    Anchor::BottomRight,
+                )
+                .offset(point(px(5.), px(3.))),
+            Menu::Terminal | Menu::Input | Menu::Session(_) => {
+                anchored().position(position).anchor(Anchor::TopLeft)
+            }
+            _ => anchored().position(position).anchor(Anchor::TopRight),
+        };
         overlay
-            .child(
-                anchored()
-                    .position(position)
-                    .anchor(
-                        if matches!(menu, Menu::Terminal | Menu::Input | Menu::Session(_)) {
-                            Anchor::TopLeft
-                        } else {
-                            Anchor::TopRight
-                        },
-                    )
-                    .snap_to_window_with_margin(px(8.))
-                    .child(self.present(menu_body, "workspace-menu-in", -5., cx)),
-            )
+            .child(popup.snap_to_window_with_margin(px(8.)).child(self.present(
+                menu_body,
+                "workspace-menu-in",
+                -5.,
+                cx,
+            )))
             .into_any_element()
     }
 }

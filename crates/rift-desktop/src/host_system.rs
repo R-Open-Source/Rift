@@ -19,6 +19,24 @@ pub enum HostSystem {
 }
 
 impl HostSystem {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Mac => "macOS",
+            Self::Windows => "Windows",
+            Self::Linux => "Linux",
+            Self::Ubuntu => "Ubuntu",
+            Self::Debian => "Debian",
+            Self::Fedora => "Fedora",
+            Self::RedHat => "Red Hat",
+            Self::CentOs => "CentOS",
+            Self::Rocky => "Rocky Linux",
+            Self::Alpine => "Alpine Linux",
+            Self::Arch => "Arch Linux 系",
+            Self::Suse => "SUSE",
+            Self::Bsd => "BSD",
+        }
+    }
+
     pub fn id(self) -> &'static str {
         match self {
             Self::Mac => "macos",

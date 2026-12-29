@@ -27,6 +27,7 @@ pub(super) enum Icon {
     Graphics,
     Memory,
     Latency,
+    Info,
     Amd,
     Nvidia,
     Intel,
@@ -175,6 +176,7 @@ impl Icon {
             Self::Memory => path!(
                 "M3 6h18q1 0 1 1v8q0 1-1 1H3q-1 0-1-1V7q0-1 1-1ZM6 10v2m4-2v2m4-2v2m4-2v2M5 16v3m4-3v3m6-3v3m4-3v3"
             ),
+            Self::Info => path!("M3 12a9 9 0 1 1 18 0a9 9 0 1 1-18 0M12 8h.01M11 12h1v4h1"),
             Self::Latency => path!("M2 12h5l3-8 4 16 3-8h5"),
             Self::Amd => solid!("M3 2h19v19l-5.5-5.5v-8h-8ZM2 3.8l5.5 5.5v7.2h7.2l5.5 5.5H2Z"),
             Self::Nvidia => include_str!("../../../../vendor/simple-icons/nvidia.svg"),

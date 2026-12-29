@@ -31,8 +31,9 @@ pub use session::{
     ShellSession, TerminalCell, TerminalColor, TerminalSize, TerminalSnapshot,
 };
 pub use store::{
-    AppSettings, FileColumnWidths, HostDrives, HostHardware, LoginIdentity, ProfileStore,
-    SettingsStore, ShortcutBinding, SyncIndex, TerminalCursorStyle, WindowMaterial,
+    AppSettings, DriveKind, FileColumnWidths, HostArray, HostDrive, HostDrives, HostHardware,
+    LoginIdentity, ProfileStore, RaidQuery, SettingsStore, ShortcutBinding, SyncIndex,
+    TerminalCursorStyle, UpdateChannel, WindowMaterial,
 };
 pub use terminal::{
     ExternalTerminalProfile, LaunchSpec, TerminalBackendKind, TerminalPreset, TerminalTarget,

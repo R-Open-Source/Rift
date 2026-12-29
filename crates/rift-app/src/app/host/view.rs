@@ -231,7 +231,7 @@ impl RiftApp {
                 p,
                 cx,
             ));
-        } else {
+        } else if self.is_editing_profile() {
             fields = fields.child(self.login_controls(p, cx));
         }
         let unchanged = self.has_saved_login() || identity.is_some_and(|e| e.has_password);
@@ -305,6 +305,99 @@ impl RiftApp {
         compact: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        if let Some(key) = &self.host_form.key_text {
+            let from_file = key.source().is_some();
+            let fields = [
+                (
+                    "modal-profile-name",
+                    FocusedTarget::ProfileName,
+                    self.draft.name.as_str(),
+                    "可选，留空按公钥指纹命名",
+                ),
+                (
+                    "import-private-key",
+                    FocusedTarget::PrivateKeyText,
+                    key.private.as_str(),
+                    "输入或粘贴完整的 OpenSSH 或 PEM 私钥",
+                ),
+                (
+                    "import-public-key",
+                    FocusedTarget::PublicKeyText,
+                    key.public.as_str(),
+                    "留空时从私钥生成",
+                ),
+                (
+                    "import-certificate",
+                    FocusedTarget::CertificateText,
+                    key.certificate.as_str(),
+                    "粘贴 OpenSSH 用户证书",
+                ),
+                (
+                    "modal-ssh-password",
+                    FocusedTarget::ProfilePassword,
+                    self.host_form.secret.as_str(),
+                    "仅加密私钥需要填写",
+                ),
+            ];
+            return div()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .gap(px(10.))
+                .children(
+                    fields
+                        .into_iter()
+                        .map(|(id, field, value, hint)| {
+                            self.render_col_input_box(id, field, value, hint, p, cx)
+                        })
+                        .collect::<Vec<_>>(),
+                )
+                .child(
+                    item("key-import-file")
+                        .flex()
+                        .flex_col()
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.))
+                        .py(px(12.))
+                        .rounded(px(9.))
+                        .border_1()
+                        .border_color(p.border)
+                        .bg(p.bg_input)
+                        .text_color(p.text_secondary)
+                        .text_size(px(12.))
+                        .button_motion()
+                        .child(Icon::Folder.draw(19., p.accent))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .child("拖入私钥文件，或")
+                                .child(div().text_color(p.accent).child("从文件导入")),
+                        )
+                        .drag_over::<gpui::ExternalPaths>(move |s, _, _, _| {
+                            s.bg(p.accent_soft).border_color(p.accent)
+                        })
+                        .hover(move |s| s.border_color(p.accent).bg(p.accent_soft))
+                        .on_drop(cx.listener(|app, paths: &gpui::ExternalPaths, _, cx| {
+                            cx.stop_propagation();
+                            app.read_keys(paths.paths().to_vec(), false, cx);
+                        }))
+                        .on_click(cx.listener(|app, _, _, cx| app.choose_keys(false, cx))),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(p.text_muted)
+                        .child(if from_file {
+                            "引用原文件。修改名称或密钥内容后，将另存到本机。"
+                        } else {
+                            "仅保存在本机，保留原有加密方式。未加密的私钥仍为明文。"
+                        }),
+                );
+        }
         if self.host_form.creating_key {
             return div()
                 .flex()
@@ -390,7 +483,7 @@ impl RiftApp {
                     .into_any_element()
             };
             fields = fields.child(address);
-            if !compact || self.is_editing_profile() {
+            if self.is_editing_profile() {
                 fields = fields.child(self.login_controls(p, cx));
             }
         }
@@ -445,13 +538,7 @@ impl RiftApp {
         if compact && !identity {
             fields = fields
                 .child(row().child(password).child(key).child(browse))
-                .child(
-                    row()
-                        .child(self.gateway_field(true, p, cx).flex_1().min_w(px(0.)))
-                        .when(!self.is_editing_profile(), |s| {
-                            s.child(self.identity_button(p, cx))
-                        }),
-                );
+                .child(self.gateway_field(true, p, cx));
         } else {
             fields = fields
                 .child(

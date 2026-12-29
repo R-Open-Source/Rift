@@ -338,6 +338,7 @@ impl RiftApp {
         }
 
         let title = heading("SSH 密钥", keys.len(), p)
+            .flex_wrap()
             .mt(px(10.))
             .debug_selector(|| "keychain-keys".into())
             .child(
@@ -367,16 +368,19 @@ impl RiftApp {
                     .rounded(px(6.))
                     .button_motion()
                     .hover(move |s| s.bg(p.bg_elevated))
-                    .tooltip(hint("导入本机私钥", p))
+                    .tooltip(hint("输入或导入 SSH 密钥", p))
                     .child(Icon::Folder.draw(15., p.text_secondary))
-                    .when(width >= 335., |s| s.child("导入私钥"))
-                    .on_click(cx.listener(|app, _, _, cx| app.choose_keys(false, cx))),
+                    .when(width >= 270., |s| s.child("导入密钥"))
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.open_key_import();
+                        cx.notify();
+                    })),
             );
         list = list.child(title);
         if keys.is_empty() {
             list = list.child(div().text_size(px(12.)).text_color(p.text_muted).child(
                 if query.is_empty() {
-                    "可导入本机私钥，原文件保留在本地。"
+                    "可直接输入私钥，也可以选择本机文件。"
                 } else {
                     "没有匹配的密钥"
                 },

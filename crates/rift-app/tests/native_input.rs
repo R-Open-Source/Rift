@@ -835,20 +835,44 @@ fn ssh_system_icon_is_learned_once_per_login_and_cached_for_the_library(cx: &mut
     click(cx, "show-connections");
     click(cx, "library-list");
     for id in [
-        "host-cpu-machine-EPYC 7763 64C",
+        "host-cpu-machine-EPYC 7763 64C 128T",
         "host-gpu-machine-GeForce RTX 4090 ×2",
         "host-memory-machine-128 GB DDR4",
-        "host-disk-machine-SSD ×2 (2 TB) · RAID 1",
+        "host-disk-machine-2 TB",
         "host-latency-machine",
     ] {
         assert!(cx.debug_bounds(id).is_some(), "missing {id}");
     }
+    click(cx, "profile-more-machine");
+    click(cx, "details-machine");
+    let modal = cx.debug_bounds("profile-details").unwrap();
+    assert!(modal.top() >= gpui::px(0.) && modal.bottom() <= gpui::px(660.));
+    assert!(cx.debug_bounds("details-value-0-0").is_some());
+    assert!(cx.debug_bounds("details-value-1-0").is_some());
+    for slot in [
+        "details-value-2-0",
+        "details-value-2-1",
+        "details-value-2-2",
+        "details-value-2-3",
+    ] {
+        assert!(
+            cx.debug_bounds(slot).is_some(),
+            "missing disk detail {slot}"
+        );
+    }
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("profile-details").is_none());
+    assert_eq!(count("a.hardware-checks"), 2);
     click(cx, "filter-menu");
     click(cx, "filter-s3");
     assert!(cx.debug_bounds("host-cpu-machine").is_none());
     click(cx, "filter-menu");
     click(cx, "filter-all");
-    assert!(cx.debug_bounds("host-cpu-machine-EPYC 7763 64C").is_some());
+    assert!(
+        cx.debug_bounds("host-cpu-machine-EPYC 7763 64C 128T")
+            .is_some()
+    );
     for _ in 0..3 {
         cx.executor().advance_clock(Duration::from_secs(30));
         cx.run_until_parked();
@@ -898,7 +922,10 @@ fn ssh_system_icon_is_learned_once_per_login_and_cached_for_the_library(cx: &mut
     let details = saved.settings().ssh_hardware.values().next().unwrap();
     assert_eq!(details.cpu, "AMD EPYC 7763 64-Core Processor");
     assert_eq!(details.gpu, "NVIDIA GeForce RTX 4090 ×2");
-    assert!(cx.debug_bounds("host-cpu-machine-EPYC 7763 64C").is_some());
+    assert!(
+        cx.debug_bounds("host-cpu-machine-EPYC 7763 64C 128T")
+            .is_some()
+    );
     assert_eq!(details.drives.count(), 2);
     assert_eq!(details.drives.ssd, 2);
     assert!(details.drives.raid.contains("RAID 1"));

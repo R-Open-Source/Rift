@@ -44,6 +44,12 @@ pub(super) struct Devices {
     review: Option<Review>,
     timer: Option<gpui::Task<()>>,
 }
+impl Devices {
+    pub(super) fn blocks_restart(&self) -> bool {
+        self.busy || self.unsaved.is_some() || self.review.is_some()
+    }
+}
+
 impl Default for Devices {
     fn default() -> Self {
         let name = if cfg!(target_os = "macos") {

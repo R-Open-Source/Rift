@@ -197,7 +197,7 @@ pub(in crate::app) struct Motion {
     pub(in crate::app) layout: Indicator,
     pub(in crate::app) section: Indicator,
     pub(in crate::app) protocol: Indicator,
-    pub(in crate::app) material: Indicator,
+    pub(in crate::app) update_channel: Indicator,
     pub(in crate::app) session_navigation: Indicator,
     pub(in crate::app) cursor_style: Indicator,
 }

@@ -85,6 +85,9 @@ fn gpui_window_renders_theme_filters_and_profile_crud(cx: &mut TestAppContext) {
 
         app.draft_mut().name = "Staging API".into();
         app.draft_mut().host = "192.168.10.25".into();
+        assert!(app.draft_mut().username.is_empty());
+        assert!(!app.save_new_profile());
+        app.draft_mut().username = "deploy".into();
         assert!(app.save_new_profile());
         assert!(!app.is_new_profile_modal_open());
         assert_eq!(app.store().len(), 3);

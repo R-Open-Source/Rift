@@ -158,13 +158,45 @@ impl Default for SshConfig {
         Self {
             host: String::new(),
             port: default_ssh_port(),
-            username: default_username(),
+            username: String::new(),
             auth: SshAuth::Agent,
             jump_host: None,
             jump_profile_id: None,
             keepalive_secs: default_keepalive(),
             terminal_target: None,
         }
+    }
+}
+
+impl SshConfig {
+    /// Parse an address while the user is editing. A missing login remains
+    /// blank until supplied explicitly and is rejected by connection validation.
+    pub fn from_address(authority: &str) -> Result<Self, CoreError> {
+        let (user, host, port) = parse_authority(authority, default_ssh_port())?;
+        validate_host(&host, "SSH")?;
+        if let Some(user) = &user {
+            validate_ssh_username(user, "SSH")?;
+        }
+        Ok(Self {
+            host,
+            port,
+            username: user.unwrap_or_default(),
+            ..Self::default()
+        })
+    }
+
+    pub fn display_address(&self) -> String {
+        let host = format_host_for_uri(self.host.trim());
+        let user = self.username.trim();
+        let mut label = if user.is_empty() {
+            host
+        } else {
+            format!("{user}@{host}")
+        };
+        if self.port != default_ssh_port() {
+            label.push_str(&format!(":{}", self.port));
+        }
+        label
     }
 }
 
@@ -186,7 +218,7 @@ impl Default for SftpConfig {
         Self {
             host: String::new(),
             port: default_ssh_port(),
-            username: default_username(),
+            username: String::new(),
             auth: SshAuth::Agent,
             remote_path: default_remote_root(),
         }
@@ -551,8 +583,8 @@ impl ConnectionProfile {
 ///
 /// Supported schemes:
 /// - `local://[/working/dir]`
-/// - `ssh://[user@]host[:port]`
-/// - `sftp://[user@]host[:port][/remote/path]`
+/// - `ssh://user@host[:port]`
+/// - `sftp://user@host[:port][/remote/path]`
 /// - `smb://[user@]host[:port]/share[/remote/path]`
 /// - `s3://bucket[/prefix][?region=...&endpoint=...]`
 pub fn parse_quick_uri(raw: &str) -> Result<ConnectionProfile, CoreError> {
@@ -596,26 +628,16 @@ pub fn parse_quick_uri(raw: &str) -> Result<ConnectionProfile, CoreError> {
                     "SSH 连接地址不能包含文件路径；访问远程路径请使用 sftp://".into(),
                 ));
             }
-            let (user, host, port) = parse_authority(authority, 22)?;
-            let username = user.unwrap_or_else(default_username);
-            let terminal_target = parse_terminal_query(query_part);
-            let name = format!("SSH {username}@{host}");
-            (
-                ConnectionConfig::Ssh(SshConfig {
-                    host,
-                    port,
-                    username,
-                    terminal_target,
-                    ..SshConfig::default()
-                }),
-                name,
-            )
+            let mut ssh = SshConfig::from_address(authority)?;
+            ssh.terminal_target = parse_terminal_query(query_part);
+            let name = ssh.display_address();
+            (ConnectionConfig::Ssh(ssh), name)
         }
         ProtocolKind::Sftp => {
             let (base_part, _) = split_query(rest);
             let (authority, path) = split_authority_and_path(base_part);
             let (user, host, port) = parse_authority(authority, 22)?;
-            let username = user.unwrap_or_else(default_username);
+            let username = user.unwrap_or_default();
             let remote_path = if path.is_empty() {
                 "/".to_string()
             } else {
@@ -1027,12 +1049,6 @@ fn default_s3_region() -> String {
     "us-east-1".to_string()
 }
 
-fn default_username() -> String {
-    std::env::var("USER")
-        .or_else(|_| std::env::var("USERNAME"))
-        .unwrap_or_else(|_| "root".to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1046,6 +1062,23 @@ mod tests {
         let ssh = parse_quick_uri("ssh://alice@10.0.0.5:2222").unwrap();
         assert_eq!(ssh.kind(), ProtocolKind::Ssh);
         assert_eq!(ssh.endpoint_summary(), "ssh://alice@10.0.0.5:2222");
+        assert_eq!(ssh.name, "alice@10.0.0.5:2222");
+        assert_eq!(
+            parse_quick_uri("ssh://alice@dev:22").unwrap().name,
+            "alice@dev"
+        );
+        assert_eq!(
+            parse_quick_uri("ssh://alice@[::1]:2222").unwrap().name,
+            "alice@[::1]:2222"
+        );
+        assert!(
+            SshConfig::from_address("dev:2222")
+                .unwrap()
+                .username
+                .is_empty()
+        );
+        assert!(parse_quick_uri("ssh://dev:2222").is_err());
+        assert!(parse_quick_uri("sftp://dev").is_err());
         assert_eq!(
             ssh.config.tcp_target(),
             Some(("10.0.0.5".to_string(), 2222))

@@ -1,5 +1,7 @@
 mod async_ops;
 mod cloud;
+mod connection_order;
+use connection_order::ConnectionName;
 #[cfg(unix)]
 mod control;
 mod files;
@@ -85,6 +87,9 @@ pub enum FocusedTarget {
     ProfileAccessId,
     ProfileToken,
     KeyConfirmation,
+    PrivateKeyText,
+    PublicKeyText,
+    CertificateText,
     HostPickerSearch,
     ProfileHost,
     ProfilePort,
@@ -269,11 +274,7 @@ impl RiftApp {
             None => ProfileStore::with_starter_profiles(),
         };
 
-        let settings = match SettingsStore::default_settings_path() {
-            Some(path) => SettingsStore::load_or_default(&path)
-                .unwrap_or_else(|_| SettingsStore::new_in_memory()),
-            None => SettingsStore::new_in_memory(),
-        };
+        let settings = SettingsStore::load_default();
 
         let mut app =
             Self::with_dependencies(store, settings, Arc::new(SystemTerminalLauncher), cx);
@@ -1024,6 +1025,13 @@ impl RiftApp {
                     FocusedTarget::ProfileLocalShell,
                     FocusedTarget::ProfileLocalCwd,
                 ],
+                ProtocolKind::Ssh if self.host_form.key_text.is_some() => &[
+                    FocusedTarget::ProfileName,
+                    FocusedTarget::PrivateKeyText,
+                    FocusedTarget::PublicKeyText,
+                    FocusedTarget::CertificateText,
+                    FocusedTarget::ProfilePassword,
+                ],
                 ProtocolKind::Ssh if self.host_form.creating_key => &[
                     FocusedTarget::ProfileName,
                     FocusedTarget::ProfilePassword,
@@ -1313,8 +1321,8 @@ impl RiftApp {
             return;
         }
 
-        // Enter submits active input field where appropriate.
-        if key == "enter" {
+        // The private key editor accepts literal newlines.
+        if key == "enter" && !self.focused_target.key_area() {
             cx.stop_propagation();
             match self.focused_target {
                 FocusedTarget::TerminalCommand => self.send_active_terminal_command(None),
@@ -1385,6 +1393,11 @@ impl RiftApp {
             FocusedTarget::ProfileName => Some(&mut self.draft.name),
             FocusedTarget::ProfileGroup => Some(&mut self.draft.group),
             FocusedTarget::ProfileTags => Some(&mut self.draft.tags),
+            FocusedTarget::PrivateKeyText => Some(&mut self.host_form.key_text.as_mut()?.private),
+            FocusedTarget::PublicKeyText => Some(&mut self.host_form.key_text.as_mut()?.public),
+            FocusedTarget::CertificateText => {
+                Some(&mut self.host_form.key_text.as_mut()?.certificate)
+            }
             FocusedTarget::ProfilePassword => Some(&mut self.host_form.secret),
             FocusedTarget::ProfileAccessId => Some(&mut self.host_form.access_id),
             FocusedTarget::ProfileToken => Some(&mut self.host_form.token),
@@ -1459,10 +1472,22 @@ impl RiftApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_focused = self.focused_target == target;
+        let placeholder =
+            if target == FocusedTarget::ProfilePassword && !self.host_form.creating_key {
+                self.host_form
+                    .selected
+                    .as_ref()
+                    .map_or(placeholder, |identity| identity.name.as_str())
+            } else {
+                placeholder
+            };
 
         let label = if self.host_form.creating_key {
             match target {
                 FocusedTarget::ProfileName => Some("密钥名称"),
+                FocusedTarget::ProfilePassword if self.host_form.key_text.is_some() => {
+                    Some("原口令（可选）")
+                }
                 FocusedTarget::ProfilePassword => Some("保护口令（可选）"),
                 FocusedTarget::KeyConfirmation => Some("确认口令（可选）"),
                 _ => text_input::field_label(target),
@@ -1573,13 +1598,11 @@ impl RiftApp {
                     this.text_editor.selecting = false;
                 }),
             )
-            .child(InputText::new(
-                cx.entity(),
-                target,
-                value,
-                placeholder,
-                palette,
-            ));
+            .child(if target.key_area() {
+                self.key_input_area(target, value, placeholder, palette, cx)
+            } else {
+                InputText::new(cx.entity(), target, value, placeholder, palette).into_any_element()
+            });
         let input = if let Some(kind) = self.input_picker(target) {
             self.picker_input(input, kind, id, palette, cx)
         } else {
@@ -1740,7 +1763,7 @@ impl RiftApp {
         options: &[(&'static str, &'static str, T, Option<Icon>)],
         current: T,
         indicator: &workspace::motion::Indicator,
-        apply: fn(&mut Self, T, &'static str),
+        apply: fn(&mut Self, T, &'static str, &mut Context<Self>),
         p: ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
@@ -1773,7 +1796,7 @@ impl RiftApp {
                     .when(active, |s| s.child(indicator.marker(index as u64)))
                     .when(!active, |s| s.hover(move |h| h.bg(p.bg_elevated)))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        apply(this, value, label);
+                        apply(this, value, label, cx);
                         this.persist_settings();
                         cx.notify();
                     }))
@@ -1791,31 +1814,6 @@ impl RiftApp {
     ) -> AnyElement {
         const CONTENT_WIDTH: f32 = 680.;
         let font_size = self.settings.settings().embedded_font_size;
-        let materials = self.setting_choices(
-            &[
-                ("material-solid", "实色", WindowMaterial::Solid, None),
-                (
-                    "material-chrome",
-                    "局部毛玻璃",
-                    WindowMaterial::FrostedChrome,
-                    None,
-                ),
-                (
-                    "material-full",
-                    "全窗毛玻璃",
-                    WindowMaterial::FrostedWindow,
-                    None,
-                ),
-            ],
-            self.settings.settings().window_material,
-            &self.ui.motion.material,
-            |this, material, label| {
-                this.settings.settings_mut().window_material = material;
-                this.status_message = format!("窗口材质已切换为{label}");
-            },
-            p,
-            cx,
-        );
         let session_navigation = self.setting_choices(
             &[
                 ("navigation-top", "顶栏", true, Some(Icon::TopTabs)),
@@ -1823,7 +1821,7 @@ impl RiftApp {
             ],
             self.sidebar_collapsed(),
             &self.ui.motion.session_navigation,
-            |this, collapsed, label| {
+            |this, collapsed, label, _| {
                 this.settings.settings_mut().sidebar_collapsed = collapsed;
                 this.status_message = format!("会话导航已切换为{label}");
             },
@@ -1838,7 +1836,7 @@ impl RiftApp {
             ],
             cursor_style,
             &self.ui.motion.cursor_style,
-            |this, style, label| {
+            |this, style, label, _| {
                 this.settings.settings_mut().terminal_cursor_style = style;
                 this.status_message = format!("终端光标已切换为{label}");
             },
@@ -2068,18 +2066,6 @@ impl RiftApp {
             .flex_col()
             .gap(px(14.))
             .child(self.settings_header(p, cx))
-            .child(setting("窗口材质").child(materials))
-            .child(div().text_size(px(12.)).text_color(p.text_secondary).child(
-                match self.settings.settings().window_material {
-                    WindowMaterial::Solid => "所有区域均使用不透明背景。",
-                    WindowMaterial::FrostedChrome => {
-                        "侧栏、标签栏和状态栏使用毛玻璃，终端正文保持实色。"
-                    }
-                    WindowMaterial::FrostedWindow => {
-                        "终端背景也会透出窗后的颜色，文字和光标保持清晰。"
-                    }
-                },
-            ))
             .child(setting("会话导航").child(session_navigation))
             .child(self.render_font_picker(preview, p, cx))
             .child(
@@ -2225,12 +2211,13 @@ impl RiftApp {
                     .gap(px(if compact { 8. } else { 10. }))
                     .flex_shrink_0()
             };
+            let name_hint = self.draft.ssh_name_hint();
             let name = self.render_row_input_box(
                 "modal-profile-name",
                 FocusedTarget::ProfileName,
                 &self.draft.name,
                 if self.draft.protocol == ProtocolKind::Ssh {
-                    "可选，支持 user@host:端口"
+                    name_hint.as_deref().unwrap_or("可选，支持 user@host:端口")
                 } else {
                     "可选，自动命名"
                 },
@@ -2455,7 +2442,9 @@ impl RiftApp {
                 div()
                     .text_size(px(17.))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(if creating_key {
+                    .child(if self.host_form.key_text.is_some() {
+                        "导入 SSH 密钥"
+                    } else if creating_key {
                         "新建 SSH 密钥"
                     } else if identity {
                         if self
@@ -2536,6 +2525,8 @@ impl RiftApp {
                 "modal-save",
                 if self.host_form.saving {
                     "正在保存…"
+                } else if self.host_form.key_text.is_some() {
+                    "导入密钥"
                 } else if creating_key {
                     "生成密钥对"
                 } else if identity {

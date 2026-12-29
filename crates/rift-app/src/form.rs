@@ -101,9 +101,6 @@ impl ConnectionDraft {
             .default_port()
             .map(|p| p.to_string())
             .unwrap_or_default();
-        let default_user = std::env::var("USER")
-            .or_else(|_| std::env::var("USERNAME"))
-            .unwrap_or_else(|_| "root".to_string());
         Self {
             protocol,
             name: String::new(),
@@ -111,7 +108,7 @@ impl ConnectionDraft {
             tags: String::new(),
             host: String::new(),
             port,
-            username: default_user,
+            username: String::new(),
             key_path: String::new(),
             jump_host: String::new(),
             jump_profile_id: None,
@@ -146,6 +143,22 @@ impl ConnectionDraft {
         }
         self.protocol = next;
         self.error = None;
+    }
+
+    /// A hint, never a value written over a user-entered name.
+    pub(crate) fn ssh_name_hint(&self) -> Option<String> {
+        if self.protocol != ProtocolKind::Ssh || self.host.trim().is_empty() {
+            return None;
+        }
+        Some(
+            SshConfig {
+                username: self.username.clone(),
+                host: self.host.clone(),
+                port: parse_port_field(&self.port, 22).ok()?,
+                ..SshConfig::default()
+            }
+            .display_address(),
+        )
     }
 
     /// Validates form inputs and constructs a [`ConnectionProfile`].
@@ -216,7 +229,7 @@ impl ConnectionDraft {
 
         let display_name = non_empty(&self.name).unwrap_or_else(|| match &config {
             ConnectionConfig::LocalTerminal(_) => "本地终端".to_string(),
-            ConnectionConfig::Ssh(c) => format!("SSH {}@{}", c.username, c.host),
+            ConnectionConfig::Ssh(c) => c.display_address(),
             ConnectionConfig::Sftp(c) => format!("SFTP {}@{}", c.username, c.host),
             ConnectionConfig::Smb(c) => format!("SMB {}/{}", c.host, c.share),
             ConnectionConfig::S3(c) => format!("S3 {}", c.bucket),
@@ -426,6 +439,23 @@ fn parse_port_field(raw: &str, default_port: u16) -> Result<u16, CoreError> {
 #[cfg(test)]
 mod copy_tests {
     use super::*;
+
+    #[test]
+    fn ssh_requires_a_login_and_uses_the_displayed_name_unless_overridden() {
+        let store = ProfileStore::new_in_memory();
+        let mut d = ConnectionDraft::default();
+        assert!(d.username.is_empty());
+        d.host = "192.0.2.103".into();
+        assert!(d.build_profile(&store).is_err());
+        d.username = "ifly".into();
+        assert_eq!(d.ssh_name_hint().as_deref(), Some("ifly@192.0.2.103"));
+        assert_eq!(d.build_profile(&store).unwrap().name, "ifly@192.0.2.103");
+        d.host = "::1".into();
+        d.port = "2022".into();
+        assert_eq!(d.build_profile(&store).unwrap().name, "ifly@[::1]:2022");
+        d.name = "我的主机".into();
+        assert_eq!(d.build_profile(&store).unwrap().name, "我的主机");
+    }
 
     #[test]
     fn copies_keep_connection_options_without_inheriting_login_references() {

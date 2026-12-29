@@ -1,6 +1,6 @@
 //! Hardware identity for the connection list. No utilization counters, polling or
 //! background channel. Remote metadata travels with the one OS identification request.
-use rift_core::HostHardware;
+use rift_core::{DriveKind, HostArray, HostDrive, HostHardware, RaidQuery};
 use std::{
     process::{Command, Stdio},
     sync::OnceLock,
@@ -151,18 +151,97 @@ pub fn normalize_cache(data: &mut HostHardware) {
         .join(" · ");
 }
 
+fn array_level(raw: &str) -> Option<String> {
+    let level = raw.to_ascii_lowercase();
+    let name = level
+        .strip_prefix("raid")
+        .unwrap_or(&level)
+        .trim()
+        .trim_start_matches('-');
+    Some(match name {
+        n @ ("0" | "1" | "4" | "5" | "6" | "10" | "50" | "60" | "0+1" | "1+0") => {
+            format!("RAID {n}")
+        }
+        "controller" => "RAID".to_string(),
+        "mirror" => "镜像".to_string(),
+        "parity" => "奇偶校验".to_string(),
+        "dual-parity" => "双校验".to_string(),
+        "stripe" => "条带".to_string(),
+        _ => return None,
+    })
+}
+
+fn device(raw: &str) -> Option<HostDrive> {
+    let mut parts = raw.splitn(4, ' ');
+    let kind = match parts.next()? {
+        "ssd" => DriveKind::Ssd,
+        "hdd" => DriveKind::Hdd,
+        "virtual" => DriveKind::Virtual,
+        "logical" => DriveKind::Logical,
+        "unknown" => DriveKind::Unknown,
+        _ => return None,
+    };
+    let system = match parts.next()? {
+        "1" => true,
+        "0" => false,
+        _ => return None,
+    };
+    let bytes = parts
+        .next()?
+        .parse()
+        .ok()
+        .filter(|n| (1..=i64::MAX as u64).contains(n))?;
+    let model = parts
+        .next()
+        .and_then(label)
+        .filter(|s| s.len() <= 96)
+        .unwrap_or_default();
+    Some(HostDrive {
+        kind,
+        system,
+        bytes,
+        model,
+    })
+}
+
 fn parse(text: &str) -> HostHardware {
     let mut data = HostHardware::default();
     let mut gpu_models: Vec<(String, usize)> = vec![];
     let mut ram = 0;
     let mut ram_type = String::new();
     let mut cores = None;
-    for (key, raw) in text.lines().take(48).filter_map(|s| s.split_once(' ')) {
+    for (key, raw) in text.lines().take(256).filter_map(|s| s.split_once(' ')) {
         let Some(value) = label(raw) else { continue };
         let count = || value.parse::<u64>().ok().filter(|n| *n > 0);
         match key {
             "cpu" if data.cpu.is_empty() => data.cpu = value,
             "cpu-cores" => data.cpu_cores = count().filter(|n| *n <= 1_048_576).map(|n| n as u32),
+            "cpu-threads" => {
+                data.cpu_threads = count().filter(|n| *n <= 1_048_576).map(|n| n as u32)
+            }
+            "cpu-sockets" => data.cpu_sockets = count().filter(|n| *n <= 4096).map(|n| n as u32),
+            "drive" if data.drives.devices.len() < 128 => {
+                if let Some(disk) = device(&value) {
+                    data.drives.devices.push(disk);
+                }
+            }
+            "raid-controller" => data.drives.raid_controller = value == "yes",
+            "raid-query" => {
+                data.drives.raid_query = match value.as_str() {
+                    "denied" => Some(RaidQuery::Denied),
+                    "missing" => Some(RaidQuery::Missing),
+                    "incomplete" => Some(RaidQuery::Incomplete),
+                    _ => None,
+                }
+            }
+            "array" if data.drives.arrays.len() < 64 => {
+                let mut info = value.split_whitespace();
+                if let Some(level) = info.next().and_then(array_level) {
+                    data.drives.raid.insert(level.clone());
+                    let members = info.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                    data.drives.arrays.push(HostArray { level, members });
+                }
+            }
             "gpu" if usable_gpu(&value) => {
                 if let Some((_, n)) = gpu_models.iter_mut().find(|(s, _)| s == &value) {
                     *n += 1;
@@ -202,25 +281,23 @@ fn parse(text: &str) -> HostHardware {
                 }
             }
             "raid" => {
-                let level = value.to_ascii_lowercase();
-                let text = match level.strip_prefix("raid").unwrap_or(&level).trim() {
-                    n @ ("0" | "1" | "4" | "5" | "6" | "10" | "50" | "60" | "0+1" | "1+0") => {
-                        format!("RAID {n}")
-                    }
-                    "controller" => "RAID".to_string(),
-                    // Storage Spaces identifies its layout but does not promise
-                    // equivalence to a particular numbered RAID level.
-                    "mirror" => "镜像".to_string(),
-                    "parity" => "奇偶校验".to_string(),
-                    "dual-parity" => "双校验".to_string(),
-                    "stripe" => "条带".to_string(),
-                    _ => continue,
-                };
-                data.drives.raid.insert(text);
+                if let Some(level) = array_level(&value) {
+                    data.drives.raid.insert(level);
+                }
             }
             _ => {}
         }
     }
+    if data.drives.raid.remove("RAID") {
+        data.drives.raid_controller = true;
+        if data.drives.raid.is_empty() {
+            data.drives.raid.insert("RAID".into());
+        }
+    }
+    if !data.drives.raid_controller && data.drives.raid_query == Some(RaidQuery::Missing) {
+        data.drives.raid_query = None;
+    }
+    data.drives.devices.sort_by_key(|disk| !disk.system);
     data.gpu = gpu_models
         .into_iter()
         .filter_map(|(name, n)| {
@@ -248,7 +325,12 @@ pub fn local() -> &'static HostHardware {
     LOCAL.get_or_init(|| read_local().unwrap_or_default())
 }
 
-const SCRIPT: &str = include_str!("host_hardware.sh");
+const SCRIPT: &str = concat!(
+    "# rift-host-info-v2\n",
+    include_str!("host_raid.sh"),
+    "\n",
+    include_str!("host_hardware.sh"),
+);
 
 #[cfg(unix)]
 fn read_local() -> Option<HostHardware> {
@@ -276,12 +358,21 @@ fn read_local() -> Option<HostHardware> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
+    let mut stdout = child.stdout.take()?;
+    // Drain output while the process is running. A large inventory may
+    // exceed the Windows anonymous pipe buffer before PowerShell exits.
+    let reader = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        (&mut stdout).take(32768).read_to_end(&mut bytes).ok()?;
+        Some(bytes)
+    });
     let deadline = Instant::now() + Duration::from_secs(12);
     loop {
         match child.try_wait() {
             Ok(Some(_)) => {
-                let result = child.wait_with_output().ok()?;
-                return Some(parse(&String::from_utf8_lossy(&result.stdout)));
+                let result = reader.join().ok()??;
+                return Some(parse(&String::from_utf8_lossy(&result)));
             }
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
             _ => {
@@ -303,7 +394,7 @@ pub fn from_ssh(session: &rift_ssh::SessionRef) -> Option<Identification> {
         SCRIPT.replace('\'', "'\\''")
     );
     rift_ssh::runtime().ok()?.block_on(async {
-        let mut buffer = [0u8; 8192];
+        let mut buffer = vec![0u8; 32 * 1024];
         let mut len = 0;
         let mut initial_rtt = None;
         let mut sent = None;
@@ -356,7 +447,7 @@ fn identify(mut command: Command, remote: bool) -> Option<Identification> {
         .ok()?;
     drop(command);
     let deadline = Instant::now() + Duration::from_secs(6);
-    let mut buffer = [0u8; 8192];
+    let mut buffer = vec![0u8; 32 * 1024];
     let mut len = 0;
     let mut request = None;
     let mut initial_rtt = None;
@@ -421,6 +512,8 @@ fn reply(buffer: &[u8], remote: bool, initial_rtt: Option<Duration>) -> Option<I
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use rift_core::HostDrives;
 
     #[test]
     fn hardware_uses_whole_disk_counts_and_memory_generation_only() {
@@ -459,10 +552,7 @@ mod tests {
         assert_eq!(host.drives.unknown, 1);
         assert_eq!(
             host.drives.raid,
-            ["RAID", "RAID 1", "RAID 5"]
-                .into_iter()
-                .map(String::from)
-                .collect()
+            ["RAID 1", "RAID 5"].into_iter().map(String::from).collect()
         );
         let ctl = parse("raid controller\n");
         assert_eq!(ctl.drives.count(), 0);
@@ -504,15 +594,126 @@ DRIVES
         command.args(["-c", &format!("{fixture}\n{SCRIPT}"), "rift"]);
         let hardware = identify(command, false).unwrap().hardware;
         assert_eq!(hardware.cpu_cores, Some(3));
+        assert_eq!(hardware.cpu_sockets, Some(2));
+        assert_eq!(hardware.cpu_threads, Some(6));
         let drives = hardware.drives;
         assert_eq!((drives.ssd, drives.hdd, drives.unknown), (2, 1, 2));
         assert_eq!(drives.ssd_bytes, 8192);
         assert_eq!(drives.hdd_bytes, 16384);
         assert_eq!(drives.unknown_bytes, 8192);
         assert_eq!(drives.logical_bytes, 3 * 4096);
-        for layout in ["RAID", "RAID 1", "RAID 10"] {
+        assert!(drives.raid_controller);
+        for layout in ["RAID 1", "RAID 10"] {
             assert!(drives.raid.contains(layout), "{drives:?}");
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn linux_root_and_two_data_disks_count_once_across_lvm_and_bind_mounts() {
+        let fixture = r#"
+uname() { echo Linux; }
+udevadm() { :; }
+lscpu() { awk 'BEGIN {for (s=0;s<2;s++) for (i=0;i<32;i++) for(j=0;j<2;j++) print s "," i}'; }
+findmnt() { echo /dev/mapper/vg-root; }
+lsblk() {
+   case "$1" in
+       -s*) [ "$3" = /dev/mapper/vg-root ] || return
+            printf 'dm-0 lvm 475000000000 0\nsda3 part 477000000000 0\nsda disk 480000000000 0 System\\x20SSD\n'
+            return;;
+   esac
+   cat <<'DRIVES'
+loop0 loop 67108864 0
+sdb disk 18000000000000 1 Data
+sdb1 part 17999999990000 1
+sdc disk 7680000000000 0 Data2
+sdc1 part 7679999999000 0
+sdc1 part 7679999999000 0
+sdc1 part 7679999999000 0
+sda disk 480000000000 0 System\x20SSD
+sda1 part 1000000000 0
+sda2 part 1000000000 0
+sda3 part 477000000000 0
+dm-0 lvm 475000000000 0
+DRIVES
+}
+"#;
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", &format!("{fixture}\n{SCRIPT}"), "rift"]);
+        let host = identify(command, false).unwrap().hardware;
+        assert_eq!(
+            (host.cpu_sockets, host.cpu_cores, host.cpu_threads),
+            (Some(2), Some(64), Some(128))
+        );
+        let disks = host.drives;
+        assert_eq!(disks.total_bytes(), 26_160_000_000_000);
+        assert_eq!(disks.devices.len(), 3);
+        assert_eq!(disks.devices.iter().filter(|d| d.system).count(), 1);
+        assert_eq!(disks.devices[0].model, "System SSD");
+        assert!(disks.devices[0].system);
+        assert_eq!(disks.devices[0].bytes, 480_000_000_000);
+    }
+
+    #[cfg(unix)]
+    fn controller_output(rows: &str) -> HostDrives {
+        let script = format!(
+            "{}\nrift_raid_table <<'CONTROLLER'\n{rows}\nCONTROLLER\n",
+            include_str!("host_raid.sh")
+        );
+        let result = Command::new("/bin/sh")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{:?}", result.stderr);
+        let out = String::from_utf8(result.stdout).unwrap();
+        assert!(!out.contains("secret-label"));
+        parse(&out).drives
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn array_members_are_scoped_by_controller_and_ignore_spares_and_virtual_volumes() {
+        let d = controller_output(
+            r#"Controller = 0
+DG/VD TYPE State Access Name
+0/0 RAID1 Optl RW secret-label
+0/1 RAID1 Optl RW volume2
+EID:Slt DID State DG Size
+32:0 20 Onln 0 480GB
+32:1 21 Onln 0 480GB
+32:1 21 Onln 0 480GB
+32:2 22 DHS 0 480GB
+32:3 23 GHS - 480GB
+Controller = 1
+0/0 RAID5 Optl RW disk
+32:0 20 Onln 0 6TB
+32:1 21 Onln 0 6TB
+32:2 22 Onln 0 6TB
+32:3 23 Rbld 0 6TB"#,
+        );
+        let arrays = |d: HostDrives| {
+            d.arrays
+                .into_iter()
+                .map(|a| (a.level, a.members))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(arrays(d), [("RAID 1".into(), 2), ("RAID 5".into(), 4)]);
+        let hp = controller_output(
+            "Smart Array P440ar\n array A\n  logicaldrive 1 (500 GB, RAID 1, OK)\n  physicaldrive 1I:1:1\n  physicaldrive 1I:1:2\n  physicaldrive 1I:1:3 (spare)\n unassigned\n  physicaldrive 1I:1:4",
+        );
+        assert_eq!(arrays(hp), [("RAID 1".into(), 2)]);
+        let mega = controller_output(
+            "Virtual Drive: 0 (Target Id: 0)\nRAID Level : Primary-1, Secondary-0, RAID Level Qualifier-0\nNumber Of Drives per span: 2\nSpan Depth : 2",
+        );
+        assert_eq!(arrays(mega), [("RAID 10".into(), 4)]);
+        assert_eq!(
+            controller_output("Permission denied").raid_query,
+            Some(RaidQuery::Denied)
+        );
+        assert_eq!(
+            controller_output("not an inventory").raid_query,
+            Some(RaidQuery::Incomplete)
+        );
     }
 
     #[test]

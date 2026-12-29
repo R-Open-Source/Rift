@@ -432,6 +432,17 @@ impl ProfileStore {
     }
 }
 
+/// The preview channel includes stable releases, so changing channels never
+/// requires downgrading an existing installation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateChannel {
+    Stable,
+    /// Preserve access to the previews published for existing Rift users.
+    #[default]
+    Preview,
+}
+
 /// Which workspace surfaces can show the system-provided window backdrop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -518,6 +529,42 @@ impl LoginIdentity {
     }
 }
 
+/// A whole device visible to the OS. Paths and serial numbers stay on the host.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriveKind {
+    Ssd,
+    Hdd,
+    Virtual,
+    Logical,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HostDrive {
+    pub kind: DriveKind,
+    pub bytes: u64,
+    pub system: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+}
+
+/// Array membership is descriptive. Counting members and logical volumes
+/// together would inflate the total shown in the connection list.
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HostArray {
+    pub level: String,
+    pub members: u16,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RaidQuery {
+    Missing,
+    Denied,
+    Incomplete,
+}
+
 /// Physical members are counted separately from the logical arrays they form.
 #[derive(Debug, Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -532,6 +579,13 @@ pub struct HostDrives {
     pub logical_bytes: u64,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub raid: BTreeSet<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<HostDrive>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub arrays: Vec<HostArray>,
+    pub raid_controller: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raid_query: Option<RaidQuery>,
 }
 
 impl HostDrives {
@@ -539,7 +593,18 @@ impl HostDrives {
         u32::from(self.ssd) + u32::from(self.hdd) + u32::from(self.unknown)
     }
     pub fn is_empty(&self) -> bool {
-        self.count() == 0 && self.raid.is_empty()
+        self.count() == 0
+            && self.raid.is_empty()
+            && self.devices.is_empty()
+            && self.logical_bytes == 0
+            && !self.raid_controller
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.ssd_bytes
+            .saturating_add(self.hdd_bytes)
+            .saturating_add(self.unknown_bytes)
+            .saturating_add(self.logical_bytes)
     }
 }
 
@@ -552,6 +617,10 @@ pub struct HostHardware {
     pub cpu: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cpu_cores: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_threads: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_sockets: Option<u32>,
     pub gpu: String,
     pub memory: String,
     #[serde(skip_serializing_if = "HostDrives::is_empty")]
@@ -609,6 +678,8 @@ pub struct AppSettings {
     /// Background checks only fetch public release metadata. Installation is manual.
     #[serde(default = "default_auto_check_updates")]
     pub auto_check_updates: bool,
+    #[serde(default)]
+    pub update_channel: UpdateChannel,
     /// Finite cursor, selection and history-scroll transitions.
     #[serde(default = "default_terminal_animations")]
     pub terminal_animations: bool,
@@ -691,6 +762,7 @@ impl Default for AppSettings {
             device_paused: false,
             sync_connections: false,
             auto_check_updates: default_auto_check_updates(),
+            update_channel: UpdateChannel::default(),
             terminal_animations: default_terminal_animations(),
             terminal_cursor_style: TerminalCursorStyle::default(),
             shortcuts_enabled: true,
@@ -789,6 +861,13 @@ impl SettingsStore {
             settings: AppSettings::default(),
             path: None,
         }
+    }
+
+    /// Shared by the desktop UI and the read-only CLI update check.
+    pub fn load_default() -> Self {
+        Self::default_settings_path()
+            .and_then(|path| Self::load_or_default(path).ok())
+            .unwrap_or_else(Self::new_in_memory)
     }
 
     /// Resolves the platform-standard `settings.toml` path for `rift`.
@@ -1371,6 +1450,8 @@ has_password = true
         assert!(!settings.dark_mode);
         assert!(settings.sidebar_collapsed);
         assert!(settings.auto_check_updates);
+        assert_eq!(settings.update_channel, UpdateChannel::Preview);
+        settings.update_channel = UpdateChannel::Stable;
         settings.auto_check_updates = false;
         assert!(settings.shortcuts_enabled);
         settings.shortcuts_enabled = false;

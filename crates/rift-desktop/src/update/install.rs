@@ -117,8 +117,16 @@ impl Updater {
         Ok(None)
     }
 
-    /// A manual check always queries the official repository, including previews.
+    /// Manual, background and CLI checks use the same stored channel.
     /// Local staging is independent and must never mask a GitHub result.
+    pub fn check_channel(&self, channel: rift_core::UpdateChannel) -> Result<Check> {
+        match channel {
+            rift_core::UpdateChannel::Stable => self.check_stable(),
+            rift_core::UpdateChannel::Preview => self.check(),
+        }
+    }
+
+    /// Highest compatible public release, including previews.
     pub fn check(&self) -> Result<Check> {
         github::published()
     }

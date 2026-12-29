@@ -1,4 +1,4 @@
-//! A key entry is a local reference, never an exported copy of a private key.
+//! Keys are either explicit local references or app-managed local files.
 //! Automatic discovery considers only paired public files, and reads their
 //! algorithm name. The native client opens the private key when the host connects.
 use super::*;
@@ -43,7 +43,13 @@ fn discover(directory: &Path) -> BTreeMap<PathBuf, String> {
 }
 
 fn import(path: &Path) -> Result<(PathBuf, String), String> {
-    let key = if path.extension().is_some_and(|s| s == "pub") {
+    let key = if let Some(name) = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_suffix("-cert.pub"))
+    {
+        path.with_file_name(name)
+    } else if path.extension().is_some_and(|s| s == "pub") {
         path.with_extension("")
     } else {
         path.to_owned()
@@ -142,70 +148,114 @@ impl RiftApp {
             prompt: Some("选择 SSH 私钥".into()),
         });
         cx.spawn(async move |this, cx| {
-            let paths = match prompt.await {
-                Ok(Ok(Some(paths))) => paths,
-                Ok(Ok(None)) => return,
+            let paths = prompt.await;
+            let _ = this.update(cx, |app, cx| match paths {
+                Ok(Ok(Some(paths))) => app.read_keys(paths, for_host, cx),
+                Ok(Ok(None)) => (),
                 _ => {
-                    let _ = this.update(cx, |app, cx| {
-                        if for_host {
-                            app.draft.error = Some("无法打开文件选择器".into());
-                        } else {
-                            app.management.credential_error = Some("无法打开文件选择器".into());
-                        }
-                        cx.notify();
-                    });
-                    return;
+                    app.draft.error = Some("无法打开文件选择器".into());
+                    cx.notify();
                 }
-            };
-            let results = cx
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn read_keys(
+        &mut self,
+        paths: Vec<PathBuf>,
+        for_host: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.host_form.saving
+            || !self.show_new_profile_modal
+            || paths.is_empty()
+            || self.host_form.key_text.is_some() == for_host
+        {
+            return;
+        }
+        if !for_host
+            && paths.len() > 1
+            && (self.host_form.nested()
+                || !self.draft.name.is_empty()
+                || self.host_form.key_text.as_ref().is_some_and(|key| {
+                    !key.private.is_empty() || !key.public.is_empty() || !key.certificate.is_empty()
+                }))
+        {
+            self.draft.error = Some("请只选择一份私钥，批量导入请使用空白表单".into());
+            cx.notify();
+            return;
+        }
+        self.host_form.saving = true;
+        self.draft.error = None;
+        self.close_host_picker();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
                 .background_executor()
                 .spawn(async move {
-                    paths
+                    let entries = paths
                         .iter()
-                        .map(|path| import(path))
-                        .collect::<Result<Vec<_>, _>>()
+                        .map(|p| import(p))
+                        .collect::<Result<BTreeMap<_, _>, _>>()?;
+                    let form = if !for_host && entries.len() == 1 {
+                        let path = entries.keys().next().unwrap();
+                        Some(rift_desktop::SshKeyImport::from_file(path)?)
+                    } else {
+                        None
+                    };
+                    Ok::<_, String>((entries, form))
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if for_host {
-                    if !app.show_new_profile_modal
-                        || !matches!(app.draft.protocol, ProtocolKind::Ssh | ProtocolKind::Sftp)
-                    {
-                        return;
+                app.host_form.saving = false;
+                match result {
+                    Err(e) => app.draft.error = Some(e),
+                    Ok((_, Some(form))) => {
+                        app.draft.name = form
+                            .source()
+                            .and_then(Path::file_name)
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned();
+                        app.host_form.key_text = Some(form);
+                        app.host_form.secret = Default::default();
+                        app.text_editor.clear_secret();
+                        app.focused_target = FocusedTarget::ProfileName;
+                        app.sync_text_editor();
+                        app.host_form.scroll.set_offset(Default::default());
                     }
-                    match results {
-                        Ok(entries) => {
-                            if let Some((path, _)) = entries.first() {
-                                app.draft.key_path = path.to_string_lossy().into_owned();
-                                app.draft.error = None;
-                                app.close_host_picker();
-                            }
+                    Ok((entries, None)) if for_host => {
+                        if let Some(path) = entries.keys().next() {
+                            app.draft.key_path = path.to_string_lossy().into_owned();
                         }
-                        Err(e) => app.draft.error = Some(e),
                     }
-                } else {
-                    app.management.credential_error = match results {
-                        Ok(entries) => {
-                            let mut next = app.settings.clone();
-                            next.settings_mut()
-                                .ssh_keys
-                                .extend(entries.iter().map(|(path, _)| path.clone()));
-                            match next.save() {
-                                Ok(()) => {
-                                    app.settings = next;
-                                    app.management.local_keys.extend(entries);
-                                    None
-                                }
-                                Err(e) => Some(e.to_string()),
-                            }
+                    Ok((entries, None)) => {
+                        if let Err(e) = app.register_key_paths(entries.keys().cloned()) {
+                            app.draft.error = Some(e);
+                        } else {
+                            app.management.local_keys.extend(entries);
+                            app.management.credential_error = None;
+                            app.management.key_filter = None;
+                            app.close_new_profile_modal();
                         }
-                        Err(e) => Some(e),
-                    };
+                    }
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn register_key_paths(
+        &mut self,
+        paths: impl IntoIterator<Item = PathBuf>,
+    ) -> Result<(), String> {
+        let mut next = self.settings.clone();
+        next.settings_mut().ssh_keys.extend(paths);
+        next.save().map_err(|e| e.to_string())?;
+        self.settings = next;
+        Ok(())
     }
 
     fn app_key_dir(&self) -> Option<PathBuf> {
@@ -220,7 +270,9 @@ impl RiftApp {
             self.draft.error = Some("无法访问本机密钥目录".into());
             return;
         };
-        if self.host_form.confirm != self.host_form.secret {
+        let source = self.host_form.key_text.clone();
+        let reference = source.as_ref().is_some_and(|key| key.source().is_some());
+        if source.is_none() && self.host_form.confirm != self.host_form.secret {
             self.draft.error = Some("两次输入的口令不一致".into());
             return;
         }
@@ -233,15 +285,26 @@ impl RiftApp {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { rift_desktop::generate_key(&dir, &name, &password) })
+                .spawn(async move {
+                    let path = match source {
+                        Some(content) => content.save(&dir, &name, &password),
+                        None => rift_desktop::generate_key(&dir, &name, &password),
+                    }?;
+                    let kind =
+                        algorithm(&public_companion(&path)).unwrap_or_else(|| "SSH 私钥".into());
+                    Ok::<_, String>((path, kind))
+                })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.host_form.saving = false;
                 match result {
-                    Ok(path) => {
-                        app.management
-                            .local_keys
-                            .insert(path.clone(), "Ed25519".into());
+                    Ok((path, kind)) => {
+                        if reference && let Err(e) = app.register_key_paths([path.clone()]) {
+                            app.draft.error = Some(e);
+                            cx.notify();
+                            return;
+                        }
+                        app.management.local_keys.insert(path.clone(), kind);
                         app.management.key_filter = None;
                         app.management.credential_error = None;
                         app.close_new_profile_modal();

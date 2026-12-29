@@ -90,6 +90,9 @@ impl SshLink {
             };
             if let Some(manual) = &config.jump_host {
                 for address in manual.trim().split(',') {
+                    if !address.contains('@') {
+                        return Err("请为跳板机指定用户名，例如 user@host:22".into());
+                    }
                     let profile = rift_core::parse_quick_uri(&format!("ssh://{address}"))
                         .map_err(|_| "无法识别跳板机地址")?;
                     route.push(Hop {

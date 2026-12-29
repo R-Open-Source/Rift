@@ -1,8 +1,10 @@
 # Local Windows only. Do not open a console or ask for elevation.
 $ErrorActionPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-$processors = @(Get-CimInstance Win32_Processor -Property Name,NumberOfCores)
+$processors = @(Get-CimInstance Win32_Processor -Property Name,NumberOfCores,NumberOfLogicalProcessors)
 'cpu ' + $processors[0].Name
+'cpu-sockets ' + $processors.Count
+'cpu-threads ' + ($processors | Measure-Object -Property NumberOfLogicalProcessors -Sum).Sum
 'cpu-cores ' + ($processors | Measure-Object -Property NumberOfCores -Sum).Sum
 Get-CimInstance Win32_VideoController -Property Name | Select-Object -First 16 | ForEach-Object { 'gpu ' + $_.Name }
 $modules = @(Get-CimInstance Win32_PhysicalMemory -Property Capacity, SMBIOSMemoryType)
@@ -17,9 +19,11 @@ $ssd = 0
 $hdd = 0
 $unknown = 0
 $storage = 'root/Microsoft/Windows/Storage'
-$disks = Get-CimInstance -Namespace $storage -ClassName MSFT_PhysicalDisk -Property Size,BusType,FriendlyName,MediaType
+$systemDisk = Get-Partition -DriveLetter ($env:SystemDrive.Substring(0,1)) | Get-Disk
+$disks = Get-CimInstance -Namespace $storage -ClassName MSFT_PhysicalDisk -Property Size,BusType,FriendlyName,MediaType,UniqueId
 foreach ($drive in $disks) {
-    if ($drive.Size -le 0 -or [int]$drive.BusType -in 14,15,16) { continue }
+    if ($drive.Size -le 0 -or [int]$drive.BusType -in 15,16) { continue }
+    $kind = "logical"
     if ($drive.FriendlyName -match 'RAID[ _-]*(0\+1|1\+0|10|50|60|[01456])(?!\d)') {
         'raid ' + $Matches[1]
         $logicalBytes += $drive.Size
@@ -27,16 +31,25 @@ foreach ($drive in $disks) {
         # A hardware controller may expose only a single logical unit.
         'raid controller'
         $logicalBytes += $drive.Size
+    } elseif ([int]$drive.BusType -eq 14) {
+        $kind = "virtual"
+        $unknown++
+        $unknownBytes += $drive.Size
     } elseif ([int]$drive.MediaType -eq 4) {
+        $kind = "ssd"
         $ssd++
         $ssdBytes += $drive.Size
     } elseif ([int]$drive.MediaType -eq 3) {
+        $kind = "hdd"
         $hdd++
         $hddBytes += $drive.Size
     } else {
+        $kind = "unknown"
         $unknown++
         $unknownBytes += $drive.Size
     }
+    $boot = [int]($null -ne $systemDisk -and $drive.UniqueId -and ($drive.UniqueId -eq $systemDisk.UniqueId))
+    "drive $kind $boot $($drive.Size)"
 }
 "drives $ssd $hdd $unknown"
 "drive-bytes $ssdBytes $hddBytes $unknownBytes $logicalBytes"

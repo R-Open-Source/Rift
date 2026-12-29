@@ -107,13 +107,16 @@ impl Detail {
             .min_w(px(0.))
             .gap(px(6.))
             .when(!elastic, |e| e.flex_shrink_0())
-            .when(elastic, |e| e.max_w(px(212.)))
+            .when(elastic, |e| {
+                e.max_w(px(if self.key == "cpu" { 266. } else { 202. }))
+            })
             .child(icon)
             .child(
                 div()
                     .debug_selector(move || selector.clone())
                     .min_w(px(0.))
                     .truncate()
+                    .when(elastic, |s| s.text_ellipsis_middle())
                     .text_size(px(11.))
                     .line_height(px(18.))
                     .text_color(palette.text_secondary)
@@ -144,42 +147,140 @@ fn disk_capacity(bytes: u64) -> String {
     format!(" {} {unit}", size.trim_end_matches(".0"))
 }
 
-fn drive_label(disks: &rift_core::HostDrives) -> String {
-    let mut details = Vec::new();
-    for (name, count, bytes) in [
-        ("SSD", disks.ssd, disks.ssd_bytes),
-        ("HDD", disks.hdd, disks.hdd_bytes),
-        ("未知", disks.unknown, disks.unknown_bytes),
-    ] {
-        if count == 0 {
-            continue;
-        }
-        let capacity = disk_capacity(bytes);
-        if name == "未知" && details.is_empty() {
-            details.push(format!("{count} 块{capacity}"));
-        } else {
-            details.push(if capacity.is_empty() {
-                format!("{name} ×{count}")
+use rift_core::{DriveKind, HostDrives, RaidQuery};
+
+fn cpu_specs(device: &HostHardware) -> String {
+    let mut specs = Vec::new();
+    if let Some(c) = device.cpu_cores.filter(|c| *c > 0) {
+        specs.push(format!("{c}C"));
+    }
+    if let Some(t) = device.cpu_threads.filter(|t| *t > 0) {
+        specs.push(format!("{t}T"));
+    }
+    specs.join(" ")
+}
+
+fn array_text(disks: &HostDrives) -> Vec<String> {
+    let mut values = disks
+        .arrays
+        .iter()
+        .map(|array| {
+            if array.members == 0 {
+                array.level.clone()
             } else {
-                format!("{name} ×{count} ({})", capacity.trim())
-            });
+                format!("{}  ·  {} 块成员盘", array.level, array.members)
+            }
+        })
+        .collect::<Vec<_>>();
+    for level in &disks.raid {
+        if level != "RAID" && !disks.arrays.iter().any(|a| &a.level == level) {
+            values.push(level.clone());
         }
     }
-    if !disks.raid.is_empty() {
-        let levels = disks.raid.iter().cloned().collect::<Vec<_>>().join(" / ");
-        details.push(format!("{levels}{}", disk_capacity(disks.logical_bytes)));
+    if values.is_empty() {
+        let hint = match disks.raid_query {
+            Some(RaidQuery::Denied) => "当前账号无权读取阵列配置",
+            Some(RaidQuery::Missing) if disks.raid_controller => "检测到控制器，未找到阵列管理工具",
+            Some(RaidQuery::Incomplete) if disks.raid_controller => "控制器未返回阵列配置",
+            _ if disks.raid_controller || disks.raid.contains("RAID") => {
+                "检测到控制器，阵列级别未知"
+            }
+            _ => "系统未报告阵列信息",
+        };
+        values.push(hint.to_owned());
     }
-    details.join(" · ")
+    values
+}
+
+fn drive_rows(disks: &HostDrives) -> Vec<(String, String)> {
+    let mut rows = Vec::new();
+    if disks.total_bytes() > 0 {
+        rows.push((
+            "磁盘总容量".into(),
+            disk_capacity(disks.total_bytes()).trim().to_owned(),
+        ));
+    }
+    if disks.devices.is_empty() {
+        // Old caches only have totals by medium. Never divide an aggregate
+        // by its count to guess the size of a system disk.
+        for (kind, count, bytes) in [
+            ("SSD", disks.ssd, disks.ssd_bytes),
+            ("HDD", disks.hdd, disks.hdd_bytes),
+            ("磁盘", disks.unknown, disks.unknown_bytes),
+        ] {
+            if count == 0 {
+                continue;
+            }
+            let value = if bytes > 0 {
+                format!("×{count}  ·  合计{}", disk_capacity(bytes))
+            } else {
+                format!("×{count}")
+            };
+            rows.push((kind.into(), value));
+        }
+        if disks.logical_bytes > 0 {
+            rows.push((
+                "阵列卷".into(),
+                disk_capacity(disks.logical_bytes).trim().into(),
+            ));
+        }
+    } else {
+        let systems = disks.devices.iter().filter(|d| d.system).count();
+        let mut ordinal = 0;
+        for disk in &disks.devices {
+            let role = if disk.system {
+                if systems == 1 {
+                    "系统盘".into()
+                } else {
+                    "系统盘成员".into()
+                }
+            } else {
+                ordinal += 1;
+                format!("磁盘 {ordinal}")
+            };
+            let medium = match disk.kind {
+                DriveKind::Ssd => "SSD",
+                DriveKind::Hdd => "HDD",
+                DriveKind::Virtual => "虚拟盘",
+                DriveKind::Logical => "逻辑卷",
+                DriveKind::Unknown => "类型未知",
+            };
+            // Keep common enterprise capacities such as 7.68 TB distinct
+            // from a rounded total in the table.
+            let capacity = if (1_000_000_000_000..100_000_000_000_000).contains(&disk.bytes) {
+                let tb = format!("{:.2}", disk.bytes as f64 / 1_000_000_000_000.);
+                format!("{} TB", tb.trim_end_matches('0').trim_end_matches('.'))
+            } else {
+                disk_capacity(disk.bytes).trim().to_owned()
+            };
+            let mut value = format!("{medium}  ·  {capacity}");
+            if !disk.model.is_empty() {
+                value.push_str("  ·  ");
+                value.push_str(&disk.model)
+            }
+            rows.push((role, value));
+        }
+    }
+    rows.extend(
+        array_text(disks)
+            .into_iter()
+            .map(|value| ("阵列".into(), value)),
+    );
+    rows
 }
 
 fn details(device: &HostHardware, available: f32) -> Vec<Detail> {
     let mut parts = vec![];
-    if !device.cpu.is_empty() || device.cpu_cores.is_some() {
+    if !device.cpu.is_empty() || device.cpu_cores.is_some() || device.cpu_threads.is_some() {
         let mut cpu = Detail::processor(&device.cpu, false);
-        if let Some(cores) = device.cpu_cores.filter(|n| *n > 0) {
-            cpu.label = format!("{} {cores}C", cpu.label).trim_start().into();
-            cpu.hint = Some(format!("{} · {cores} 核", device.cpu));
+        let topology = cpu_specs(device);
+        if let Some(n) = device.cpu_sockets.filter(|n| *n > 1) {
+            cpu.label = format!("{} ×{n}", cpu.label);
         }
+        if !topology.is_empty() {
+            cpu.label = format!("{} {topology}", cpu.label).trim_start().into();
+        }
+        cpu.hint = Some(format!("{}  {}", device.cpu, topology).trim().to_owned());
         parts.push(cpu);
     }
     if !device.gpu.is_empty() {
@@ -192,43 +293,13 @@ fn details(device: &HostHardware, available: f32) -> Vec<Detail> {
             device.memory.replace(" · ", " "),
         ));
     }
-    if !device.drives.is_empty() {
-        let drives = &device.drives;
-        let full = drive_label(drives);
-        let mut disk = Detail::new("disk", Icon::Drive, full.clone());
-        if full.chars().count() > 31 && drives.count() > 0 {
-            let total = drives
-                .ssd_bytes
-                .saturating_add(drives.hdd_bytes)
-                .saturating_add(drives.unknown_bytes);
-            let mut types = vec![];
-            if drives.ssd > 0 {
-                types.push("SSD");
-            }
-            if drives.hdd > 0 {
-                types.push("HDD");
-            }
-            if drives.unknown > 0 {
-                types.push("未知");
-            }
-            disk.label = format!(
-                "{} ×{}{}",
-                types.join("/"),
-                drives.count(),
-                disk_capacity(total)
-            );
-            if let Some(level) = drives.raid.first() {
-                disk.label.push_str(" · ");
-                disk.label.push_str(level);
-                if drives.raid.len() > 1 {
-                    disk.label.push('…');
-                }
-            }
-        }
-        if drives.count() > 0 {
-            disk.hint = Some(format!("{} 块硬盘 · 每类总容量 · {full}", drives.count()));
-        }
-        parts.push(disk);
+    let bytes = device.drives.total_bytes();
+    if bytes > 0 {
+        parts.push(Detail::new(
+            "disk",
+            Icon::Drive,
+            disk_capacity(bytes).trim().to_owned(),
+        ));
     }
     if let Some(ms) = device.last_rtt_ms {
         let mut delay = Detail::new(
@@ -276,17 +347,17 @@ fn spacing(available: f32) -> f32 {
 
 impl RiftApp {
     pub(super) fn ensure_local_hardware(&mut self, cx: &mut Context<Self>) {
-        if self.ui.local_hardware.is_some()
-            || self.active_tab().is_some()
-            || self.showing_credentials()
-            || self.showing_devices()
-            || !self.settings.settings().connection_list_view
-            || !self
+        let details = matches!(&self.ui.menu,Some((Menu::Details(id),_)) if self.store.get(id).is_some_and(|p|p.kind()==ProtocolKind::LocalTerminal));
+        let listing = self.active_tab().is_none()
+            && !self.showing_credentials()
+            && !self.showing_devices()
+            && self.settings.settings().connection_list_view
+            && self
                 .store
                 .profiles()
                 .iter()
-                .any(|p| p.kind() == ProtocolKind::LocalTerminal)
-        {
+                .any(|p| p.kind() == ProtocolKind::LocalTerminal);
+        if self.ui.local_hardware.is_some() || !(details || listing) {
             return;
         }
         // Reserve the slot before scheduling the work, including during redraws.
@@ -304,21 +375,242 @@ impl RiftApp {
         .detach();
     }
 
+    fn hardware_for(&self, profile: &ConnectionProfile) -> Option<&HostHardware> {
+        match profile.kind() {
+            ProtocolKind::LocalTerminal => self.ui.local_hardware.as_ref(),
+            ProtocolKind::Ssh => self
+                .settings
+                .settings()
+                .ssh_hardware
+                .get(&systems::destination(profile)?),
+            _ => None,
+        }
+    }
+
+    pub(super) fn profile_details(
+        &self,
+        profile: &ConnectionProfile,
+        height: Pixels,
+        p: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let header = div()
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .size(px(36.))
+                    .rounded(px(10.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(p.accent_soft)
+                    .child(self.profile_glyph(profile).draw(19., p.accent)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(profile.display_name().to_owned()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(p.text_muted)
+                            .child(format!("{}  ·  详细信息", profile.kind().short_label())),
+                    ),
+            )
+            .child(icon_button(
+                "details-close",
+                Icon::Close,
+                "关闭",
+                p,
+                cx.listener(|app, _, _, cx| {
+                    app.restore_workspace_focus();
+                    cx.notify();
+                }),
+            ));
+        let mut blocks = Vec::new();
+        let mut info = Vec::<(String, String)>::new();
+        match &profile.config {
+            ConnectionConfig::Ssh(s) => {
+                info.push(("主机".into(), s.host.clone()));
+                info.push(("端口".into(), s.port.to_string()));
+                info.push(("用户名".into(), s.username.clone()));
+                if let Some(gateway) = s
+                    .jump_profile_id
+                    .as_deref()
+                    .and_then(|id| self.store.get(id))
+                {
+                    info.push(("跳板机".into(), gateway.display_name().to_owned()));
+                } else if let Some(via) = &s.jump_host {
+                    info.push(("跳板机".into(), via.clone()));
+                }
+            }
+            ConnectionConfig::S3(s) => {
+                info.push(("存储桶".into(), s.bucket.clone()));
+                if s.endpoint.is_some()
+                    && let Some((host, port)) = profile.config.tcp_target()
+                {
+                    info.push(("服务主机".into(), host));
+                    info.push(("端口".into(), port.to_string()));
+                }
+                info.push(("区域".into(), s.region.clone()));
+                if !s.prefix.is_empty() {
+                    info.push(("前缀".into(), s.prefix.clone()));
+                }
+            }
+            ConnectionConfig::LocalTerminal(s) => {
+                info.push(("Shell".into(), rift_core::resolve_default_shell(s)));
+                if let Some(path) = &s.working_dir {
+                    info.push(("工作目录".into(), path.to_string_lossy().into_owned()));
+                }
+            }
+            _ => info.push(("地址".into(), profile.endpoint_summary())),
+        }
+        if let Some(group) = &profile.group {
+            info.push(("分组".into(), group.clone()));
+        }
+        if !profile.tags.is_empty() {
+            info.push(("标签".into(), profile.tags.join("、")));
+        }
+        if let Icon::System(system) = self.profile_glyph(profile) {
+            info.push(("操作系统".into(), system.display_name().into()));
+        }
+        let hardware = self.hardware_for(profile);
+        if let Some(ms) = hardware.and_then(|h| h.last_rtt_ms) {
+            info.push((
+                "上次延迟".into(),
+                if ms == 0 {
+                    "<1 ms".into()
+                } else {
+                    format!("{ms} ms")
+                },
+            ));
+        }
+        blocks.push(info);
+        if let Some(h) = hardware {
+            let mut chips = Vec::new();
+            if !h.cpu.is_empty() {
+                chips.push(("处理器".into(), h.cpu.clone()));
+            }
+            let topology = cpu_specs(h);
+            let sockets = h
+                .cpu_sockets
+                .filter(|n| *n > 0)
+                .map(|n| format!("{n} 路"))
+                .unwrap_or_default();
+            let combined = [sockets, topology]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("  ·  ");
+            if !combined.is_empty() {
+                chips.push(("处理器规格".into(), combined));
+            }
+            if !h.gpu.is_empty() {
+                chips.push(("图形处理器".into(), h.gpu.clone()));
+            }
+            if !h.memory.is_empty() {
+                chips.push(("内存".into(), h.memory.clone()));
+            }
+            if !chips.is_empty() {
+                blocks.push(chips);
+            }
+            if !h.drives.is_empty() {
+                blocks.push(drive_rows(&h.drives));
+            }
+        }
+        let mut body = div()
+            .id("details-body")
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .min_h(px(0.))
+            .overflow_y_scroll();
+        for (section, rows) in blocks.into_iter().enumerate() {
+            if section > 0 {
+                body = body.child(div().h(px(1.)).flex_shrink_0().bg(p.border));
+            }
+            for (i, (label, value)) in rows.into_iter().enumerate() {
+                body = body.child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_start()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .w(px(85.))
+                                .flex_shrink_0()
+                                .text_color(p.text_muted)
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .min_w(px(0.))
+                                .flex_1()
+                                .debug_selector(move || format!("details-value-{section}-{i}"))
+                                .child(value),
+                        ),
+                );
+            }
+        }
+        if profile.kind() == ProtocolKind::Ssh
+            && hardware.is_none_or(|h| h.drives.devices.is_empty())
+        {
+            body = body.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(p.text_muted)
+                    .child("下次登录 SSH 时读取可用的硬件信息"),
+            );
+        }
+        self.present(
+            div()
+                .id("profile-details")
+                .debug_selector(|| "profile-details".into())
+                .w_full()
+                .max_w(px(472.))
+                .max_h((height - px(48.)).max(px(160.)))
+                .flex()
+                .flex_col()
+                .gap(px(18.))
+                .rounded(px(15.))
+                .border_1()
+                .border_color(p.border)
+                .shadow_lg()
+                .p(px(20.))
+                .bg(p.bg_surface)
+                .text_size(px(13.))
+                .text_color(p.text_primary)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .child(header)
+                .child(body),
+            "profile-details-in",
+            6.,
+            cx,
+        )
+    }
+
     pub(super) fn host_details(
         &self,
         profile: &ConnectionProfile,
         width: f32,
         p: ThemePalette,
     ) -> Option<gpui::Div> {
-        let device = match profile.kind() {
-            ProtocolKind::LocalTerminal => self.ui.local_hardware.as_ref()?,
-            ProtocolKind::Ssh => self
-                .settings
-                .settings()
-                .ssh_hardware
-                .get(&systems::destination(profile)?)?,
-            _ => return None,
-        };
+        let device = self.hardware_for(profile)?;
         let available = (width - 275.).min(798.);
         let parts = details(device, available);
         if parts.is_empty() {
@@ -389,17 +681,66 @@ mod tests {
         ));
         assert_eq!(disk_capacity(1_000_555_581_440), " 1 TB");
         assert_eq!(disk_capacity(512_110_190_592), " 512 GB");
-        assert_eq!(
-            drive_label(&rift_core::HostDrives {
+        let node = HostHardware {
+            cpu: "Intel(R) Xeon(R) Platinum 8358P CPU @ 2.60GHz".into(),
+            cpu_cores: Some(64),
+            cpu_threads: Some(128),
+            cpu_sockets: Some(2),
+            drives: HostDrives {
                 ssd: 2,
-                ssd_bytes: 2_000_000_000_000,
                 hdd: 1,
-                hdd_bytes: 4_000_000_000_000,
-                raid: ["RAID 1".to_owned()].into(),
+                ssd_bytes: 8_158_961_467_392,
+                hdd_bytes: 17_999_671_066_624,
+                raid: ["RAID 1".into()].into(),
                 ..Default::default()
-            }),
-            "SSD ×2 (2 TB) · HDD ×1 (4 TB) · RAID 1"
-        );
+            },
+            ..Default::default()
+        };
+        let parts = details(&node, 700.);
+        assert_eq!(parts[0].label, "Xeon Platinum 8358P ×2 64C 128T");
+        assert_eq!(parts[1].label, "26.2 TB");
+        assert_eq!(drive_rows(&node.drives)[0].1, "26.2 TB");
+        assert_eq!(drive_rows(&node.drives)[1].0, "SSD");
+        assert_eq!(drive_rows(&node.drives)[2].0, "HDD");
+    }
+
+    #[test]
+    fn detail_rows_separate_logical_capacity_from_array_members() {
+        use rift_core::{HostArray, HostDrive};
+        let disk = |system, kind, bytes| HostDrive {
+            system,
+            kind,
+            bytes,
+            model: String::new(),
+        };
+        let mut drives = HostDrives {
+            ssd_bytes: 8_160_000_000_000,
+            logical_bytes: 18_000_000_000_000,
+            devices: vec![
+                disk(true, DriveKind::Ssd, 480_000_000_000),
+                disk(false, DriveKind::Logical, 18_000_000_000_000),
+                disk(false, DriveKind::Ssd, 7_680_000_000_000),
+            ],
+            arrays: vec![HostArray {
+                level: "RAID 5".into(),
+                members: 4,
+            }],
+            ..Default::default()
+        };
+        let rows = drive_rows(&drives);
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0].1, "26.2 TB");
+        assert_eq!(rows[1].0, "系统盘");
+        assert!(rows[1].1.contains("480 GB"));
+        assert!(rows[2].1.contains("18 TB"));
+        assert!(rows[3].1.contains("7.68 TB"));
+        assert!(rows[4].1.contains("RAID 5") && rows[4].1.contains("4 块"));
+        drives.arrays.clear();
+        drives.raid_controller = true;
+        drives.raid_query = Some(RaidQuery::Denied);
+        assert!(array_text(&drives)[0].contains("无权"));
+        drives.raid_query = Some(RaidQuery::Missing);
+        assert!(array_text(&drives)[0].contains("未找到"));
     }
 
     #[test]
@@ -409,6 +750,7 @@ mod tests {
             memory: "16 GB · DDR5".into(),
             drives: rift_core::HostDrives {
                 unknown: 1,
+                unknown_bytes: 279_000_000_000,
                 ..Default::default()
             },
             last_rtt_ms: Some(285),
@@ -419,7 +761,7 @@ mod tests {
                 .into_iter()
                 .map(|v| v.label)
                 .collect::<Vec<_>>(),
-            ["Ryzen 9 9950X", "16 GB DDR5", "1 块", "285 ms"]
+            ["Ryzen 9 9950X", "16 GB DDR5", "279 GB", "285 ms"]
         );
         assert!(details(&host, 186.).iter().any(|a| a.key == "latency"));
         assert!(details(&host, 20.).is_empty());

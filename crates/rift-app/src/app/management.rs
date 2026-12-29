@@ -135,9 +135,12 @@ impl Management {
     pub(super) fn blocks_restart(&self) -> bool {
         self.draft.is_some()
             || !self.removing_identities.is_empty()
-            || !self.running.is_empty()
             || !self.busy.is_empty()
             || !self.waiting.is_empty()
+    }
+
+    pub(super) fn active_rule_ids(&self) -> Vec<u64> {
+        self.running.keys().copied().collect()
     }
 
     pub(super) fn active_count(&self) -> usize {

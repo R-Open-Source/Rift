@@ -39,6 +39,7 @@ pub(super) struct HostForm {
     pub(super) token: Zeroizing<String>,
     pub(super) confirm: Zeroizing<String>,
     pub(super) creating_key: bool,
+    pub(super) key_text: Option<rift_desktop::SshKeyImport>,
     pub(super) search: String,
     pub(super) picker: Option<Picker>,
     pub(super) saving: bool,
@@ -147,6 +148,11 @@ impl RiftApp {
         self.open_new_profile_modal(Some(ProtocolKind::Ssh));
         self.host_form.creating_key = true;
         self.focused_target = FocusedTarget::ProfileName;
+    }
+
+    pub(super) fn open_key_import(&mut self) {
+        self.open_key_form();
+        self.host_form.key_text = Some(Default::default());
     }
 
     fn create_from_picker(&mut self, kind: Picker) {
@@ -1042,6 +1048,27 @@ mod tests {
         cx.simulate_input("test-host");
         click(cx, "modal-profile-tags");
         cx.simulate_input("dev, 开发，dev");
+        let password = cx.debug_bounds("modal-ssh-password").unwrap();
+        let picker = cx.debug_bounds("host-identities").unwrap();
+        assert!(password.contains(&picker.center()) && picker.center().x > password.center().x);
+        click(cx, "host-identities");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(app.host_form.secret.is_empty());
+            assert_eq!(app.host_form.selected.as_ref(), Some(&identity));
+        });
+        click(cx, "credential-unselect");
+        assert!(view.read_with(cx, |app, _| app.host_form.selected.is_none()));
+        click(cx, "host-identities");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        click(cx, "modal-ssh-password");
+        cx.simulate_input("one-off");
+        view.read_with(cx, |app, _| {
+            assert!(app.host_form.selected.is_none());
+            assert_eq!(app.host_form.secret.as_str(), "one-off");
+        });
         click(cx, "host-identities");
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
@@ -1120,7 +1147,9 @@ mod tests {
         cx.simulate_resize(size(px(1260.), px(780.)));
         view.update(cx, |app, cx| {
             app.open_new_profile_modal(Some(ProtocolKind::Ssh));
+            assert!(app.draft.username.is_empty());
             app.draft.host = "destination.example".into();
+            app.draft.username = "operator".into();
             app.host_form.secret = Zeroizing::new("destination-only".into());
             cx.notify();
         });
@@ -1143,6 +1172,8 @@ mod tests {
         click(cx, "host-identities");
         click(cx, "host-create-option");
         cx.simulate_input("jump user");
+        click(cx, "modal-username");
+        cx.simulate_input("relay");
         click(cx, "modal-ssh-password");
         cx.simulate_input("jump-only");
         click(cx, "modal-save");
@@ -1204,6 +1235,193 @@ mod tests {
     }
 
     #[gpui::test]
+    fn manual_ssh_import_keeps_lines_masked_and_retries_without_clobbering(
+        cx: &mut TestAppContext,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = rift_desktop::generate_key(tmp.path(), "original", "").unwrap();
+        let raw = fs::read_to_string(&source).unwrap();
+        let dest = tmp.path().join("ssh-keys/work");
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let app = RiftApp::with_dependencies(
+                ProfileStore::new_in_memory(),
+                SettingsStore::load_or_default(tmp.path().join("prefs.toml")).unwrap(),
+                Arc::new(SystemTerminalLauncher),
+                cx,
+            );
+            window.focus(&app.focus_handle(cx), cx);
+            app
+        });
+        cx.simulate_resize(size(px(1050.), px(720.)));
+        cx.run_until_parked();
+        click(cx, "library-credentials");
+        click(cx, "credential-import-key");
+        assert!(!cx.did_prompt_for_paths());
+        assert!(cx.debug_bounds("host-identities").is_none());
+        assert!(cx.debug_bounds("key-confirmation").is_none());
+        cx.simulate_input("work");
+        cx.simulate_keystrokes("tab");
+        cx.simulate_input("first");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("second");
+        cx.simulate_keystrokes("up home");
+        cx.simulate_input("a");
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.focused_target, FocusedTarget::PrivateKeyText);
+            assert!(app.focused_target.is_secret());
+            assert!(app.host_form.key_text.as_ref().unwrap().private.as_str() == "afirst\nsecond");
+        });
+        click(cx, "modal-save");
+        view.read_with(cx, |app, _| {
+            assert!(app.show_new_profile_modal);
+            assert!(app.draft.error.is_some());
+        });
+        assert!(!dest.exists());
+        right_click(cx, "import-private-key");
+        click(cx, "input-select-all");
+        right_click(cx, "import-private-key");
+        assert!(cx.debug_bounds("input-copy").is_none() && cx.debug_bounds("input-cut").is_none());
+        cx.update(|_, cx| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(raw.replace('\n', "\r\n")))
+        });
+        click(cx, "input-paste");
+        view.read_with(cx, |app, _| {
+            assert!(app.host_form.key_text.as_ref().unwrap().private.as_str() == raw);
+            assert!(!app.can_copy_input());
+        });
+        click(cx, "modal-save");
+        view.read_with(cx, |app, _| {
+            assert!(!app.show_new_profile_modal, "{:?}", app.draft.error);
+            assert!(app.host_form.key_text.is_none());
+            assert_eq!(app.known_keys().get(&dest).unwrap(), "Ed25519");
+        });
+        assert!(fs::read_to_string(&dest).unwrap() == raw);
+        click(cx, "credential-import-key");
+        click(cx, "import-private-key");
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-v"
+        } else {
+            "ctrl-v"
+        });
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |app, _| {
+            app.host_form.key_text.as_ref().unwrap().private.as_str() == raw
+        }));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |app, _| app.host_form.key_text.is_none()));
+    }
+
+    #[gpui::test]
+    fn drop_ssh_bundle_or_import_from_inside_a_connection(cx: &mut TestAppContext) {
+        use gpui::{ExternalPaths, FileDropEvent, PlatformInput};
+        let tmp = tempfile::tempdir().unwrap();
+        let original = rift_desktop::generate_key(tmp.path(), "source.key", "").unwrap();
+        let other = rift_desktop::generate_key(tmp.path(), "other", "").unwrap();
+        let settings = tmp.path().join("prefs.toml");
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let app = RiftApp::with_dependencies(
+                ProfileStore::new_in_memory(),
+                SettingsStore::load_or_default(&settings).unwrap(),
+                Arc::new(SystemTerminalLauncher),
+                cx,
+            );
+            window.focus(&app.focus_handle(cx), cx);
+            app
+        });
+        cx.simulate_resize(size(px(1140.), px(780.)));
+        cx.run_until_parked();
+        click(cx, "btn-new-profile");
+        click(cx, "modal-host");
+        cx.simulate_input("host.example");
+        click(cx, "modal-username");
+        cx.simulate_input("operator");
+        click(cx, "host-keys");
+        click(cx, "host-import-key");
+        let position = cx.debug_bounds("key-import-file").unwrap().center();
+        for event in [
+            FileDropEvent::Entered {
+                position,
+                paths: ExternalPaths(vec![original.clone()].into()),
+            },
+            FileDropEvent::Pending { position },
+            FileDropEvent::Submit { position },
+        ] {
+            cx.update(|window, app| {
+                window.dispatch_event(PlatformInput::FileDrop(event), app);
+            });
+            cx.run_until_parked();
+        }
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.draft.name, "source.key");
+            let bundle = app.host_form.key_text.as_ref().unwrap();
+            assert_eq!(bundle.source(), Some(original.as_path()));
+            assert_eq!(
+                bundle.public,
+                rift_desktop::read_public_key(&original).unwrap()
+            );
+        });
+        assert!(!cx.did_prompt_for_paths());
+        click(cx, "import-public-key");
+        replace_input(cx, &rift_desktop::read_public_key(&other).unwrap());
+        click(cx, "modal-save");
+        assert!(view.read_with(cx, |app, _| {
+            app.draft
+                .error
+                .as_ref()
+                .is_some_and(|e| e.contains("公钥与私钥不匹配"))
+        }));
+        assert!(!tmp.path().join("ssh-keys/source.key").exists());
+        click(cx, "import-public-key");
+        replace_input(cx, &rift_desktop::read_public_key(&original).unwrap());
+        click(cx, "modal-profile-name");
+        replace_input(cx, "work");
+        click(cx, "modal-save");
+        view.read_with(cx, |app, _| {
+            assert!(
+                app.is_new_profile_modal_open() && !app.host_form.creating_key,
+                "{:?}",
+                app.draft.error
+            );
+            assert_eq!(app.draft.username, "operator");
+            assert_eq!(app.draft.host, "host.example");
+            assert_eq!(
+                PathBuf::from(&app.draft.key_path),
+                tmp.path().join("ssh-keys/work")
+            );
+        });
+        assert!(original.exists());
+        assert_eq!(
+            rift_desktop::read_public_key(&original).unwrap(),
+            rift_desktop::read_public_key(&tmp.path().join("ssh-keys/work")).unwrap()
+        );
+        click(cx, "modal-cancel");
+        cx.simulate_resize(size(px(550.), px(450.)));
+        view.update(cx, |app, cx| {
+            app.open_key_import();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        for field in [
+            "import-private-key",
+            "import-public-key",
+            "import-certificate",
+            "modal-ssh-password",
+        ] {
+            cx.simulate_keystrokes("tab");
+            cx.run_until_parked();
+            let bounds = cx.debug_bounds(field).unwrap();
+            let panel = cx.debug_bounds("profile-fields").unwrap();
+            assert!(
+                panel.contains(&bounds.center()),
+                "{field} {bounds:?} {panel:?}"
+            );
+            assert!(bounds.bottom() <= cx.debug_bounds("modal-save").unwrap().top());
+        }
+    }
+
+    #[gpui::test]
     fn create_copy_and_import_a_key_in_the_vault(cx: &mut TestAppContext) {
         let tmp = tempfile::tempdir().unwrap();
         let prefs = tmp.path().join("settings.toml");
@@ -1244,12 +1462,25 @@ mod tests {
             public
         );
         click(cx, "credential-import-key");
+        click(cx, "key-import-file");
         assert!(cx.did_prompt_for_paths());
         cx.simulate_path_prompt_response(|opts| {
             assert!(opts.files && opts.multiple && !opts.directories);
             Some(vec![rift_desktop::public_companion(&key)])
         });
         cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.draft.name, "qa key");
+            assert!(
+                app.host_form
+                    .key_text
+                    .as_ref()
+                    .is_some_and(|s| !s.public.is_empty())
+            );
+        });
+        click(cx, "modal-ssh-password");
+        cx.simulate_input(passphrase);
+        click(cx, "modal-save");
         let stored = fs::read_to_string(&prefs).unwrap();
         assert!(!stored.contains(passphrase) && !stored.contains("BEGIN OPENSSH"));
         assert!(
@@ -1511,6 +1742,7 @@ mod tests {
             app.set_host_protocol(ProtocolKind::S3);
             assert!(app.host_form.secret.is_empty());
             app.set_host_protocol(ProtocolKind::Ssh);
+            app.draft.username = "tester".into();
             app.host_form.secret = Zeroizing::new("test-only".into());
             let profile = app.pending_profile().unwrap();
             assert!(!format!("{:?}", app.draft).contains("test-only"));

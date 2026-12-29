@@ -11,11 +11,9 @@ final class LoginTests: XCTestCase {
             element.tap()
             element.typeText(value)
         }
-        fill(app.textFields["host.address"], "127.0.0.1")
-        let port = app.textFields["host.port"]
-        port.tap()
-        port.typeText(XCUIKeyboardKey.delete.rawValue + XCUIKeyboardKey.delete.rawValue + "42172")
-        fill(app.textFields["host.user"], "demo")
+        fill(app.textFields["host.address"], "demo@127.0.0.1:42172")
+        XCTAssertEqual(app.textFields["host.port"].value as? String, "42172")
+        XCTAssertEqual(app.textFields["host.user"].value as? String, "demo")
         fill(app.secureTextFields["host.password"], "riftfixture")
         if app.keyboards.firstMatch.exists {
             app.scrollViews.firstMatch.swipeUp()

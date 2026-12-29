@@ -41,6 +41,8 @@ private struct Connections: View {
     @State private var removing: Host?
     @State private var pickingKey = false
     @State private var reveal = false
+    @FocusState private var addressFocused: Bool
+    @State private var typing: (text: String, user: String, port: String)?
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
@@ -132,18 +134,31 @@ private struct Connections: View {
         .padding(.bottom, 10)
     }
 
+    // Let the user edit a whole SSH address without moving the caret as the
+    // username and port are extracted. On blur only the hostname stays here.
+    private var address: Binding<String> {
+        Binding(get: { typing?.text ?? model.draft.host }, set: { value in
+            var next = model.draft
+            let original = typing ?? (text: "", user: next.user, port: next.port)
+            typing = (value, original.user, original.port)
+            next.user = original.user
+            next.port = original.port
+            next.setAddress(value)
+            model.draft = next
+        })
+    }
     private func field(_ path: WritableKeyPath<Host, String>) -> Binding<String> {
         Binding(get: { model.draft[keyPath: path] }, set: { value in
             if model.draft[keyPath: path] != value { model.draft.clearSecrets() }
-            if path == \Host.host && (value.contains("@") || value.hasPrefix("ssh://")) {
-                model.draft.setAddress(value)
-            } else { model.draft[keyPath: path] = value }
+            model.draft[keyPath: path] = value
         })
     }
     private var form: some View {
         VStack(spacing: 12) {
             HStack(spacing: 10) {
-                TextField("主机地址", text: field(\.host))
+                TextField("主机地址", text: address)
+                    .focused($addressFocused)
+                    .onChange(of: addressFocused) { if !addressFocused { typing = nil } }
                     .keyboardType(.URL).accessibilityIdentifier("host.address").fieldStyle()
                 TextField("端口", text: field(\.port))
                     .keyboardType(.numberPad).accessibilityIdentifier("host.port").fieldStyle().frame(width: 86)
@@ -158,7 +173,7 @@ private struct Connections: View {
                 Button(reveal ? "隐藏" : "显示") { reveal.toggle() }.font(.system(size: 13)).foregroundStyle(Color.subtle)
             }.fieldStyle()
             HStack {
-                Button { pickingKey = true } label: {
+                Button { addressFocused = false; pickingKey = true } label: {
                     HStack {
                         Image(systemName: "key").foregroundStyle(Color.ink)
                         Text(model.draft.privateKey.isEmpty ? "选择私钥" : "已选私钥")

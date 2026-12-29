@@ -13,6 +13,19 @@ class HostTest {
         assertNull(Host(host = "host", user = "demo", port = "65536").normalized())
     }
 
+    @Test fun addressPreviewsTheSamePortAndUserThatWillBeUsedToConnect() {
+        val draft = Host(user = "dev")
+        assertEquals("2223", draft.address("127.0.0.1:2223").port)
+        val parsed = draft.address("demo@127.0.0.1:2223")
+        assertEquals("127.0.0.1", parsed.host)
+        assertEquals("demo", parsed.user)
+        assertEquals("2223", parsed.port)
+        assertEquals("demo@127.0.0.1:2223", parsed.normalized()?.endpoint)
+        assertEquals("dev@[2001:db8::1]", draft.address("2001:db8::1").normalized()?.endpoint)
+        assertNull(draft.address("host:xyz").normalized())
+        assertNull(draft.address("host:").normalized())
+    }
+
     @Test fun newEndpointDoesNotReusePasswords() {
         val h = Host(host = "dev", user = "demo", password = "a", privateKey = "b", passphrase = "c")
         val other = h.address("ops@build:2222")

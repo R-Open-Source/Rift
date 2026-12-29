@@ -32,26 +32,24 @@ internal data class Host(
     override fun toString() = "SSH Host"
 
     fun normalized(): Host? {
-        val text = host.trim().removePrefix("ssh://").trimEnd('/')
-        val login = if ('@' in text) text.substringBefore('@') else user
-        val tail = text.substringAfter('@')
-        val hasPort = if (tail.startsWith('[')) "]:" in tail else tail.count { it == ':' } == 1
-        val supplied = if (hasPort) tail.substringAfterLast(':') else port
-        val number = supplied.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
-        val addr = (if (hasPort) tail.substringBeforeLast(':') else tail).removeSurrounding("[", "]")
-        if (login.isBlank() || addr.isBlank() || '@' in addr || '/' in addr || addr.any { it.isWhitespace() }) return null
-        return copy(host = addr, user = login.trim(), port = number.toString(), label = label.trim())
+        val parsed = address(host)
+        val number = parsed.port.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+        val addr = parsed.host
+        if (addr.count { it == ':' } == 1) return null
+        if (parsed.user.isBlank() || addr.isBlank() || '@' in addr || '/' in addr || addr.any { it.isWhitespace() }) return null
+        return parsed.copy(user = parsed.user.trim(), port = number.toString(), label = label.trim())
     }
     fun address(input: String): Host {
         // A newly typed destination must not inherit a saved secret.
         val base = if (host == input) this else copy(password = "", privateKey = "", passphrase = "")
         val value = input.trim().removePrefix("ssh://")
-        if ('@' !in value && !input.startsWith("ssh://")) return base.copy(host = input)
         val login = if ('@' in value) value.substringBefore('@') else user
         val tail = value.substringAfter('@').trimEnd('/')
-        val hasPort = if (tail.startsWith("[")) "]:" in tail else tail.count { it == ':' } == 1
+        val portSuffix = tail.substringAfterLast(':')
+        val hasPort = (if (tail.startsWith("[")) "]:" in tail else tail.count { it == ':' } == 1) &&
+            portSuffix.all { it in '0'..'9' }
         val name = if (hasPort) tail.substringBeforeLast(':') else tail
-        return base.copy(host = name.removeSurrounding("[", "]"), user = login, port = if (hasPort) tail.substringAfterLast(':') else port)
+        return base.copy(host = name.removeSurrounding("[", "]"), user = login, port = if (hasPort) portSuffix else port)
     }
 }
 

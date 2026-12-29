@@ -32,10 +32,12 @@ struct Host: Codable, Equatable, Identifiable {
         }
         if address.hasSuffix("/") { address.removeLast() }
         if let colon = address.lastIndex(of: ":"),
-           address.contains("]:") || address.filter({$0 == ":"}).count == 1,
-           let number = UInt16(address[address.index(after: colon)...]) {
-            port = String(number)
-            address = String(address[..<colon])
+           address.hasPrefix("[") ? address.contains("]:") : address.filter({$0 == ":"}).count == 1 {
+            let suffix = address[address.index(after: colon)...]
+            if suffix.allSatisfy({ $0.isASCII && $0.isNumber }) {
+                port = String(suffix)
+                address = String(address[..<colon])
+            }
         }
         if address.hasPrefix("[") && address.hasSuffix("]") {
             address = String(address.dropFirst().dropLast())
@@ -114,7 +116,9 @@ final class SessionModel: ObservableObject {
         var host = input
         host.setAddress(host.host)
         host.user = host.user.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !host.user.isEmpty, !host.host.isEmpty, let port = UInt16(host.port), port > 0 else {
+        guard !host.user.isEmpty, !host.host.isEmpty,
+              host.host.filter({ $0 == ":" }).count != 1,
+              let port = UInt16(host.port), port > 0 else {
             error = "请检查主机地址、用户名和端口"
             return
         }

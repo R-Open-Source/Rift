@@ -32,6 +32,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -193,6 +195,11 @@ private fun Field(label: String, text: String, modifier: Modifier = Modifier,
 @Composable
 private fun ConnectionForm(model: SessionModel) {
     val h = model.draft
+    val focus = LocalFocusManager.current
+    // Keep the caret in the typed address while showing the parsed fields.
+    var typed by remember { mutableStateOf<String?>(null) }
+    var originalUser by remember { mutableStateOf("") }
+    var originalPort by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
     val ctx = LocalContext.current
     val pick = rememberLauncherForActivityResult(OpenDocument()) { uri: Uri? ->
@@ -219,7 +226,16 @@ private fun ConnectionForm(model: SessionModel) {
     }
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Field("主机地址", h.host, Modifier.weight(1f), KeyboardType.Uri) { model.draft = h.address(it) }
+            Field("主机地址", typed ?: h.host, Modifier.weight(1f).onFocusChanged {
+                if (!it.isFocused) typed = null
+            }, KeyboardType.Uri) { input ->
+                if (typed == null) {
+                    originalUser = h.user
+                    originalPort = h.port
+                }
+                typed = input
+                model.draft = h.copy(user = originalUser, port = originalPort).address(input)
+            }
             Field("端口", h.port, Modifier.width(90.dp), KeyboardType.Number) {
                 if (it.length <= 5 && it.all(Char::isDigit)) model.draft = h.copy(port = it, password = "", privateKey = "", passphrase = "")
             }
@@ -230,7 +246,7 @@ private fun ConnectionForm(model: SessionModel) {
         Field(if (h.privateKey.isBlank()) "登录密码" else "登录密码（可选）", h.password,
             kind = KeyboardType.Password, secret = true) { model.draft = h.copy(password = it) }
         Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Panel)
-            .clickable { pick.launch(arrayOf("*/*")) }.padding(horizontal = 15.dp).height(52.dp),
+            .clickable { focus.clearFocus(); pick.launch(arrayOf("*/*")) }.padding(horizontal = 15.dp).height(52.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Icon(Icons.Default.Lock, null, tint = Accent, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(10.dp))

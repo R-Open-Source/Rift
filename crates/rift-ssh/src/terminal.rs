@@ -81,16 +81,14 @@ impl Terminal {
                 if s.exit.is_none() {
                     let status = match result {
                         Ok(status) => status,
-                        Err(e) => {
-                            let text = e
-                                .to_string()
-                                .chars()
-                                .filter(|c| !c.is_control())
-                                .take(360)
-                                .collect::<String>();
-                            s.feed(format!("\r\n{text}\r\n").as_bytes());
-                            text
-                        }
+                        // Client diagnostics belong to the status UI, never to
+                        // the PTY stream, the clipboard or a shared terminal.
+                        Err(e) => e
+                            .to_string()
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .take(360)
+                            .collect(),
                     };
                     s.finish(status);
                 }

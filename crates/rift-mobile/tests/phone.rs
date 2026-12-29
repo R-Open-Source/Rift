@@ -109,6 +109,12 @@ fn direct_login_host_pin_key_reconnect_and_terminal_io() {
     let changed = open(&service.password, String::new());
     let error = wait(&changed, |f| f.phase != Phase::Connecting);
     assert_eq!(error.phase, Phase::Disconnected, "{}", error.message);
+    assert!(error.message.contains("主机密钥"));
+    assert!(
+        error.spans.is_empty(),
+        "SSH diagnostics must not impersonate remote output"
+    );
+    assert!(changed.copy_screen().is_empty());
     assert_eq!(
         fs::read_to_string(service.base.join("a.logins"))
             .unwrap()

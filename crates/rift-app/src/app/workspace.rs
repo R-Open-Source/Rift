@@ -2017,7 +2017,7 @@ impl RiftApp {
             .child(dot(if screen.alive { p.success } else { p.warning }))
             .child(
                 div()
-                    .max_w(gpui::relative(0.45))
+                    .max_w(gpui::relative(if screen.alive { 0.45 } else { 0.76 }))
                     .truncate()
                     .text_color(p.text_secondary)
                     .child(label),

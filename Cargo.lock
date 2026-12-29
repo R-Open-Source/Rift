@@ -7646,7 +7646,7 @@ dependencies = [
 
 [[package]]
 name = "rift-account"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7664,7 +7664,7 @@ dependencies = [
 
 [[package]]
 name = "rift-app"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7697,7 +7697,7 @@ dependencies = [
 
 [[package]]
 name = "rift-core"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "directories",
  "serde",
@@ -7707,7 +7707,7 @@ dependencies = [
 
 [[package]]
 name = "rift-desktop"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "async-trait",
  "block2 0.6.2",
@@ -7741,7 +7741,7 @@ dependencies = [
 
 [[package]]
 name = "rift-library"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7755,7 +7755,7 @@ dependencies = [
 
 [[package]]
 name = "rift-link"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7777,7 +7777,7 @@ dependencies = [
 
 [[package]]
 name = "rift-mobile"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7794,7 +7794,7 @@ dependencies = [
 
 [[package]]
 name = "rift-protocols"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -7816,7 +7816,7 @@ dependencies = [
 
 [[package]]
 name = "rift-reign-server"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "anyhow",
  "reign-package",
@@ -7834,7 +7834,7 @@ dependencies = [
 
 [[package]]
 name = "rift-server"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "anyhow",
  "iroh",
@@ -7850,7 +7850,7 @@ dependencies = [
 
 [[package]]
 name = "rift-ssh"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "async-trait",
  "directories",
@@ -7868,7 +7868,7 @@ dependencies = [
 
 [[package]]
 name = "rift-terminal"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "percent-encoding",
  "rift-core",

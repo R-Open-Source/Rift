@@ -88,7 +88,9 @@ impl Detail {
         match self.icon {
             Icon::Intel | Icon::Arm => 24.,
             Icon::Nvidia => 19.,
-            Icon::Amd => 14.,
+            // Only the middle 5.7 units of AMD's square 24-unit viewBox
+            // contain ink. Match the optical height of the Intel wordmark.
+            Icon::Amd => 36.,
             _ => 16.,
         }
     }
@@ -662,6 +664,7 @@ mod tests {
             ("NVIDIA GeForce RTX 4090 ×2", true, "GeForce RTX 4090 ×2"),
             ("Intel(R) Arc(TM) A770 Graphics", true, "Arc A770 Graphics"),
             ("Radeon RX 7900 XTX", true, "Radeon RX 7900 XTX"),
+            ("AMD Radeon RX 7900 XTX", true, "Radeon RX 7900 XTX"),
             ("Apple M5 Pro", false, "M5 Pro"),
             ("国产芯片", false, "国产芯片"),
         ] {
@@ -676,6 +679,14 @@ mod tests {
         };
         assert_eq!(details(&host, 550.)[0].label, "Ryzen 9 9950X 4C");
         assert!(matches!(details(&host, 550.)[0].icon, Icon::Amd));
+        for (model, gpu) in [
+            ("Ryzen 9 9950X", false),
+            ("AMD EPYC 7763", false),
+            ("AMD Radeon RX 7900 XTX", true),
+            ("Instinct MI300X", true),
+        ] {
+            assert!(matches!(Detail::processor(model, gpu).icon, Icon::Amd));
+        }
         assert!(matches!(
             Detail::processor("NVIDIA A100-SXM4-80GB", true).icon,
             Icon::Nvidia

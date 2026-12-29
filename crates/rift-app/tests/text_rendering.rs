@@ -1555,15 +1555,32 @@ fn capture_host_library(cx: &mut HeadlessAppContext) {
                 .settings_mut()
                 .ssh_systems
                 .insert(destination.clone(), "ubuntu".into());
+            let (cpu, cores, sockets, gpu, memory) = if user == "ifly3" {
+                (
+                    "AMD Ryzen 9 9950X 16-Core Processor",
+                    16,
+                    1,
+                    "AMD Radeon RX 7900 XTX",
+                    "64 GB · DDR5",
+                )
+            } else {
+                (
+                    "Intel(R) Xeon(R) Platinum 8358P CPU @ 2.60GHz",
+                    64,
+                    2,
+                    "NVIDIA A30",
+                    "1.1 TB · DDR4",
+                )
+            };
             settings.settings_mut().ssh_hardware.insert(
                 destination,
                 HostHardware {
-                    cpu: "Intel(R) Xeon(R) Platinum 8358P CPU @ 2.60GHz".into(),
-                    cpu_cores: Some(64),
-                    cpu_threads: Some(128),
-                    cpu_sockets: Some(2),
-                    gpu: "NVIDIA A30".into(),
-                    memory: "1.1 TB · DDR4".into(),
+                    cpu: cpu.into(),
+                    cpu_cores: Some(cores),
+                    cpu_threads: Some(cores * 2),
+                    cpu_sockets: Some(sockets),
+                    gpu: gpu.into(),
+                    memory: memory.into(),
                     drives: HostDrives {
                         ssd: 2,
                         ssd_bytes: 8_160_000_000_000,

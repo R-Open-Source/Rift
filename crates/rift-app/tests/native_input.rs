@@ -887,6 +887,31 @@ fn ssh_system_icon_is_learned_once_per_login_and_cached_for_the_library(cx: &mut
     );
     assert_eq!(count("a.logins"), 2);
     assert_eq!(count("a.shells"), 2);
+    // A manual refresh uses one additional channel on the last open
+    // session, without a new login, PTY or latency measurement in settings.
+    let last_rtt = SettingsStore::load_from_path(&prefs)
+        .unwrap()
+        .settings()
+        .ssh_hardware
+        .values()
+        .next()
+        .unwrap()
+        .last_rtt_ms;
+    click(cx, "profile-more-machine");
+    click(cx, "details-machine");
+    click(cx, "details-refresh");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while count("a.hardware-checks") < 3 || cx.debug_bounds("details-refresh").is_none() {
+        cx.executor().advance_clock(Duration::from_millis(120));
+        cx.run_until_parked();
+        assert!(Instant::now() < deadline, "waiting for manual refresh");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(count("a.hardware-checks"), 3);
+    assert_eq!(count("a.logins"), 2);
+    assert_eq!(count("a.shells"), 2);
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
     click(cx, "library-grid");
     click(cx, "tab-select-2");
     view.read_with(cx, |app, _| {
@@ -929,9 +954,17 @@ fn ssh_system_icon_is_learned_once_per_login_and_cached_for_the_library(cx: &mut
     assert_eq!(details.drives.count(), 2);
     assert_eq!(details.drives.ssd, 2);
     assert!(details.drives.raid.contains("RAID 1"));
-    assert!(details.last_rtt_ms.is_some());
+    assert!(last_rtt.is_some());
+    assert_eq!(details.last_rtt_ms, last_rtt);
     assert!(cx.debug_bounds("host-latency-machine").is_some());
-    assert_eq!(count("a.hardware-checks"), 2);
+    click(cx, "profile-more-machine");
+    click(cx, "details-machine");
+    assert!(cx.debug_bounds("profile-details").is_some());
+    assert!(cx.debug_bounds("details-refresh").is_none());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(count("a.hardware-checks"), 3);
+    assert_eq!(count("a.logins"), 2);
     let raw = std::fs::read_to_string(&prefs).unwrap();
     assert!(!raw.contains("127.0.0.1") && !raw.contains("fixture"));
     assert!(raw.contains("last_rtt_ms"));

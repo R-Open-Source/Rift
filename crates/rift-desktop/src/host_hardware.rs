@@ -125,9 +125,77 @@ fn generation(value: &str) -> Option<String> {
     .then_some(text)
 }
 
+/// Some MegaRAID virtual drives report the controller SKU as their disk
+/// model. The rotational bit of a virtual drive does not describe its members.
+pub fn megaraid_model(model: &str) -> Option<&str> {
+    model.split_ascii_whitespace().find(|token| {
+        let Some((family, ports)) = token.split_once('-') else {
+            return false;
+        };
+        matches!(
+            family.as_bytes(),
+            [
+                b'M' | b'm',
+                b'R' | b'r',
+                b'8' | b'9',
+                b'0'..=b'9',
+                b'0'..=b'9',
+                b'0'..=b'9'
+            ]
+        ) && ports.len() <= 8
+            && ports.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            && ports.ends_with(['i', 'e', 'I', 'E'])
+            && ports
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'i' | b'e' | b'I' | b'E'))
+    })
+}
+
+fn normalize_volumes(drives: &mut rift_core::HostDrives) {
+    for disk in &mut drives.devices {
+        if megaraid_model(&disk.model).is_none() && disk.array.is_none() {
+            continue;
+        }
+        drives.raid_controller = true;
+        if let Some(array) = &disk.array {
+            drives.raid.remove("RAID");
+            drives.raid.insert(array.level.clone());
+        }
+        let (count, bytes) = match disk.kind {
+            DriveKind::Ssd => (&mut drives.ssd, &mut drives.ssd_bytes),
+            DriveKind::Hdd => (&mut drives.hdd, &mut drives.hdd_bytes),
+            DriveKind::Unknown => (&mut drives.unknown, &mut drives.unknown_bytes),
+            DriveKind::Logical | DriveKind::Virtual => continue,
+        };
+        // A partial or older cache may not have a byte breakdown. Never
+        // synthesize extra capacity from the individual records.
+        if *count > 0
+            && *bytes >= disk.bytes
+            && let Some(total) = drives
+                .logical_bytes
+                .checked_add(disk.bytes)
+                .filter(|n| *n <= i64::MAX as u64)
+        {
+            *count -= 1;
+            *bytes -= disk.bytes;
+            drives.logical_bytes = total;
+        }
+        disk.kind = DriveKind::Logical;
+    }
+    if drives.devices.iter().any(|d| d.array.is_some())
+        && !drives
+            .devices
+            .iter()
+            .any(|d| d.kind == DriveKind::Logical && d.array.is_none())
+    {
+        drives.raid_query = None;
+    }
+}
+
 /// Also applied to version 0.2.2 hints before the first paint. A hardware
 /// refresh is not required just to hide a PCI placeholder or DIMM part number.
 pub fn normalize_cache(data: &mut HostHardware) {
+    normalize_volumes(&mut data.drives);
     data.gpu = data
         .gpu
         .split(" / ")
@@ -173,13 +241,23 @@ fn array_level(raw: &str) -> Option<String> {
 
 fn device(raw: &str) -> Option<HostDrive> {
     let mut parts = raw.splitn(4, ' ');
-    let kind = match parts.next()? {
+    let mut description = parts.next()?.split(':');
+    let kind = match description.next()? {
         "ssd" => DriveKind::Ssd,
         "hdd" => DriveKind::Hdd,
         "virtual" => DriveKind::Virtual,
         "logical" => DriveKind::Logical,
         "unknown" => DriveKind::Unknown,
         _ => return None,
+    };
+    let array = if kind == DriveKind::Logical {
+        description.next().and_then(|tag| {
+            let level = array_level(tag).filter(|level| level.starts_with("RAID "))?;
+            let members = description.next()?.parse::<u16>().ok()?;
+            (description.next().is_none() && members <= 256).then_some(HostArray { level, members })
+        })
+    } else {
+        None
     };
     let system = match parts.next()? {
         "1" => true,
@@ -201,6 +279,7 @@ fn device(raw: &str) -> Option<HostDrive> {
         system,
         bytes,
         model,
+        array,
     })
 }
 
@@ -294,6 +373,7 @@ fn parse(text: &str) -> HostHardware {
             data.drives.raid.insert("RAID".into());
         }
     }
+    normalize_volumes(&mut data.drives);
     if !data.drives.raid_controller && data.drives.raid_query == Some(RaidQuery::Missing) {
         data.drives.raid_query = None;
     }
@@ -327,6 +407,8 @@ pub fn local() -> &'static HostHardware {
 
 const SCRIPT: &str = concat!(
     "# rift-host-info-v2\n",
+    include_str!("host_megaraid.sh"),
+    "\n",
     include_str!("host_raid.sh"),
     "\n",
     include_str!("host_hardware.sh"),
@@ -508,6 +590,10 @@ fn reply(buffer: &[u8], remote: bool, initial_rtt: Option<Duration>) -> Option<I
         initial_rtt,
     })
 }
+
+#[cfg(all(test, unix))]
+#[path = "host_megaraid_tests.rs"]
+mod megaraid_tests;
 
 #[cfg(test)]
 mod tests {
@@ -759,6 +845,58 @@ Controller = 1
             "Intel Arc B580",
         ] {
             assert!(usable_gpu(value), "{value}");
+        }
+    }
+
+    #[test]
+    fn upgrades_old_controller_hints_without_adding_capacity_or_guessing_the_level() {
+        let drives = serde_json::from_str(
+            r#"{
+            "ssd":2,"hdd":1,"ssd_bytes":8158961467392,"hdd_bytes":17999671066624,
+            "raid_query":"missing","raid_controller":true,
+            "devices":[
+                {"kind":"ssd","system":true,"bytes":479559942144,"model":"MR9560-8i"},
+                {"kind":"hdd","system":false,"bytes":17999671066624,"model":"MR9560-8i"},
+                {"kind":"ssd","system":false,"bytes":7679401525248,"model":"MR9560-8i"}
+            ]}"#,
+        )
+        .unwrap();
+        let mut data = HostHardware {
+            drives,
+            ..Default::default()
+        };
+        normalize_cache(&mut data);
+        let d = &data.drives;
+        assert_eq!(d.logical_bytes, 26_158_632_534_016);
+        assert_eq!(d.total_bytes(), d.logical_bytes);
+        assert_eq!(d.count(), 0);
+        assert!(
+            d.devices
+                .iter()
+                .all(|d| d.kind == DriveKind::Logical && d.array.is_none())
+        );
+        assert!(d.devices[0].system && d.raid.is_empty());
+        let normalized = data.clone();
+        normalize_cache(&mut data);
+        assert_eq!(data, normalized);
+        for name in [
+            "SSD",
+            "MR9560",
+            "MR9560-8inches",
+            "SSD-MR9560-8i",
+            "MR1234-8i",
+        ] {
+            assert_eq!(megaraid_model(name), None);
+        }
+        assert_eq!(megaraid_model("Broadcom MR9460-16i"), Some("MR9460-16i"));
+        for bad in [
+            "logical:raid300:3",
+            "logical:raid1:300",
+            "logical:raid6:NaN",
+            "logical:raid0:1:4",
+        ] {
+            let disk = device(&format!("{bad} 0 1000000000 Controller")).unwrap();
+            assert!(disk.array.is_none());
         }
     }
 

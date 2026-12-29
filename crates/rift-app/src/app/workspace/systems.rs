@@ -7,6 +7,8 @@ use std::sync::Weak;
 pub(super) struct Observation {
     link: Weak<SshLink>,
     system: Option<HostSystem>,
+    pub(super) pending: bool,
+    pub(super) refresh_failed: bool,
 }
 
 fn cached_hardware(
@@ -125,84 +127,158 @@ impl RiftApp {
                 Observation {
                     link: token.clone(),
                     system: None,
+                    pending: true,
+                    refresh_failed: false,
                 },
             );
-            let started = std::time::Instant::now();
-            cx.spawn(async move |this, cx| {
-                let detected = cx
-                    .background_executor()
-                    .spawn(async move { rift_desktop::host_hardware::from_ssh(&login) })
-                    .await;
-                let _ =
-                    this.update(cx, |app, cx| {
-                        let Some(tab) = app.tabs.iter().find(|t| t.id == id) else {
-                            return true;
-                        };
-                        let TabKind::LocalTerminal {
-                            session,
-                            ssh: Some(current),
-                            ..
-                        } = &tab.kind
-                        else {
-                            return true;
-                        };
-                        if !token.ptr_eq(&Arc::downgrade(current)) || !session.is_alive() {
-                            return true;
-                        }
-                        let Some(system) = detected.as_ref().and_then(|d| d.system).or_else(|| {
-                            HostSystem::login_banner(&session.read_text(Some(24)).ok()?)
-                        }) else {
-                            return false;
-                        };
-                        let Some(seen) = app.ui.systems.get_mut(&id) else {
-                            return true;
-                        };
-                        seen.system = Some(system);
-                        if let Some(profile) = &tab.source_profile
-                            && app
-                                .store
-                                .get(&profile.id)
-                                .is_some_and(|p| p.config == profile.config)
-                            && let Some(key) = destination(profile)
-                        {
-                            // A slow response from an older tab must not supersede a later login.
-                            let latest = app
-                                .ui
-                                .last_identification
-                                .entry(key.clone())
-                                .or_insert(started);
-                            if started < *latest {
-                                cx.notify();
-                                return true;
-                            }
-                            *latest = started;
-                            let settings = app.settings.settings_mut();
-                            let mut changed = settings.ssh_systems.get(&key).map(String::as_str)
-                                != Some(system.id());
-                            if changed {
-                                settings
-                                    .ssh_systems
-                                    .insert(key.clone(), system.id().to_owned());
-                                settings.ssh_hardware.remove(&key);
-                            }
-                            if let Some(result) = &detected {
-                                let previous = settings.ssh_hardware.get(&key);
-                                let data = cached_hardware(previous, result);
-                                if data != Default::default() && previous != Some(&data) {
-                                    settings.ssh_hardware.insert(key, data);
-                                    changed = true;
-                                }
-                            }
-                            if changed {
-                                app.persist_settings();
-                            }
-                        }
-                        cx.notify();
-                        true
-                    });
-            })
-            .detach();
+            Self::identify_ssh(id, login, token, false, cx);
         }
+    }
+
+    // Offer refresh only for the same saved destination and a live shell.
+    // Use the latest session, independent of tab drag order.
+    pub(super) fn hardware_source(
+        &self,
+        profile: &ConnectionProfile,
+    ) -> Option<(u64, &Observation)> {
+        self.tabs
+            .iter()
+            .filter_map(|tab| {
+                let source = tab.source_profile.as_ref()?;
+                if source.id != profile.id || source.config != profile.config {
+                    return None;
+                }
+                tab.ssh_session()?;
+                let observation = self.ui.systems.get(&tab.id)?;
+                observation
+                    .link
+                    .ptr_eq(&Arc::downgrade(tab.ssh_transport()?))
+                    .then_some((tab.id, observation))
+            })
+            .max_by_key(|(id, _)| *id)
+    }
+
+    pub(super) fn refresh_hardware(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.iter().find(|t| t.id == id) else {
+            return;
+        };
+        let Some(login) = tab.ssh_session().cloned() else {
+            return;
+        };
+        let Some(link) = tab.ssh_transport() else {
+            return;
+        };
+        let token = Arc::downgrade(link);
+        let Some(seen) = self.ui.systems.get_mut(&id) else {
+            return;
+        };
+        if seen.pending || !token.ptr_eq(&seen.link) {
+            return;
+        }
+        seen.pending = true;
+        seen.refresh_failed = false;
+        Self::identify_ssh(id, login, token, true, cx);
+        cx.notify();
+    }
+
+    fn identify_ssh(
+        id: u64,
+        login: rift_desktop::SshSessionRef,
+        token: Weak<SshLink>,
+        refresh: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let started = std::time::Instant::now();
+
+        cx.spawn(async move |this, cx| {
+            let mut detected = cx
+                .background_executor()
+                .spawn(async move { rift_desktop::host_hardware::from_ssh(&login) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let Some(tab) = app.tabs.iter().find(|t| t.id == id) else {
+                    return true;
+                };
+                let TabKind::LocalTerminal {
+                    session,
+                    ssh: Some(current),
+                    ..
+                } = &tab.kind
+                else {
+                    return true;
+                };
+                if !token.ptr_eq(&Arc::downgrade(current)) || !session.is_alive() {
+                    return true;
+                }
+                let Some(seen) = app.ui.systems.get_mut(&id) else {
+                    return true;
+                };
+                if !seen.link.ptr_eq(&token) {
+                    return true;
+                }
+                seen.pending = false;
+                cx.notify();
+                if refresh {
+                    // A manual inventory must not change the last login RTT.
+                    let Some(result) = detected
+                        .as_mut()
+                        .filter(|data| data.hardware != Default::default())
+                    else {
+                        seen.refresh_failed = true;
+                        return true;
+                    };
+                    result.initial_rtt = None;
+                }
+                let Some(system) = detected
+                    .as_ref()
+                    .and_then(|d| d.system)
+                    .or_else(|| HostSystem::login_banner(&session.read_text(Some(24)).ok()?))
+                else {
+                    return false;
+                };
+                seen.system = Some(system);
+                if let Some(profile) = &tab.source_profile
+                    && app
+                        .store
+                        .get(&profile.id)
+                        .is_some_and(|p| p.config == profile.config)
+                    && let Some(key) = destination(profile)
+                {
+                    // A slow response from an older tab must not supersede a later login.
+                    let latest = app
+                        .ui
+                        .last_identification
+                        .entry(key.clone())
+                        .or_insert(started);
+                    if started < *latest {
+                        return true;
+                    }
+                    *latest = started;
+                    let settings = app.settings.settings_mut();
+                    let mut changed =
+                        settings.ssh_systems.get(&key).map(String::as_str) != Some(system.id());
+                    if changed {
+                        settings
+                            .ssh_systems
+                            .insert(key.clone(), system.id().to_owned());
+                        settings.ssh_hardware.remove(&key);
+                    }
+                    if let Some(result) = &detected {
+                        let previous = settings.ssh_hardware.get(&key);
+                        let data = cached_hardware(previous, result);
+                        if data != Default::default() && previous != Some(&data) {
+                            settings.ssh_hardware.insert(key, data);
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        app.persist_settings();
+                    }
+                }
+                true
+            });
+        })
+        .detach();
     }
 }
 

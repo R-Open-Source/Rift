@@ -547,6 +547,9 @@ pub struct HostDrive {
     pub system: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub model: String,
+    /// Per-volume RAID geometry, only when the driver identifies this exact device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub array: Option<HostArray>,
 }
 
 /// Array membership is descriptive. Counting members and logical volumes

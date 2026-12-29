@@ -7476,7 +7476,7 @@ dependencies = [
 
 [[package]]
 name = "rift-app"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "chrono",
  "embed-resource",
@@ -7507,7 +7507,7 @@ dependencies = [
 
 [[package]]
 name = "rift-core"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "directories",
  "serde",
@@ -7517,7 +7517,7 @@ dependencies = [
 
 [[package]]
 name = "rift-desktop"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "async-trait",
  "block2 0.6.2",
@@ -7550,7 +7550,7 @@ dependencies = [
 
 [[package]]
 name = "rift-link"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7571,7 +7571,7 @@ dependencies = [
 
 [[package]]
 name = "rift-mobile"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "async-trait",
  "rift-core",
@@ -7586,7 +7586,7 @@ dependencies = [
 
 [[package]]
 name = "rift-protocols"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -7608,7 +7608,7 @@ dependencies = [
 
 [[package]]
 name = "rift-server"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "iroh",
@@ -7624,7 +7624,7 @@ dependencies = [
 
 [[package]]
 name = "rift-ssh"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "async-trait",
  "directories",
@@ -7642,7 +7642,7 @@ dependencies = [
 
 [[package]]
 name = "rift-terminal"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "percent-encoding",
  "rift-core",

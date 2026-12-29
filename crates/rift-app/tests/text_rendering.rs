@@ -1843,6 +1843,22 @@ fn capture_live_ssh(cx: &mut HeadlessAppContext, fixture: &fixtures::Fixture) {
             "ID=cachyos\nID_LIKE=arch\n",
         )
         .unwrap();
+        std::fs::write(
+            fixture.base.join("b.os-release"),
+            "ID=ubuntu\nID_LIKE=debian\n",
+        )
+        .unwrap();
+        let mut bucket =
+            rift_core::parse_quick_uri("s3://artifacts?endpoint=https://storage.example.com")
+                .unwrap();
+        let mut local = store.get("local-default").unwrap().clone();
+        local.group = Some("Local".into());
+        local.name = "Zsh".into();
+        store.upsert(local).unwrap();
+        bucket.group = Some("存储".into());
+        bucket.id = "review-storage".into();
+        bucket.name = "研发制品".into();
+        store.add(bucket).unwrap();
         host_name.as_str()
     } else {
         "开发服务器"
@@ -1858,8 +1874,11 @@ fn capture_live_ssh(cx: &mut HeadlessAppContext, fixture: &fixtures::Fixture) {
             },
             ..Default::default()
         };
-        let profile =
+        let mut profile =
             ConnectionProfile::new(format!("lab-{n}"), *name, ConnectionConfig::Ssh(config));
+        if review_tabs {
+            profile.group = Some(if n == 1 { "VPS" } else { "开发环境" }.into());
+        }
         let (label, kind, bind_port, target_port) = [
             ("测试服务", ForwardKind::Local, local, echo),
             ("本地回调", ForwardKind::Remote, remote, 3000),

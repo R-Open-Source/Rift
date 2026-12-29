@@ -201,7 +201,7 @@ async def run(base):
                     package.add(root / "src" / filename, arcname=filename)
 
         async def command(process):
-            if (process.command or "").startswith("/bin/sh -c '# rift-host-info-v1\n"):
+            if (process.command or "").startswith("/bin/sh -c '# rift-host-info-v2\n"):
                 # Emulate a single OS + hardware identification, never run client shell code.
                 with (base / f"{name}.os-checks").open("a") as log:
                     log.write("os\n")
@@ -218,12 +218,15 @@ async def run(base):
                     log.write("once\n")
                 process.stdout.write("rift-ack\nrift-hardware\n")
                 if name == "a":
-                    process.stdout.write("cpu AMD EPYC 7763 64-Core Processor\ngpu NVIDIA GeForce RTX 4090\n"
+                    process.stdout.write("cpu AMD EPYC 7763 64-Core Processor\ncpu-cores 64\ngpu NVIDIA GeForce RTX 4090\n"
                                          "gpu NVIDIA GeForce RTX 4090\nram 137438953472\nram-type DDR4\n"
-                                         "disk Samsung SSD 990 PRO\nbytes 2000398934016\n")
+                                         "drives 2 0 0\ndrive-bytes 2000000000000 0 0 0\nraid raid1\n")
+                elif name == "b" and release.is_file():
+                    process.stdout.write("cpu AMD Ryzen 9 9950X 16-Core Processor\ncpu-cores 4\ngpu Device 1234:1111\n"
+                                         "ram 17179869184\ndrives 0 0 1\ndrive-bytes 0 0 300000000000 0\n")
                 else:
-                    process.stdout.write("cpu Apple M4 Pro\ngpu Apple M4 Pro\ngpu-cores 20\n"
-                                         "ram 51539607552\ndisk APPLE SSD AP1024Z\nbytes 1000555581440\n")
+                    process.stdout.write("cpu Apple M4 Pro\ncpu-cores 14\ngpu Apple M4 Pro\ngpu-cores 20\n"
+                                         "ram 51539607552\nram-type LPDDR5X\ndrives 1 0 0\ndrive-bytes 1000000000000 0 0 0\n")
                 process.stdout.write("rift-end\n")
                 process.exit(0)
                 return

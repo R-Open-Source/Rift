@@ -833,18 +833,22 @@ fn library_pinning_groups_modes_and_filtering_keep_one_entry_per_profile(cx: &mu
     cx.run_until_parked();
     click(cx, "profile-more-project");
     click(cx, "pin-project");
-    assert!(cx.debug_bounds("library-pinned").is_some());
+    assert!(cx.debug_bounds("library-pin-project").is_some());
     assert!(view.read_with(cx, |app, _| {
         app.settings()
             .settings()
             .pinned_profiles
             .contains("project")
     }));
-    click(cx, "profile-group-研发");
+    let project = cx.debug_bounds("open-project").unwrap();
+    let local = cx.debug_bounds("open-local").unwrap();
+    assert!(project.left() < local.left());
+    click(cx, "group-card-name-研发");
     assert!(cx.debug_bounds("open-project").is_some());
-    assert!(cx.debug_bounds("open-other").is_none());
-    click(cx, "library-pinned");
-    assert!(cx.debug_bounds("open-project").is_none());
+    assert!(cx.debug_bounds("open-other").is_some());
+    assert!(cx.debug_bounds("open-local").is_none());
+    click(cx, "group-card-name-研发");
+    assert!(cx.debug_bounds("open-local").is_some());
     click(cx, "connection-search");
     cx.simulate_input("研发");
     cx.run_until_parked();
@@ -852,11 +856,9 @@ fn library_pinning_groups_modes_and_filtering_keep_one_entry_per_profile(cx: &mu
     assert!(cx.debug_bounds("open-other").is_some());
     assert!(cx.debug_bounds("open-local").is_none());
     click(cx, "clear-search");
-    click(cx, "library-pinned");
     click(cx, "profile-more-project");
     click(cx, "pin-project");
-    assert!(cx.debug_bounds("library-pinned").is_none());
-    click(cx, "profile-group-研发");
+    assert!(cx.debug_bounds("library-pin-project").is_none());
     let tile = cx.debug_bounds("open-project").unwrap();
     click(cx, "library-list");
     let row = cx.debug_bounds("open-project").unwrap();
@@ -1528,15 +1530,31 @@ fn list_addresses_are_unique_and_disconnected_hosts_do_not_poll(cx: &mut TestApp
     assert!(cx.debug_bounds("library-address-alias").is_some());
     assert!(cx.debug_bounds("host-latency-exact").is_none());
     assert!(cx.debug_bounds("host-cpu-alias").is_none());
-    assert!(cx.debug_bounds("host-cpu-local-default").is_some());
-    assert!(cx.debug_bounds("host-memory-local-default").is_some());
-    assert!(cx.debug_bounds("host-disk-local-default").is_some());
+    // Headless CI may lack physical drives or a usable GPU. Do not invent a value.
+    let native = rift_desktop::host_hardware::local();
+    assert_eq!(
+        cx.debug_bounds("host-cpu-local-default").is_some(),
+        !native.cpu.is_empty()
+    );
+    assert_eq!(
+        cx.debug_bounds("host-memory-local-default").is_some(),
+        !native.memory.is_empty()
+    );
+    assert_eq!(
+        cx.debug_bounds("host-disk-local-default").is_some(),
+        !native.drives.is_empty()
+    );
     assert!(cx.debug_bounds("host-latency-local-default").is_none());
     for width in [530., 700., 840., 920., 1000., 1300.] {
         cx.simulate_resize(size(px(width), px(640.)));
         cx.run_until_parked();
         let row = cx.debug_bounds("open-local-default").unwrap();
         let menu = cx.debug_bounds("profile-more-local-default").unwrap();
+        let name = cx.debug_bounds("library-name-local-default").unwrap();
+        let caption = cx.debug_bounds("library-caption-local-default").unwrap();
+        assert_eq!(row.size.height, px(42.));
+        assert!((name.center().y - caption.center().y).abs() <= px(1.));
+        assert!(name.right() <= caption.left());
         assert!(menu.right() <= row.right(), "{width} clipped the menu");
         for metric in [
             "host-cpu-local-default",
@@ -1545,6 +1563,10 @@ fn list_addresses_are_unique_and_disconnected_hosts_do_not_poll(cx: &mut TestApp
             "host-disk-local-default",
         ] {
             if let Some(bounds) = cx.debug_bounds(metric) {
+                assert!(
+                    (name.center().y - bounds.center().y).abs() <= px(1.),
+                    "different line: {metric}"
+                );
                 assert!(
                     bounds.right() <= menu.left() && bounds.left() > row.left() + px(120.),
                     "{metric} at {width}"
@@ -1589,7 +1611,9 @@ fn compact_cards_show_names_and_shell_without_a_third_line(cx: &mut TestAppConte
         );
     });
     click(cx, "library-list");
-    assert!(cx.debug_bounds("library-address-bucket").is_some());
+    assert!(cx.debug_bounds("library-address-bucket").is_none());
+    assert!(cx.debug_bounds("library-caption-bucket").is_some());
+    assert_eq!(cx.debug_bounds("open-bucket").unwrap().size.height, px(42.));
     click(cx, "library-grid");
     click(cx, "connection-search");
     cx.simulate_input("storage.example.com");
@@ -1654,11 +1678,17 @@ fn library_has_one_toolbar_and_uses_the_remaining_height_for_connections(cx: &mu
         }
         let list = cx.debug_bounds("library-results").unwrap();
         assert_eq!(list.bottom(), px(height));
-        assert!(list.top() >= toolbar.bottom() && list.top() <= toolbar.bottom() + px(12.));
+        let cards = cx.debug_bounds("library-group-cards").unwrap();
+        let title = cx.debug_bounds("library-results-title").unwrap();
+        assert!(cards.top() >= toolbar.bottom() && cards.bottom() <= title.top());
+        assert!(list.top() >= title.bottom() && list.top() <= title.bottom() + px(12.));
         let tools = cx.debug_bounds("glass-tools").unwrap();
         assert_eq!(tools.right(), px(width - 14.));
         assert!(list.right() < tools.left());
-        assert!(list.top() - toolbar.bottom() <= px(19.));
+        assert!(
+            list.size.height >= px(70.),
+            "connections hidden at {width} × {height}"
+        );
         assert!(cx.debug_bounds("library-notice").is_none());
         click(cx, "btn-new-profile");
         assert!(cx.debug_bounds("new-profile-modal-card").is_some());
@@ -1679,7 +1709,7 @@ fn library_has_one_toolbar_and_uses_the_remaining_height_for_connections(cx: &mu
 }
 
 #[gpui::test]
-fn protocol_groups_are_automatic_filterable_and_do_not_duplicate_pins(cx: &mut TestAppContext) {
+fn hosts_are_flat_and_filterable_and_do_not_duplicate_pins(cx: &mut TestAppContext) {
     let mut store = ProfileStore::with_starter_profiles();
     for (id, uri) in [
         ("bastion", "ssh://ops@bastion.example"),
@@ -1700,33 +1730,38 @@ fn protocol_groups_are_automatic_filterable_and_do_not_duplicate_pins(cx: &mut T
     let (view, cx) = cx.add_window_view(|_, cx| RiftApp::new(store, cx));
     cx.simulate_resize(size(px(1260.), px(780.)));
     cx.run_until_parked();
-    let mut last = px(0.);
-    for (header, entry) in [
-        ("library-protocol-local", "open-local-default"),
-        ("library-protocol-ssh", "open-bastion"),
-        ("library-protocol-smb", "open-share"),
-        ("library-protocol-s3", "open-archive"),
+    for header in [
+        "library-protocol-local",
+        "library-protocol-ssh",
+        "library-protocol-smb",
+        "library-protocol-s3",
+        "library-group-cards",
     ] {
-        let title = cx.debug_bounds(header).unwrap();
-        let tile = cx.debug_bounds(entry).unwrap();
-        assert!(last < title.top() && title.bottom() < tile.top());
-        last = tile.bottom();
+        assert!(cx.debug_bounds(header).is_none(), "{header}");
     }
-    assert!(cx.debug_bounds("library-other").is_none());
-    click(cx, "library-protocol-s3");
-    assert!(cx.debug_bounds("open-archive").is_none());
+    for item in [
+        "open-local-default",
+        "open-bastion",
+        "open-archive",
+        "open-share",
+    ] {
+        assert!(cx.debug_bounds(item).is_some(), "{item}");
+    }
     click(cx, "connection-search");
     cx.simulate_input("storage.example.com");
     cx.run_until_parked();
     assert!(cx.debug_bounds("open-archive").is_some());
-    assert!(cx.debug_bounds("library-protocol-ssh").is_none());
+    assert!(cx.debug_bounds("open-bastion").is_none());
     click(cx, "clear-search");
-    assert!(cx.debug_bounds("open-archive").is_none());
-    click(cx, "library-protocol-s3");
+    assert!(cx.debug_bounds("open-bastion").is_some());
     click(cx, "profile-more-bastion");
     click(cx, "pin-bastion");
     click(cx, "library-list");
-    assert!(cx.debug_bounds("library-pinned").is_some());
+    assert!(cx.debug_bounds("library-pin-bastion").is_some());
+    assert!(
+        cx.debug_bounds("open-bastion").unwrap().top()
+            < cx.debug_bounds("open-archive").unwrap().top()
+    );
     assert!(cx.debug_bounds("library-protocol-ssh").is_none());
     assert!(
         cx.debug_bounds("open-archive").unwrap().top()
@@ -1905,24 +1940,62 @@ fn shared_groups() -> ProfileStore {
 }
 
 #[gpui::test]
+fn paging_through_group_cards_does_not_reorder_or_filter_hosts(cx: &mut TestAppContext) {
+    let mut store = shared_groups();
+    for i in 1..=10 {
+        store.create_group(&format!("Team {i:02}")).unwrap();
+    }
+    let (_view, cx) = cx.add_window_view(|_, cx| RiftApp::new(store, cx));
+    cx.simulate_resize(size(px(900.), px(700.)));
+    cx.run_until_parked();
+    let bar = cx.debug_bounds("library-group-cards").unwrap();
+    let first = "group-card-name-Team 01";
+    assert!(bar.contains(&cx.debug_bounds(first).unwrap().center()));
+    let row = cx.debug_bounds("open-gw").unwrap();
+    for _ in 0..7 {
+        click(cx, "groups-next");
+    }
+    assert!(bar.contains(&cx.debug_bounds("group-card-none").unwrap().center()));
+    assert_eq!(row, cx.debug_bounds("open-gw").unwrap());
+    for _ in 0..7 {
+        click(cx, "groups-prev");
+    }
+    assert!(bar.contains(&cx.debug_bounds(first).unwrap().center()));
+    click(cx, first);
+    assert!(cx.debug_bounds("open-gw").is_none());
+    click(cx, first);
+    assert_eq!(row, cx.debug_bounds("open-gw").unwrap());
+}
+
+#[gpui::test]
 fn independent_library_groups_and_protocol_filters_work_together(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(|_, cx| RiftApp::new(shared_groups(), cx));
     cx.simulate_resize(size(px(1260.), px(780.)));
     cx.run_until_parked();
+    let bar = cx.debug_bounds("library-group-cards").unwrap();
     for id in [
-        "profile-group-研发",
-        "profile-group-运维",
-        "library-ungrouped",
+        "group-card-name-研发",
+        "group-card-name-运维",
+        "group-card-none",
     ] {
-        assert!(cx.debug_bounds(id).is_some(), "{id}");
+        assert!(bar.contains(&cx.debug_bounds(id).unwrap().center()), "{id}");
+    }
+    for id in [
+        "open-node",
+        "open-gw",
+        "open-bucket",
+        "open-share",
+        "open-local-default",
+    ] {
+        assert!(cx.debug_bounds(id).unwrap().top() > bar.bottom());
     }
     assert!(cx.debug_bounds("library-protocol-ssh").is_none());
-    click(cx, "group-menu");
-    click(cx, "organize-protocols");
-    assert!(cx.debug_bounds("library-protocol-ssh").is_some());
-    assert!(cx.debug_bounds("profile-group-研发").is_none());
-    click(cx, "group-menu");
-    click(cx, "organize-groups");
+    assert!(cx.debug_bounds("library-folders").is_none());
+    click(cx, "group-card-name-运维");
+    assert!(cx.debug_bounds("open-gw").is_some());
+    assert!(cx.debug_bounds("open-node").is_none());
+    click(cx, "clear-group");
+    assert!(cx.debug_bounds("open-node").is_some());
     click(cx, "group-menu");
     click(cx, "group-option-研发");
     for id in ["open-node", "open-bucket", "open-share"] {
@@ -2320,16 +2393,16 @@ fn library_rail_filters_the_catalog_without_changing_session_layout(cx: &mut Tes
     cx.run_until_parked();
     let rail = cx.debug_bounds("library-sidebar").unwrap();
     assert!(rail.contains(&cx.debug_bounds("library-credentials").unwrap().center()));
-    click(cx, "catalog-group-2"); // 日常
+    click(cx, "group-card-name-日常");
     assert!(cx.debug_bounds("open-local").is_some());
     assert!(cx.debug_bounds("open-project").is_none());
     click(cx, "library-credentials");
     assert!(cx.debug_bounds("keychain-page").is_some());
     for id in [
         "group-menu",
-        "catalog-group-0",
-        "catalog-group-2",
-        "catalog-group-3",
+        "library-group-cards",
+        "group-card-name-日常",
+        "group-card-name-研发",
     ] {
         assert!(
             cx.debug_bounds(id).is_none(),
@@ -2339,7 +2412,7 @@ fn library_rail_filters_the_catalog_without_changing_session_layout(cx: &mut Tes
     click(cx, "library-connections");
     assert!(cx.debug_bounds("open-local").is_some());
     assert!(cx.debug_bounds("open-project").is_none());
-    click(cx, "catalog-group-3"); // 研发
+    click(cx, "group-card-name-研发");
     assert!(cx.debug_bounds("open-project").is_some());
     assert!(cx.debug_bounds("open-local").is_none());
     cx.simulate_resize(size(px(650.), px(420.)));

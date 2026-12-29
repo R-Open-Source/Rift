@@ -166,10 +166,13 @@ impl RiftApp {
     /// (ideal for headless GPUI integration tests).
     pub fn with_dependencies(
         store: ProfileStore,
-        settings: SettingsStore,
+        mut settings: SettingsStore,
         launcher: Arc<dyn TerminalLauncher>,
         cx: &mut Context<Self>,
     ) -> Self {
+        for hint in settings.settings_mut().ssh_hardware.values_mut() {
+            rift_desktop::host_hardware::normalize_cache(hint);
+        }
         let registry = build_desktop_registry();
         let detected_terminals = Vec::new();
         let pty_dirty = Arc::new(AtomicBool::new(false));

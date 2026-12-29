@@ -838,18 +838,20 @@ fn ssh_system_icon_is_learned_once_per_login_and_cached_for_the_library(cx: &mut
     click(cx, "show-connections");
     click(cx, "library-list");
     for id in [
-        "host-cpu-machine-AMD EPYC 7763",
-        "host-gpu-machine-RTX 4090 ×2",
-        "host-memory-machine-128 GB · DDR4",
-        "host-disk-machine-Samsung 990 PRO · 2 TB",
+        "host-cpu-machine-EPYC 7763 64C",
+        "host-gpu-machine-GeForce RTX 4090 ×2",
+        "host-memory-machine-128 GB DDR4",
+        "host-disk-machine-SSD ×2 (2 TB) · RAID 1",
         "host-latency-machine",
     ] {
         assert!(cx.debug_bounds(id).is_some(), "missing {id}");
     }
-    click(cx, "library-protocol-ssh");
+    click(cx, "filter-menu");
+    click(cx, "filter-s3");
     assert!(cx.debug_bounds("host-cpu-machine").is_none());
-    click(cx, "library-protocol-ssh");
-    assert!(cx.debug_bounds("host-cpu-machine-AMD EPYC 7763").is_some());
+    click(cx, "filter-menu");
+    click(cx, "filter-all");
+    assert!(cx.debug_bounds("host-cpu-machine-EPYC 7763 64C").is_some());
     for _ in 0..3 {
         cx.executor().advance_clock(Duration::from_secs(30));
         cx.run_until_parked();
@@ -899,12 +901,17 @@ fn ssh_system_icon_is_learned_once_per_login_and_cached_for_the_library(cx: &mut
     let details = saved.settings().ssh_hardware.values().next().unwrap();
     assert_eq!(details.cpu, "AMD EPYC 7763 64-Core Processor");
     assert_eq!(details.gpu, "NVIDIA GeForce RTX 4090 ×2");
-    assert!(cx.debug_bounds("host-cpu-machine-AMD EPYC 7763").is_some());
-    assert!(cx.debug_bounds("host-latency-machine").is_none());
+    assert!(cx.debug_bounds("host-cpu-machine-EPYC 7763 64C").is_some());
+    assert_eq!(details.drives.count(), 2);
+    assert_eq!(details.drives.ssd, 2);
+    assert!(details.drives.raid.contains("RAID 1"));
+    assert!(details.last_rtt_ms.is_some());
+    assert!(cx.debug_bounds("host-latency-machine").is_some());
     assert_eq!(count("a.hardware-checks"), 2);
     let raw = std::fs::read_to_string(&prefs).unwrap();
     assert!(!raw.contains("127.0.0.1") && !raw.contains("fixture"));
-    assert!(!raw.contains("rtt") && !raw.contains("latency"));
+    assert!(raw.contains("last_rtt_ms"));
+    assert!(raw.contains("ssd = 2"));
     view.update(cx, |app, _| app.delete_profile("machine"));
     let after_delete = SettingsStore::load_from_path(&prefs).unwrap();
     assert!(after_delete.settings().ssh_hardware.is_empty());

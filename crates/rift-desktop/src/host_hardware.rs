@@ -11,7 +11,7 @@ use std::{
 pub struct Identification {
     pub system: Option<crate::host_system::HostSystem>,
     pub hardware: HostHardware,
-    /// One round trip after login; never persisted or presented as live data.
+    /// One round trip during this login. Not a live measurement.
     pub initial_rtt: Option<Duration>,
 }
 
@@ -37,11 +37,11 @@ fn label(s: &str) -> Option<String> {
     Some(s)
 }
 
-fn capacity(n: u64, memory: bool) -> String {
+fn capacity(n: u64) -> String {
     if n == 0 {
         return String::new();
     }
-    let unit = if memory { 1024. } else { 1000. };
+    let unit = 1024.;
     let mut value = n as f64;
     let mut suffix = "B";
     for name in ["KB", "MB", "GB", "TB", "PB"] {
@@ -55,20 +55,115 @@ fn capacity(n: u64, memory: bool) -> String {
     format!("{} {suffix}", digits.trim_end_matches(".0"))
 }
 
+// lspci also lists the emulated framebuffers of virtual machines. A PCI ID
+// or a software adapter is not a useful GPU model, even in a mixed system.
+fn usable_gpu(model: &str) -> bool {
+    let name = model
+        .split(" ×")
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    if name.is_empty()
+        || matches!(
+            name.as_str(),
+            "unknown" | "n/a" | "vga" | "display" | "gpu" | "graphics" | "none"
+        )
+    {
+        return false;
+    }
+    let placeholder = name.split_whitespace().any(|part| {
+        let part = part.trim_matches(['[', ']', '(', ')']);
+        part == "device"
+            || part.split_once(':').is_some_and(|(vendor, device)| {
+                [vendor, device]
+                    .iter()
+                    .all(|v| v.len() == 4 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+            })
+    });
+    !placeholder
+        && ![
+            "virtio",
+            "qemu",
+            "qxl",
+            "bochs",
+            "vmware",
+            "virtualbox",
+            "vbox",
+            "virtual display",
+            "virtual video",
+            "virtual gpu",
+            "parallels",
+            "hyper-v",
+            "hyperv",
+            "aspeed",
+            "mgag200",
+            "basic display",
+            "remote display",
+            "basic render",
+            "llvmpipe",
+            "vgem",
+            "cirrus logic gd",
+            "虚拟显示",
+            "基本显示",
+            "远程显示",
+            "基本呈现",
+        ]
+        .iter()
+        .any(|s| name.contains(s))
+}
+
+fn generation(value: &str) -> Option<String> {
+    let text = value.split_whitespace().next()?.to_ascii_uppercase();
+    let kind = text.strip_prefix("LP").unwrap_or(&text);
+    let suffix = kind.strip_prefix("DDR")?;
+    (suffix.is_empty()
+        || matches!(
+            suffix.as_bytes(),
+            [b'1'..=b'9'] | [b'1'..=b'9', b'X' | b'L' | b'U' | b'E']
+        ))
+    .then_some(text)
+}
+
+/// Also applied to version 0.2.2 hints before the first paint. A hardware
+/// refresh is not required just to hide a PCI placeholder or DIMM part number.
+pub fn normalize_cache(data: &mut HostHardware) {
+    data.gpu = data
+        .gpu
+        .split(" / ")
+        .filter(|model| usable_gpu(model))
+        .collect::<Vec<_>>()
+        .join(" / ");
+    let mut parts = data.memory.split('·').map(str::trim);
+    let first = parts.next().unwrap_or_default();
+    let size = first
+        .split_once(' ')
+        .filter(|(n, unit)| {
+            matches!(*unit, "B" | "KB" | "MB" | "GB" | "TB" | "PB")
+                && n.parse::<f32>().is_ok_and(|v| v.is_finite() && v > 0.)
+        })
+        .map(|_| first);
+    let kind = generation(first).or_else(|| parts.find_map(generation));
+    data.memory = [size, kind.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
+}
+
 fn parse(text: &str) -> HostHardware {
     let mut data = HostHardware::default();
     let mut gpu_models: Vec<(String, usize)> = vec![];
     let mut ram = 0;
     let mut ram_type = String::new();
-    let mut ram_part = String::new();
     let mut cores = None;
-    let (mut bytes, mut volume) = (0, 0);
     for (key, raw) in text.lines().take(48).filter_map(|s| s.split_once(' ')) {
         let Some(value) = label(raw) else { continue };
         let count = || value.parse::<u64>().ok().filter(|n| *n > 0);
         match key {
             "cpu" if data.cpu.is_empty() => data.cpu = value,
-            "gpu" => {
+            "cpu-cores" => data.cpu_cores = count().filter(|n| *n <= 1_048_576).map(|n| n as u32),
+            "gpu" if usable_gpu(&value) => {
                 if let Some((_, n)) = gpu_models.iter_mut().find(|(s, _)| s == &value) {
                     *n += 1;
                 } else if gpu_models.len() < 4 {
@@ -77,46 +172,73 @@ fn parse(text: &str) -> HostHardware {
             }
             "gpu-cores" => cores = count().filter(|v| *v < 4096),
             "ram" => ram = count().unwrap_or(ram),
-            "ram-type" => ram_type = value,
-            "ram-model" => ram_part = value,
-            "disk" => data.disk = value,
-            "bytes" => bytes = count().unwrap_or(0),
-            "volume" => volume = count().unwrap_or(0),
+            "ram-type" => ram_type = generation(&value).unwrap_or_default(),
+            "drives" => {
+                let mut counts = value.split_whitespace().map(str::parse::<u16>);
+                if let (Some(Ok(ssd)), Some(Ok(hdd)), Some(Ok(unknown)), None) =
+                    (counts.next(), counts.next(), counts.next(), counts.next())
+                {
+                    data.drives.ssd = ssd;
+                    data.drives.hdd = hdd;
+                    data.drives.unknown = unknown;
+                }
+            }
+            "drive-bytes" => {
+                let mut sizes = value.split_whitespace().map(str::parse::<u64>);
+                if let (Some(Ok(ssd)), Some(Ok(hdd)), Some(Ok(unknown)), Some(Ok(logical)), None) = (
+                    sizes.next(),
+                    sizes.next(),
+                    sizes.next(),
+                    sizes.next(),
+                    sizes.next(),
+                ) && [ssd, hdd, unknown, logical]
+                    .iter()
+                    .all(|v| *v <= i64::MAX as u64)
+                {
+                    data.drives.ssd_bytes = ssd;
+                    data.drives.hdd_bytes = hdd;
+                    data.drives.unknown_bytes = unknown;
+                    data.drives.logical_bytes = logical;
+                }
+            }
+            "raid" => {
+                let level = value.to_ascii_lowercase();
+                let text = match level.strip_prefix("raid").unwrap_or(&level).trim() {
+                    n @ ("0" | "1" | "4" | "5" | "6" | "10" | "50" | "60" | "0+1" | "1+0") => {
+                        format!("RAID {n}")
+                    }
+                    "controller" => "RAID".to_string(),
+                    // Storage Spaces identifies its layout but does not promise
+                    // equivalence to a particular numbered RAID level.
+                    "mirror" => "镜像".to_string(),
+                    "parity" => "奇偶校验".to_string(),
+                    "dual-parity" => "双校验".to_string(),
+                    "stripe" => "条带".to_string(),
+                    _ => continue,
+                };
+                data.drives.raid.insert(text);
+            }
             _ => {}
         }
     }
-    if data.cpu.starts_with("Apple M") && ram_type.is_empty() {
-        ram_type = "统一内存".into();
-    }
     data.gpu = gpu_models
         .into_iter()
-        .map(|(name, n)| {
+        .filter_map(|(name, n)| {
             if n > 1 {
-                format!("{name} ×{n}")
-            } else if let Some(cores) = cores
-                && name == data.cpu
-                && name.starts_with("Apple M")
-            {
-                format!("{cores} 核集成图形")
+                Some(format!("{name} ×{n}"))
+            } else if name == data.cpu && name.starts_with("Apple M") {
+                cores.map(|count| format!("{count} 核集成图形"))
             } else {
-                name
+                Some(name)
             }
         })
         .collect::<Vec<_>>()
         .join(" / ");
-    data.memory = [capacity(ram, true), ram_type, ram_part]
+    data.memory = [capacity(ram), ram_type]
         .into_iter()
         .filter(|v| !v.is_empty())
         .collect::<Vec<_>>()
         .join(" · ");
-    if bytes != 0 {
-        if !data.disk.is_empty() {
-            data.disk.push_str(" · ");
-        }
-        data.disk.push_str(&capacity(bytes, false));
-    } else if data.disk.is_empty() && volume > 0 {
-        data.disk = format!("系统卷 · {}", capacity(volume, false));
-    }
     data
 }
 
@@ -265,20 +387,142 @@ mod tests {
     use super::*;
 
     #[test]
-    fn product_names_and_capacities_not_utilization() {
+    fn hardware_uses_whole_disk_counts_and_memory_generation_only() {
         let info = parse(
-            "cpu AMD Ryzen 9 9950X 16-Core Processor\ngpu NVIDIA GeForce RTX 4090\ngpu NVIDIA GeForce RTX 4090\nram 68719476736\nram-type DDR5\nram-model HX-6000\ndisk Samsung SSD 990 PRO\nbytes 2000398934016\n",
+            "cpu AMD Ryzen 9 9950X 16-Core Processor\ngpu NVIDIA GeForce RTX 4090\ngpu Device 1234:1111\ngpu NVIDIA GeForce RTX 4090\nram 68719476736\nram-type DDR5\nram-model HX-6000\ndrives 2 1 0\n",
         );
         assert_eq!(info.cpu, "AMD Ryzen 9 9950X 16-Core Processor");
         assert_eq!(info.gpu, "NVIDIA GeForce RTX 4090 ×2");
-        assert_eq!(info.memory, "64 GB · DDR5 · HX-6000");
-        assert_eq!(info.disk, "Samsung SSD 990 PRO · 2 TB");
+        assert_eq!(info.memory, "64 GB · DDR5");
+        assert_eq!(info.drives.count(), 3);
         let mac = parse(
-            "cpu Apple M4 Pro\ngpu Apple M4 Pro\ngpu-cores 20\nram 25769803776\ndisk APPLE SSD AP1024Z\nbytes 1000555581440\n",
+            "cpu Apple M5 Pro\ngpu Apple M5 Pro\ngpu-cores 16\nram 25769803776\nram-type LPDDR5X\ndrives 1 0 0\n",
         );
-        assert_eq!(mac.memory, "24 GB · 统一内存");
-        assert_eq!(mac.gpu, "20 核集成图形");
-        assert_eq!(mac.disk, "APPLE SSD AP1024Z · 1 TB");
+        assert_eq!(mac.memory, "24 GB · LPDDR5X");
+        assert_eq!(mac.gpu, "16 核集成图形");
+        assert_eq!(mac.drives.count(), 1);
+        let vm = parse(
+            "cpu AMD Ryzen 9 9950X\ngpu Device 1234:1111\nram 17179869184\nram-model MTC20C2085S1EC48BA1\ndisk QEMU HARDDISK\nbytes 299759390720\nvolume 18000000000\n",
+        );
+        assert!(vm.gpu.is_empty());
+        assert_eq!(vm.memory, "16 GB");
+        assert_eq!(vm.drives.count(), 0);
+        for raw in ["0", "-1", "4294967296", "NaN"] {
+            assert_eq!(parse(&format!("drives {raw} 0 0")).drives.count(), 0);
+        }
+    }
+
+    #[test]
+    fn disk_types_and_raid_levels_are_orthogonal() {
+        let host = parse(
+            "drives 2 4 1\nraid raid1\nraid 1\nraid RAID5\nraid linear\nraid controller\nraid garbage\n",
+        );
+        assert_eq!(host.drives.count(), 7);
+        assert_eq!(host.drives.ssd, 2);
+        assert_eq!(host.drives.hdd, 4);
+        assert_eq!(host.drives.unknown, 1);
+        assert_eq!(
+            host.drives.raid,
+            ["RAID", "RAID 1", "RAID 5"]
+                .into_iter()
+                .map(String::from)
+                .collect()
+        );
+        let ctl = parse("raid controller\n");
+        assert_eq!(ctl.drives.count(), 0);
+        assert!(ctl.drives.raid.contains("RAID"));
+        let spaces = parse("drives 0 2 0\nraid mirror\nraid stripe\n");
+        assert!(spaces.drives.raid.contains("镜像"));
+        assert!(spaces.drives.raid.contains("条带"));
+        assert!(!spaces.drives.raid.contains("RAID 1"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn shell_counts_members_without_mistaking_partitions_arrays_or_vms_for_ssds() {
+        let fixture = r#"
+uname() { echo Linux; }
+udevadm() { :; }
+lscpu() { printf '0,0\n0,0\n0,1\n0,1\n1,0\n1,0\n'; }
+lsblk() {
+   cat <<'DRIVES'
+nvme0n1 disk 4096 0 NVMe
+nvme0n1p1 part 4096 0 part
+md0 raid1 4000 0
+nvme0n1 disk 4096 0 NVMe
+nvme1n1 disk 4096 0 NVMe
+md0 raid1 4000 0
+sda disk 16384 1 Sata
+sdb disk 4096 1 QEMU\x20HARDDISK
+sdc disk 4096 0 RAID\x2010
+sdd disk 4096 1 MegaRAID\x209361
+sde disk 4096 0 LOGICAL\x20VOLUME
+vda disk 4096 0
+loop0 loop 1024 0
+zram0 disk 4096 0
+sdf disk 0 1
+DRIVES
+}
+"#;
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", &format!("{fixture}\n{SCRIPT}"), "rift"]);
+        let hardware = identify(command, false).unwrap().hardware;
+        assert_eq!(hardware.cpu_cores, Some(3));
+        let drives = hardware.drives;
+        assert_eq!((drives.ssd, drives.hdd, drives.unknown), (2, 1, 2));
+        assert_eq!(drives.ssd_bytes, 8192);
+        assert_eq!(drives.hdd_bytes, 16384);
+        assert_eq!(drives.unknown_bytes, 8192);
+        assert_eq!(drives.logical_bytes, 3 * 4096);
+        for layout in ["RAID", "RAID 1", "RAID 10"] {
+            assert!(drives.raid.contains(layout), "{drives:?}");
+        }
+    }
+
+    #[test]
+    fn cached_labels_and_pci_fallbacks_do_not_expose_non_devices() {
+        for value in [
+            "Device 1234:1111",
+            "Device 1111",
+            "1234:1111",
+            "Red Hat, Inc. Virtio GPU",
+            "Red Hat, Inc. QXL paravirtual graphic card",
+            "VMware SVGA II Adapter",
+            "VirtualBox Graphics Adapter",
+            "ASPEED Graphics Family",
+            "Microsoft Basic Display Adapter",
+            "Microsoft 基本显示适配器",
+            "Bochs VGA",
+            "Intel Corporation Device 46a6",
+            "llvmpipe (LLVM 20)",
+        ] {
+            assert!(!usable_gpu(value), "{value}");
+            let mut old = HostHardware {
+                gpu: value.into(),
+                memory: "16 GB · DDR4 · PART-NUMBER".into(),
+                ..Default::default()
+            };
+            normalize_cache(&mut old);
+            assert!(old.gpu.is_empty(), "{value}");
+            assert_eq!(old.memory, "16 GB · DDR4");
+        }
+        let mut old = HostHardware {
+            gpu: "Device 1234:1111 / NVIDIA RTX 5000 ×2".into(),
+            memory: "24 GB · 统一内存".into(),
+            ..Default::default()
+        };
+        normalize_cache(&mut old);
+        assert_eq!(old.gpu, "NVIDIA RTX 5000 ×2");
+        assert_eq!(old.memory, "24 GB");
+        for value in [
+            "AMD Radeon RX 7900 XTX",
+            "16 核集成图形",
+            "Intel UHD Graphics 770",
+            "NVIDIA A100-SXM4-80GB",
+            "Intel Arc B580",
+        ] {
+            assert!(usable_gpu(value), "{value}");
+        }
     }
 
     #[test]
@@ -287,10 +531,7 @@ mod tests {
             "cpu \x1b[31mignored\ngpu unknown\nram 0\nbytes -2\nram-model To be filled by O.E.M.\nserial private\n",
         );
         assert_eq!(info, HostHardware::default());
-        assert_eq!(
-            parse("cpu VM\ngpu Arc A770\nvolume 90000000000\n").disk,
-            "系统卷 · 90 GB"
-        );
+        assert_eq!(parse("cpu VM\nvolume 90000000000\n").drives.count(), 0);
         assert!(parse(&format!("gpu {}", "X".repeat(257))).gpu.is_empty());
         assert!(parse("cpu \u{202e}text").cpu.is_empty());
     }
@@ -310,7 +551,7 @@ mod tests {
         let result = identify(command, true).expect("system reply");
         assert!(result.initial_rtt.is_some());
         assert!(!result.hardware.memory.is_empty(), "{result:?}");
-        assert!(!result.hardware.disk.is_empty(), "{result:?}");
+        assert_eq!(result.hardware.drives, local().drives);
         let cached = local();
         assert!(std::ptr::eq(cached, local()));
         assert_eq!(result.hardware.cpu, cached.cpu);

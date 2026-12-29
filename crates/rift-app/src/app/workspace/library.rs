@@ -1,7 +1,6 @@
 //! The connection library occupies the workspace when no tab is being viewed.
 //! It neither owns a session nor alters the user's sidebar preference.
 use super::*;
-use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum Section {
@@ -13,49 +12,9 @@ enum Section {
 
 #[derive(Default)]
 pub(super) struct Library {
-    collapsed: BTreeSet<Group>,
     scroll: ScrollHandle,
     cursor: Option<String>,
     section: Section,
-}
-
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum Group {
-    Pinned,
-    Named(String),
-    Ungrouped,
-    Protocol(ProtocolKind),
-}
-
-impl Group {
-    fn name(&self) -> &str {
-        match self {
-            Self::Pinned => "已置顶",
-            Self::Named(label) => label,
-            Self::Ungrouped => "未分组",
-            Self::Protocol(kind) => match kind {
-                ProtocolKind::LocalTerminal => "本机",
-                ProtocolKind::Ssh => "SSH 主机",
-                ProtocolKind::Sftp => "SFTP",
-                ProtocolKind::Smb => "SMB 共享",
-                ProtocolKind::S3 => "S3 存储",
-            },
-        }
-    }
-
-    fn selector(&self) -> String {
-        match self {
-            Self::Pinned => "library-pinned".into(),
-            Self::Named(name) => format!("profile-group-{name}"),
-            Self::Ungrouped => "library-ungrouped".into(),
-            Self::Protocol(kind) => format!("library-protocol-{}", kind.scheme()),
-        }
-    }
-}
-
-enum Row<'a> {
-    Group(Group, usize, bool),
-    Connections(Vec<&'a ConnectionProfile>),
 }
 
 #[derive(Clone, Copy)]
@@ -199,7 +158,6 @@ impl RiftApp {
         let pins = &mut self.settings.settings_mut().pinned_profiles;
         if !pins.remove(id) {
             pins.insert(id.to_string());
-            self.ui.library.collapsed.remove(&Group::Pinned);
         }
         self.persist_settings();
         self.reset_library_cursor();
@@ -279,64 +237,19 @@ impl RiftApp {
         cx.notify();
     }
 
-    fn library_rows(&self, columns: usize) -> (Vec<Row<'_>>, usize) {
+    /// A group is a filter, not a section in the results. Keyboard navigation
+    /// and both views use this same ordering. Search already ranks all matches.
+    fn library_profiles(&self) -> Vec<&ConnectionProfile> {
         let mut profiles = self
             .store
             .filter(self.filter.as_option(), &self.search_query);
-        profiles.retain(|profile| self.ui.groups.matches(profile));
-        let total = profiles.len();
-        let mut groups = BTreeMap::new();
-        let searching = !self.search_query.trim().is_empty();
-        let pins = &self.settings.settings().pinned_profiles;
-        let by_group = self.library_by_group();
-        for (rank, p) in profiles.into_iter().enumerate() {
-            let group = if pins.contains(&p.id) {
-                Group::Pinned
-            } else if by_group {
-                p.group.clone().map_or(Group::Ungrouped, Group::Named)
-            } else {
-                Group::Protocol(p.kind())
-            };
-            // The store puts the best match first. Keep each group intact
-            // and let its strongest result decide its position in a search.
-            groups
-                .entry(group)
-                .or_insert_with(|| (rank, Vec::new()))
-                .1
-                .push(p);
+        profiles.retain(|p| self.ui.groups.matches(p));
+        if self.search_query.trim().is_empty() {
+            let pins = &self.settings.settings().pinned_profiles;
+            profiles
+                .sort_by_cached_key(|p| (!pins.contains(&p.id), p.display_name().to_lowercase()));
         }
-        // Filtering already identifies a single protocol. An explicit search
-        // temporarily reveals matches without changing the stored collapse state.
-        let filtered = if by_group {
-            self.ui.groups.filtered()
-        } else {
-            self.filter != ProtocolFilter::All
-        };
-        let grouped = !filtered || groups.len() > 1 || groups.contains_key(&Group::Pinned);
-        let mut rows = Vec::new();
-        let mut groups: Vec<_> = groups.into_iter().collect();
-        if searching {
-            groups.sort_by_key(|(_, (rank, _))| *rank);
-        }
-        for (group, (_, mut profiles)) in groups {
-            if grouped {
-                let collapsed = self.ui.library.collapsed.contains(&group)
-                    && self.search_query.trim().is_empty();
-                rows.push(Row::Group(group, profiles.len(), collapsed));
-                if collapsed {
-                    continue;
-                }
-            }
-            if !searching {
-                profiles.sort_by_cached_key(|p| p.name.to_lowercase());
-            }
-            rows.extend(
-                profiles
-                    .chunks(columns)
-                    .map(|chunk| Row::Connections(chunk.to_vec())),
-            );
-        }
-        (rows, total)
+        profiles
     }
 
     pub(super) fn handle_library_key(
@@ -402,13 +315,12 @@ impl RiftApp {
             width - sidebar_size(width, self.sidebar_collapsed()) - self.catalog_rail_width(width),
             self.settings.settings().connection_list_view,
         );
-        let (rows, _) = self.library_rows(layout.columns);
-        let mut results = Vec::new();
-        for (row_idx, row) in rows.iter().enumerate() {
-            if let Row::Connections(profiles) = row {
-                results.extend(profiles.iter().map(|p| (row_idx, p.id.as_str())));
-            }
-        }
+        let results: Vec<_> = self
+            .library_profiles()
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| (i / layout.columns, p.id.as_str()))
+            .collect();
         if results.is_empty() {
             return true;
         }
@@ -478,10 +390,7 @@ impl RiftApp {
                         .pt(px(10.))
                         .pb(px(12.))
                         .gap(px(18.))
-                        .child(self.library_sections(rail - 14., true, p, cx))
-                        .when(self.ui.library.section == Section::Connections, |s| {
-                            s.child(self.library_group_links(p, cx))
-                        }),
+                        .child(self.library_sections(rail - 14., true, p, cx)),
                 )
             })
             .child(
@@ -771,7 +680,7 @@ impl RiftApp {
                 );
         }
         let filter = self.filter.as_option();
-        let filtering = filter.is_some() || (tiny && self.ui.groups.filtered());
+        let filtering = filter.is_some();
         let filter_btn = element("filter-menu")
             .flex()
             .flex_shrink_0()
@@ -808,7 +717,7 @@ impl RiftApp {
             .on_click(cx.listener(move |app, e: &ClickEvent, _, cx| {
                 app.open_menu(
                     Menu::Protocol {
-                        include_groups: tiny,
+                        include_groups: tiny && !app.has_group_cards(),
                         include_layout: fold_layout,
                     },
                     e.position() + point(px(18.), px(16.)),
@@ -891,7 +800,7 @@ impl RiftApp {
                 cx.notify();
             }));
         toolbar
-            .when(!rail && !tiny, |s| {
+            .when(!self.has_group_cards() && !tiny, |s| {
                 s.child(self.groups_button(width, p, cx))
             })
             .child(filter_btn)
@@ -926,6 +835,7 @@ impl RiftApp {
         };
         let status = self.library_status(profile, p);
         let address = match &profile.config {
+            ConnectionConfig::S3(_) => String::new(),
             ConnectionConfig::LocalTerminal(config) => config
                 .working_dir
                 .as_ref()
@@ -959,7 +869,7 @@ impl RiftApp {
         } else {
             p.bg_surface
         };
-        let primary = div()
+        let primary = element(format!("library-name-{}", profile.id))
             .flex()
             .items_center()
             .min_w(px(0.))
@@ -973,8 +883,22 @@ impl RiftApp {
                     .text_color(p.text_primary)
                     .child(name),
             )
-            .when_some(status, |s, (_, color)| s.child(dot(color)));
-        let badge_size = if list { 32. } else { 36. };
+            .when_some(status, |s, (_, color)| s.child(dot(color)))
+            .when(
+                self.settings
+                    .settings()
+                    .pinned_profiles
+                    .contains(&profile.id),
+                |s| {
+                    let pin_id = format!("library-pin-{}", profile.id);
+                    s.child(
+                        Icon::Pin
+                            .draw(13., p.accent)
+                            .debug_selector(move || pin_id.clone()),
+                    )
+                },
+            );
+        let badge_size = if list { 26. } else { 36. };
         let glyph = self.profile_glyph(profile);
         let mark = div()
             .size(px(badge_size))
@@ -984,7 +908,7 @@ impl RiftApp {
             .justify_center()
             .rounded(px(9.))
             .bg(badge)
-            .child(glyph.draw(if list { 18. } else { 20. }, fg));
+            .child(glyph.draw(if list { 16. } else { 20. }, fg));
         let options = icon_button(
             format!("profile-more-{id}"),
             Icon::More,
@@ -997,7 +921,7 @@ impl RiftApp {
             }),
         )
         .size(px(26.));
-        let caption = div()
+        let caption = element(format!("library-caption-{}", profile.id))
             .flex()
             .items_center()
             .gap(px(7.))
@@ -1066,9 +990,9 @@ impl RiftApp {
                     app.activate_connection(&open_id, window, cx)
                 }));
         entry = entry
-            .h(px(if list { 54. } else { 68. }))
+            .h(px(if list { 42. } else { 68. }))
             .items_center()
-            .gap(px(11.))
+            .gap(px(if list { 10. } else { 11. }))
             .px(px(if list { 10. } else { 14. }))
             .child(mark);
         entry = entry
@@ -1077,78 +1001,14 @@ impl RiftApp {
                     .flex_1()
                     .min_w(px(0.))
                     .flex()
-                    .flex_col()
-                    .gap(px(1.))
+                    .when(list, |s| s.items_center().gap(px(10.)))
+                    .when(!list, |s| s.flex_col().gap(px(1.)))
                     .child(primary)
                     .child(caption),
             )
             .when_some(specs, |s, specs| s.child(specs))
             .child(options);
         entry.into_any_element()
-    }
-
-    fn library_group(
-        &self,
-        group: Group,
-        count: usize,
-        collapsed: bool,
-        p: ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let label = group.name().to_owned();
-        let searching = !self.search_query.trim().is_empty();
-        element(group.selector())
-            .h(px(32.))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap(px(7.))
-            .text_color(p.text_secondary)
-            .text_size(px(13.))
-            .when(!searching, |s| {
-                s.button_motion()
-                    .hover(move |s| s.text_color(p.text_primary))
-                    .child(
-                        (if collapsed { Icon::Chevron } else { Icon::Down })
-                            .draw(14., p.text_muted),
-                    )
-            })
-            .when(group == Group::Pinned, |s| {
-                s.child(Icon::Pin.draw(15., p.accent))
-            })
-            .when(matches!(group, Group::Named(_)), |s| {
-                s.child(Icon::Folder.draw(15., p.accent))
-            })
-            .child(
-                div()
-                    .font_weight(FontWeight::MEDIUM)
-                    .truncate()
-                    .child(label),
-            )
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(p.text_muted)
-                    .child(count.to_string()),
-            )
-            .child(
-                div()
-                    .ml(px(6.))
-                    .h(px(1.))
-                    .flex_1()
-                    .bg(p.border.opacity(0.75)),
-            )
-            .on_click(cx.listener(move |app, _, _, cx| {
-                if searching {
-                    return;
-                }
-                if !app.ui.library.collapsed.remove(&group) {
-                    app.ui.library.collapsed.insert(group.clone());
-                }
-                app.ui.library.cursor = None;
-                cx.notify();
-            }))
-            .into_any_element()
     }
 
     pub(super) fn render_library(
@@ -1158,7 +1018,8 @@ impl RiftApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let layout = Layout::new(width, self.settings.settings().connection_list_view);
-        let (rows, total) = self.library_rows(layout.columns);
+        let profiles = self.library_profiles();
+        let total = profiles.len();
         let all = self.store.profiles().len();
         let mut body = element("connection-library")
             .flex_1()
@@ -1209,6 +1070,9 @@ impl RiftApp {
                     ),
             );
         }
+        if self.has_group_cards() {
+            body = body.child(self.library_group_cards(layout.width, total, p, cx));
+        }
         let shift = self.ui.motion.frame.results;
         let mut list = element("library-results")
             .relative()
@@ -1223,30 +1087,21 @@ impl RiftApp {
             .mt(px(10.))
             .pb(px(14.))
             .gap(px(if layout.list { 3. } else { 11. }));
-        let mut first = true;
-        for row in rows {
-            match row {
-                Row::Group(group, count, collapsed) => {
-                    list = list.child(self.library_group(group, count, collapsed, p, cx))
-                }
-                Row::Connections(entries) => {
-                    let mut line = div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .flex_shrink_0()
-                        .gap(px(12.));
-                    let used = entries.len();
-                    for profile in entries {
-                        line = line.child(self.library_connection(profile, layout, first, p, cx));
-                        first = false;
-                    }
-                    for _ in used..layout.columns {
-                        line = line.child(div().flex_1().min_w(px(0.)).px(px(15.)));
-                    }
-                    list = list.child(line);
-                }
+        for (row, entries) in profiles.chunks(layout.columns).enumerate() {
+            let mut line = div()
+                .w_full()
+                .flex()
+                .items_center()
+                .flex_shrink_0()
+                .gap(px(12.));
+            for (i, profile) in entries.iter().enumerate() {
+                line =
+                    line.child(self.library_connection(profile, layout, row == 0 && i == 0, p, cx));
             }
+            for _ in entries.len()..layout.columns {
+                line = line.child(div().flex_1().min_w(px(0.)).px(px(15.)));
+            }
+            list = list.child(line);
         }
         if total == 0 {
             let empty_group = self.ui.groups.selected_name().is_some()

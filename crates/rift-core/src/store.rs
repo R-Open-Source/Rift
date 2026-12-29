@@ -518,14 +518,46 @@ impl LoginIdentity {
     }
 }
 
-/// Local display metadata. No credentials, serial numbers, usage or timing data.
+/// Physical members are counted separately from the logical arrays they form.
+#[derive(Debug, Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HostDrives {
+    pub ssd: u16,
+    pub hdd: u16,
+    pub unknown: u16,
+    pub ssd_bytes: u64,
+    pub hdd_bytes: u64,
+    pub unknown_bytes: u64,
+    /// Usable capacity exposed by a hardware controller with hidden members.
+    pub logical_bytes: u64,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub raid: BTreeSet<String>,
+}
+
+impl HostDrives {
+    pub fn count(&self) -> u32 {
+        u32::from(self.ssd) + u32::from(self.hdd) + u32::from(self.unknown)
+    }
+    pub fn is_empty(&self) -> bool {
+        self.count() == 0 && self.raid.is_empty()
+    }
+}
+
+/// Last successful identification of a saved destination, for local display only.
+/// Versions up to 0.2.2 cached the root drive name in `disk`. That field is
+/// intentionally ignored, since a volume label cannot determine a drive count.
 #[derive(Debug, Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HostHardware {
     pub cpu: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_cores: Option<u32>,
     pub gpu: String,
     pub memory: String,
-    pub disk: String,
+    #[serde(skip_serializing_if = "HostDrives::is_empty")]
+    pub drives: HostDrives,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_rtt_ms: Option<u32>,
 }
 
 /// Application-wide user settings persisted alongside connection profiles (`settings.toml`).
@@ -553,9 +585,6 @@ pub struct AppSettings {
     /// The library keeps presentation preferences separate from session state.
     #[serde(default)]
     pub connection_list_view: bool,
-    /// None retains the initial organization until the user chooses a layout.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub connection_group_view: Option<bool>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub pinned_profiles: std::collections::BTreeSet<String>,
     /// Last used saved connections, newest first. Never store free-form addresses.
@@ -652,7 +681,6 @@ impl Default for AppSettings {
             file_columns: Default::default(),
             terminal_file_columns: Default::default(),
             connection_list_view: false,
-            connection_group_view: None,
             pinned_profiles: Default::default(),
             recent_profiles: Vec::new(),
             ssh_systems: BTreeMap::new(),

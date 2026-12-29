@@ -30,6 +30,7 @@ pub(super) struct Workspace {
     activation: Option<gpui::Subscription>,
     library: library::Library,
     local_hardware: Option<rift_core::HostHardware>,
+    last_identification: std::collections::HashMap<String, std::time::Instant>,
     pub(super) groups: groups::Groups,
     picker: picker::Picker,
     systems: std::collections::HashMap<u64, systems::Observation>,

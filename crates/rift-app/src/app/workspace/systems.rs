@@ -7,7 +7,22 @@ use std::sync::Weak;
 pub(super) struct Observation {
     link: Weak<SshLink>,
     system: Option<HostSystem>,
-    pub(super) initial_rtt: Option<Duration>,
+}
+
+fn cached_hardware(
+    previous: Option<&rift_core::HostHardware>,
+    identified: &rift_desktop::host_hardware::Identification,
+) -> rift_core::HostHardware {
+    let mut data = if identified.hardware == Default::default() {
+        previous.cloned().unwrap_or_default()
+    } else {
+        identified.hardware.clone()
+    };
+    data.last_rtt_ms = identified
+        .initial_rtt
+        .and_then(|t| u32::try_from(t.as_millis()).ok())
+        .or_else(|| previous.and_then(|d| d.last_rtt_ms));
+    data
 }
 
 // Keep local display hints out of connection exports. A rename preserves a
@@ -75,6 +90,9 @@ impl RiftApp {
         let before = settings.ssh_systems.len() + settings.ssh_hardware.len();
         settings.ssh_systems.retain(|k, _| active.contains(k));
         settings.ssh_hardware.retain(|k, _| active.contains(k));
+        self.ui
+            .last_identification
+            .retain(|k, _| active.contains(k));
         before != settings.ssh_systems.len() + settings.ssh_hardware.len()
     }
 
@@ -108,9 +126,9 @@ impl RiftApp {
                 Observation {
                     link: token.clone(),
                     system: None,
-                    initial_rtt: None,
                 },
             );
+            let started = std::time::Instant::now();
             cx.spawn(async move |this, cx| {
                 #[cfg(unix)]
                 let detected = cx
@@ -152,7 +170,6 @@ impl RiftApp {
                             return true;
                         };
                         seen.system = Some(system);
-                        seen.initial_rtt = detected.as_ref().and_then(|d| d.initial_rtt);
                         if let Some(profile) = &tab.source_profile
                             && app
                                 .store
@@ -160,6 +177,17 @@ impl RiftApp {
                                 .is_some_and(|p| p.config == profile.config)
                             && let Some(key) = destination(profile)
                         {
+                            // A slow response from an older tab must not supersede a later login.
+                            let latest = app
+                                .ui
+                                .last_identification
+                                .entry(key.clone())
+                                .or_insert(started);
+                            if started < *latest {
+                                cx.notify();
+                                return true;
+                            }
+                            *latest = started;
                             let settings = app.settings.settings_mut();
                             let mut changed = settings.ssh_systems.get(&key).map(String::as_str)
                                 != Some(system.id());
@@ -169,12 +197,13 @@ impl RiftApp {
                                     .insert(key.clone(), system.id().to_owned());
                                 settings.ssh_hardware.remove(&key);
                             }
-                            if let Some(result) = &detected
-                                && result.hardware != rift_core::HostHardware::default()
-                                && settings.ssh_hardware.get(&key) != Some(&result.hardware)
-                            {
-                                settings.ssh_hardware.insert(key, result.hardware.clone());
-                                changed = true;
+                            if let Some(result) = &detected {
+                                let previous = settings.ssh_hardware.get(&key);
+                                let data = cached_hardware(previous, result);
+                                if data != Default::default() && previous != Some(&data) {
+                                    settings.ssh_hardware.insert(key, data);
+                                    changed = true;
+                                }
                             }
                             if changed {
                                 app.persist_settings();
@@ -196,6 +225,26 @@ impl RiftApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latency_belongs_to_the_last_measured_connection_not_the_active_tab() {
+        use rift_desktop::host_hardware::Identification;
+        let mut probe = Identification {
+            initial_rtt: Some(Duration::from_millis(285)),
+            ..Default::default()
+        };
+        let old = cached_hardware(None, &probe);
+        assert_eq!(old.last_rtt_ms, Some(285));
+        probe.initial_rtt = Some(Duration::from_millis(61));
+        let updated = cached_hardware(Some(&old), &probe);
+        assert_eq!(updated.last_rtt_ms, Some(61));
+        probe.initial_rtt = None;
+        probe.hardware.cpu = "Ryzen 9 9950X".into();
+        let no_reply = cached_hardware(Some(&updated), &probe);
+        assert_eq!(no_reply.last_rtt_ms, Some(61));
+        assert_eq!(no_reply.cpu, "Ryzen 9 9950X");
+        assert_eq!(cached_hardware(None, &probe).last_rtt_ms, None);
+    }
 
     #[test]
     fn cached_icons_follow_the_login_not_the_label() {

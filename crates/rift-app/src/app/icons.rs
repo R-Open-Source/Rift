@@ -23,6 +23,15 @@ pub(super) enum Icon {
     Cloud,
     Devices,
     Drive,
+    Cpu,
+    Graphics,
+    Memory,
+    Latency,
+    Amd,
+    Nvidia,
+    Intel,
+    Qualcomm,
+    Arm,
     File,
     Settings,
     Search,
@@ -157,6 +166,21 @@ impl Icon {
             Self::Archive => {
                 path!("M3 10V7q0-2 2-2h5l2 2h7q2 0 2 2v8q0 2-2 2H5q-2 0-2-2ZM8 13h8m-3-3 3 3-3 3")
             }
+            Self::Cpu => path!(
+                "M5 5h14v14H5ZM9 9h6v6H9ZM8 2v3m4-3v3m4-3v3M8 19v3m4-3v3m4-3v3M2 8h3m-3 4h3m-3 4h3M19 8h3m-3 4h3m-3 4h3"
+            ),
+            Self::Graphics => path!(
+                "M2 5h2v15M4 7h16q2 0 2 2v7H4m3 0v2h8v-2M8 11.5a2 2 0 1 0 4 0 2 2 0 1 0-4 0M15 11.5a2 2 0 1 0 4 0 2 2 0 1 0-4 0"
+            ),
+            Self::Memory => path!(
+                "M3 6h18q1 0 1 1v8q0 1-1 1H3q-1 0-1-1V7q0-1 1-1ZM6 10v2m4-2v2m4-2v2m4-2v2M5 16v3m4-3v3m6-3v3m4-3v3"
+            ),
+            Self::Latency => path!("M2 12h5l3-8 4 16 3-8h5"),
+            Self::Amd => solid!("M3 2h19v19l-5.5-5.5v-8h-8ZM2 3.8l5.5 5.5v7.2h7.2l5.5 5.5H2Z"),
+            Self::Nvidia => include_str!("../../../../vendor/simple-icons/nvidia.svg"),
+            Self::Intel => include_str!("../../../../vendor/simple-icons/intel.svg"),
+            Self::Qualcomm => include_str!("../../../../vendor/simple-icons/qualcomm.svg"),
+            Self::Arm => include_str!("../../../../vendor/simple-icons/arm.svg"),
             Self::Drive => {
                 path!("M3 13.5 6 5h12l3 8.5v4q0 2-2 2H5q-2 0-2-2ZM3 13h18M7 16.5h.5m3 0h.5")
             }

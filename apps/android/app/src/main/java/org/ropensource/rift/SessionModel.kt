@@ -32,10 +32,15 @@ internal data class Host(
     override fun toString() = "SSH Host"
 
     fun normalized(): Host? {
-        val addr = host.trim().removeSurrounding("[", "]")
-        val number = port.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
-        if (user.isBlank() || addr.isBlank()) return null
-        return copy(host = addr, user = user.trim(), port = number.toString(), label = label.trim())
+        val text = host.trim().removePrefix("ssh://").trimEnd('/')
+        val login = if ('@' in text) text.substringBefore('@') else user
+        val tail = text.substringAfter('@')
+        val hasPort = if (tail.startsWith('[')) "]:" in tail else tail.count { it == ':' } == 1
+        val supplied = if (hasPort) tail.substringAfterLast(':') else port
+        val number = supplied.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+        val addr = (if (hasPort) tail.substringBeforeLast(':') else tail).removeSurrounding("[", "]")
+        if (login.isBlank() || addr.isBlank() || '@' in addr || '/' in addr || addr.any { it.isWhitespace() }) return null
+        return copy(host = addr, user = login.trim(), port = number.toString(), label = label.trim())
     }
     fun address(input: String): Host {
         // A newly typed destination must not inherit a saved secret.

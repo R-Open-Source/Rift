@@ -18,7 +18,13 @@ android {
         versionCode = major * 1_000_000 + minor * 1_000 + patch
         versionName = version
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        ndk { abiFilters.addAll(listOf("arm64-v8a", "x86_64")) }
+        // Do not ship a JNA ABI unless the corresponding Rust library exists.
+        ndk {
+            val libraries = file("../../generated/android/jniLibs")
+            val selected = listOf("arm64-v8a", "x86_64").filter { libraries.resolve("$it/librift_mobile.so").isFile }
+            check(selected.isNotEmpty()) { "Run tools/mobile.sh android before building" }
+            abiFilters.addAll(selected)
+        }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

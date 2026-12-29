@@ -20,6 +20,8 @@ cargo build --locked -p rift-mobile --lib
 "$target/debug/rift-bindgen" generate --metadata-no-deps --language "$lang" --config crates/rift-mobile/uniffi.toml \
     --no-format --out-dir "$generated" "$target/debug/$library"
 
+# Keep source paths on the build host out of distributed native libraries.
+export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/build --remap-path-prefix=$PWD=/src/Rift --remap-path-prefix=$target=/build/out"
 if [[ "$platform" == android ]]; then
     sdk="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
     ndk="${ANDROID_NDK_HOME:-$sdk/ndk/29.0.14206865}"

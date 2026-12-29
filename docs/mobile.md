@@ -31,6 +31,12 @@ gradle -p apps/android :app:testDebugUnitTest :app:assembleDebug
 
 默认构建 ARM64。Intel 模拟器另安装 `x86_64-linux-android` 并把 `RIFT_ANDROID_TARGETS` 设为以空格分隔的目标列表。开发包位于 `apps/android/app/build/outputs/apk/debug/`，可安装到 Android 9 或更高版本的测试设备。
 
+### Android 发布签名
+
+公开安装包为 `Rift-<版本>-android-arm64.apk`。发布证书的 SHA-256 指纹见 [release-cert.sha256](../apps/android/release-cert.sha256)。这与 APK 文件的 SHA-256 不同。Android 通过签名识别同一个应用，升级时要沿用同一份签名。
+
+发布 Mac 使用本地的 `RiftAndroidSigner` 和登录钥匙串，CI 只编译、测试和验证开发包。私钥和口令均不上传。发布者先运行 `tools/mobile.sh android` 和 `gradle -p apps/android :app:testDebugUnitTest :app:assembleRelease`，再运行 `tools/package-android.sh`。脚本会在签名前检查对齐，签名后验证 APK 和发布证书，把安装包写入 `target/release/updates`。首次生成签名的工具源码为 [sign-android.swift](../tools/sign-android.swift)，已有发行密钥时不可重新初始化。
+
 ### iOS
 
 在有完整 Xcode 的 Apple Silicon Mac 上构建。最低系统版本为 iOS 17。

@@ -296,6 +296,7 @@ macOS 本地开发版会在「终端设置」的版本号旁显示当前运行�
 在 [Releases](https://github.com/R-Open-Source/Rift/releases) 选择标有 Pre-release 的版本。
 
 - **Windows x64** 首次安装请下载 `Rift-Setup-版本号-x64.exe`，按中文向导安装。默认装在当前用户的 `%LOCALAPPDATA%\Programs\Rift`，无需管理员权限。开始菜单里可以启动 Rift，也可以选择创建桌面快捷方式。卸载请使用 Windows「设置 → 应用 → 已安装的应用」，卸载会保留连接配置和系统凭据。
+- **Android ARM64** 下载 `Rift-版本号-android-arm64.apk`，支持 Android 9 及以上版本。使用同一签名的后续版本可覆盖安装。iOS 目前提供 Xcode 工程，详见[移动端说明](docs/mobile.md)。
 - **macOS 和 Linux** 请下载与处理器架构匹配的 ZIP。Windows 也保留免安装 ZIP，应用内更新使用该压缩包。
 - `SHA256SUMS` 可校验所有下载文件。每个 ZIP 还附有同名 JSON 校验清单。应用内的自动检查不会安装预发布版。
 

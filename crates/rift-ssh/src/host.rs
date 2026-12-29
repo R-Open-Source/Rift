@@ -272,3 +272,53 @@ impl client::Handler for Client {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use russh::keys::ssh_key::public::Ed25519PublicKey;
+
+    fn key(n: u8) -> PublicKey {
+        PublicKey::new(Ed25519PublicKey([n; 32]).into(), "test")
+    }
+    #[test]
+    fn conflicting_host_dialogs_cannot_overwrite_an_accepted_key() {
+        let directory = tempfile::tempdir().unwrap();
+        let pins = KnownHosts::new(directory.path().join("known_hosts"));
+        let label = authority("192.0.2.5", 2222);
+        assert!(!pins.check(&label, &key(1)).unwrap());
+        pins.store(&label, &key(1)).unwrap();
+        assert!(matches!(pins.store(&label, &key(2)), Err(Error::Changed)));
+        assert!(pins.check(&label, &key(1)).unwrap());
+        assert!(!pins.check("192.0.2.5", &key(2)).unwrap());
+        let revoked = key(1).to_openssh().unwrap();
+        std::fs::write(
+            &pins.path,
+            format!("{label} {revoked}\n@revoked {label} {revoked}\n"),
+        )
+        .unwrap();
+        assert!(matches!(pins.check(&label, &key(1)), Err(Error::Changed)));
+    }
+
+    #[test]
+    fn host_patterns_respect_exclusions_hashes_ports_and_ipv6() {
+        let patterns = "*.example,!test.example".parse::<HostPatterns>().unwrap();
+        assert!(matches_name(&patterns, "dev.example"));
+        assert!(!matches_name(&patterns, "test.example"));
+        let label = authority(&normalized("[2001:0db8::1]").unwrap(), 2201);
+        assert_eq!(label, "[2001:db8::1]:2201");
+        let salt = vec![42; 20];
+        let hash = Hmac::<sha1::Sha1>::new_from_slice(&salt)
+            .unwrap()
+            .chain_update(label.as_bytes())
+            .finalize()
+            .into_bytes()
+            .into();
+        let hashed = HostPatterns::HashedName { salt, hash };
+        assert!(matches_name(&hashed, &label));
+        assert!(!matches_name(&hashed, "2001:db8::1"));
+        for invalid in ["host,other", "*", "@revoked", "host\nother", "-oBadOption"] {
+            assert!(normalized(invalid).is_err());
+        }
+    }
+}

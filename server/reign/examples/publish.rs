@@ -51,7 +51,9 @@ mod signer {
             let package = unpack(&data, std::slice::from_ref(&signer))?;
             let info = package.info;
             ensure!(
-                info.manifest.manifest_version == 2
+                info.manifest.manifest_version == 3
+                    && info.manifest.data_version == 2
+                    && info.clients.iter().all(|c| c.native_login)
                     && info.manifest.app_id == "rift"
                     && info.id() == "rift"
                     && info.manifest.isolation == "personal"

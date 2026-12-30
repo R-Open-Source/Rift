@@ -12,6 +12,9 @@ on:
       - 'crates/rift-library/**'
       - 'server/reign/**'
       - 'tools/test_reign.py'
+      - 'tools/test_reign_db.py'
+      - 'crates/rift-mobile/src/account*'
+      - 'crates/rift-mobile/src/account/**'
 
 permissions:
   contents: read
@@ -43,7 +46,19 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y musl-tools
+          sudo apt-get install -y musl-tools ca-certificates curl gnupg
+          # Reign v3 requires PostgreSQL 17 or 18, including pg_dump.
+          if ! apt-cache show postgresql-17 >/dev/null 2>&1; then
+            pin="$RUNNER_TEMP/postgresql.asc"
+            curl --proto '=https' --fail --retry 4 --silent --show-error \
+              https://www.postgresql.org/media/keys/ACCC4CF8.asc -o "$pin"
+            test "$(gpg --show-keys --with-colons "$pin" | awk -F: '$1=="fpr" { print $10;exit }')" = B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8
+            sudo install -m 644 "$pin" /etc/apt/keyrings/postgresql.asc
+            echo "deb [signed-by=/etc/apt/keyrings/postgresql.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" | sudo tee /etc/apt/sources.list.d/rift-pgdg.list
+            sudo apt-get update -qq
+          fi
+          sudo apt-get install -y postgresql-17 postgresql-client-17
+          echo "/usr/lib/postgresql/17/bin" >> "$GITHUB_PATH"
           cargo test --locked -p rift-reign-server
           cargo build --locked --release -p rift-reign-server --target "$TARGET"
           cp "target/$TARGET/release/rift-reign-server" .
@@ -64,9 +79,10 @@ jobs:
           git -C "$sdk" archive HEAD | tar -x -C "$REIGN_SOURCE"
           cargo build --locked --manifest-path "$REIGN_SOURCE/Cargo.toml" -p reign -p reign-package -p reign-portal --bins
           "$REIGN_SOURCE/target/debug/reign-pack" check --dir server/reign
+          python3 -B tools/test_reign_db.py
           cargo test --locked -p rift-account --features client --lib --no-run
           cargo test --locked -p rift-mobile --features online --lib --no-run
-      - name: Install with a disposable test key and verify both transports and mobile sync
+      - name: Verify native login without Portal, both transports, service upgrade and mobile sync
         run: |
           set -euo pipefail
           export REIGN_SOURCE="$RUNNER_TEMP/Reign" RIFT_TEST_SERVICE="$PWD/rift-reign-server"

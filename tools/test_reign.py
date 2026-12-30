@@ -1,6 +1,5 @@
 """Exercise the packaged, isolated Rift service using Reign's own test harness."""
 
-import http.client
 import json
 import os
 import platform
@@ -10,9 +9,9 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from pathlib import Path
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import urlencode
 
 ROOT = Path(__file__).resolve().parents[1]
 SERVICE = ROOT / "server/reign"
@@ -22,6 +21,7 @@ TARGET = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(REIGN / "tests"))
 import e2e
+import pg
 import portal
 from services import HOME, exported, free_port, import_file, wait_for
 
@@ -107,15 +107,20 @@ def package(tmp):
 
 @contextmanager
 def instance(tmp, pub):
+    with pg.Lab() as lab, local_instance(tmp, pub, lab) as test:
+        yield test
+
+
+@contextmanager
+def local_instance(tmp, pub, lab):
     port = free_port()
     origin = f"http://localhost:{port}"
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("REIGN_", "RIFT_"))}
+    env = lab.env()
     portal.configure(env, port)
-    env["REIGN_ROUTE_PORT"] = str(port)
     (tmp / "plugins").mkdir()
     (tmp / "reign.toml").write_text(
         f'issuer = "{origin}"\nbind = "127.0.0.1:{port}"\n'
-        'database = "data/reign.sqlite3"\nmodule_dir = "plugins"\n'
+        'state_dir = "data"\nmodule_dir = "plugins"\n'
         'route_bind = "127.0.0.1:0"\nservice_bind = "127.0.0.1:0"\n'
         f'publishers = ["{pub}"]\n'
     )
@@ -131,10 +136,31 @@ def instance(tmp, pub):
         timeout=30,
         check=True,
     )
+    address, trust = (
+        subprocess.check_output(
+            [host, "route-info", "--address", env["REIGN_ROUTE_BIND"]],
+            cwd=tmp,
+            env=env,
+            text=True,
+        )
+        .strip()
+        .splitlines()
+    )
+    pin = trust.removeprefix("SHA-256 ")
+    assert address == "route://" + env["REIGN_ROUTE_BIND"] and re.fullmatch(
+        r"[a-fA-F0-9]{64}", pin
+    )
     profile = tmp / "test.portal"
     with profile.open("xb") as out:
         subprocess.run(
-            [host, "portal-create", "rift-test", "--management", "--address", env["REIGN_ROUTE_BIND"]],
+            [
+                host,
+                "portal-create",
+                "rift-test",
+                "--management",
+                "--address",
+                env["REIGN_ROUTE_BIND"],
+            ],
             cwd=tmp,
             env=env,
             stdout=out,
@@ -144,7 +170,12 @@ def instance(tmp, pub):
         for _ in range(100):
             assert server.poll() is None
             if not subprocess.run(
-                [host, "health"], cwd=tmp, env=env, check=False, capture_output=True, timeout=4
+                [host, "health"],
+                cwd=tmp,
+                env=env,
+                check=False,
+                capture_output=True,
+                timeout=4,
             ).returncode:
                 break
             time.sleep(0.1)
@@ -154,73 +185,128 @@ def instance(tmp, pub):
         tcp = os.getenv("RIFT_TEST_TCP") == "1"
         if tcp:
             cmd.append("--tcp")
-        with running(cmd, cwd=tmp, env=env) as adapter:
-            admin = e2e.Browser(origin)
-            for _ in range(100):
-                assert adapter.poll() is None
-                try:
-                    info = admin.call("/.well-known/oauth-authorization-server")
-                    assert info["issuer"] == origin and info["route_dial_address"] == env["REIGN_ROUTE_BIND"]
-                    assert bool(info.get("route_tcp_only", False)) == tcp
-                    break
-                except ConnectionError:
-                    time.sleep(0.1)
-            else:
-                raise TimeoutError("Reign Portal readiness")
-            yield admin, admin.login("admin", password)
+        # The adapter is used by the test administrator only. The client
+        # receives a Route address and an independent fingerprint, never the
+        # admin URL or Portal profile.
+        with admin_portal(
+            cmd, tmp, env, origin, address, pin, password, lab
+        ) as services:
+            yield services
 
 
-def approve(browser, url, user_code):
-    endpoint = urlsplit(url)
-    assert f"{endpoint.scheme}://{endpoint.netloc}" == browser.origin
-    if user_code:
-        assert endpoint.path == "/device"
-        form = e2e.Inputs(browser.call("/device?" + urlencode({"user_code": user_code}))).values
-        browser.call("/device", dict(form, decision="allow"))
-        return
-    params = parse_qs(endpoint.query)
-    assert endpoint.path == "/oauth/authorize" and params["code_challenge_method"] == ["S256"]
-    assert set(params["scope"][0].split()) == {
-        "profile",
-        "offline_access",
-        "rift:connect",
-        "rift:sync",
-        "rift:manage",
-    }
-    form = e2e.Inputs(browser.call(endpoint.path + "?" + endpoint.query)).values
-    callback = urlsplit(browser.call(endpoint.path, dict(form, decision="allow"), 303))
-    assert callback.hostname == "127.0.0.1" and callback.path == "/auth/callback"
-    assert callback.port and callback._replace(query="").geturl() == params["redirect_uri"][0]
-    with closing(http.client.HTTPConnection(callback.hostname, callback.port, timeout=30)) as http_local:
-        http_local.request("GET", callback.path + "?" + callback.query)
-        assert http_local.getresponse().status == 200
+def admin_ready(adapter, origin, address):
+    admin = e2e.Browser(origin)
+    for _ in range(150):
+        assert adapter.poll() is None
+        try:
+            info = admin.call("/.well-known/oauth-authorization-server")
+            assert (
+                info["issuer"] == origin
+                and "route://" + info["route_dial_address"] == address
+            )
+            return admin
+        except ConnectionError:
+            time.sleep(0.1)
+    raise TimeoutError("Reign admin Portal readiness")
+
+
+@contextmanager
+def admin_portal(cmd, tmp, env, origin, address, pin, password, lab):
+    adapter = None
+
+    def start():
+        nonlocal adapter
+        adapter = subprocess.Popen(cmd, cwd=tmp, env=env)
+        return admin_ready(adapter, origin, address)
+
+    def stop():
+        if adapter and adapter.poll() is None:
+            adapter.terminate()
+            adapter.wait(timeout=15)
+
+    def native_only(test_env):
+        stop()
+        try:
+            subprocess.run(
+                [
+                    "cargo",
+                    "test",
+                    "--locked",
+                    "-p",
+                    "rift-account",
+                    "--features",
+                    "client",
+                    "--lib",
+                    "client::integration::native_without_portal",
+                    "--",
+                    "--ignored",
+                    "--nocapture",
+                ],
+                check=True,
+                env=test_env,
+                cwd=ROOT,
+                timeout=300,
+            )
+        finally:
+            start()
+
+    try:
+        admin = start()
+        yield (
+            admin,
+            admin.login("admin", password),
+            address,
+            pin,
+            password,
+            lab,
+            native_only,
+        )
+    finally:
+        stop()
 
 
 def lifecycle(work, admin, csrf, backups):
-    for action in ["upgrade", "rollback", "failed", "readonly", "writable", "backup", "restore"]:
+    for action in [
+        "upgrade",
+        "rollback",
+        "failed",
+        "readonly",
+        "writable",
+        "backup",
+        "restore",
+    ]:
         flag = work / action
         if not flag.is_file():
             continue
         if action in ("upgrade", "failed"):
             version = "998.0.0" if action == "upgrade" else "999.0.0"
-            ticket = import_file(admin, csrf, (work / (version + ".reign")).read_bytes())
+            ticket = import_file(
+                admin, csrf, (work / (version + ".reign")).read_bytes()
+            )
             form = e2e.Inputs(admin.call(f"{HOME}?preview={ticket}")).values
             admin.call(HOME + "/action", dict(form, action="install"), 303)
             expected = version if action == "upgrade" else "已恢复原版本"
-            wait_for(admin, lambda page, expected=expected: expected in page and "运行中" in page)
+            wait_for(
+                admin,
+                lambda page, expected=expected: expected in page and "运行中" in page,
+            )
         elif action == "rollback":
             form = e2e.Inputs(admin.call(HOME)).values
             admin.call(HOME + "/action", dict(form, action=action), 303)
             wait_for(admin, lambda page: "运行中" in page and "回滚" in page)
         else:
             page = admin.call("/admin/data?service=rift")
-            assert "SQLite · 结构 1" in page
+            assert "PostgreSQL · 结构 1" in page
             values = e2e.Inputs(page).values
             form = {k: values[k] for k in ("csrf", "service", "generation")}
             if action in ("readonly", "writable"):
-                admin.call("/admin/data/config", {**form, "value.read_only": "bad"}, 400)
                 admin.call(
-                    "/admin/data/config", {**form, "value.read_only": str(action == "readonly").lower()}, 303
+                    "/admin/data/config", {**form, "value.read_only": "bad"}, 400
+                )
+                admin.call(
+                    "/admin/data/config",
+                    {**form, "value.read_only": str(action == "readonly").lower()},
+                    303,
                 )
             elif action == "backup":
                 admin.call("/admin/data/action", dict(form, action="backup"), 303)
@@ -241,7 +327,9 @@ def lifecycle(work, admin, csrf, backups):
 
 def audit_check(admin):
     events = exported(admin, "/admin/audit/download?service=rift")
-    writes = [e for e in events if e["source"] == "service" and e["result"] == "success"]
+    writes = [
+        e for e in events if e["source"] == "service" and e["result"] == "success"
+    ]
     assert {e["action"] for e in writes} >= {
         "device.bootstrap",
         "device.pair",
@@ -274,7 +362,15 @@ def audit_check(admin):
 
 def exercise(tmp):
     public, data = package(tmp)
-    with instance(tmp, public) as (admin, csrf):
+    with instance(tmp, public) as (
+        admin,
+        csrf,
+        address,
+        pin,
+        password,
+        lab,
+        native_only,
+    ):
         import_file(admin, csrf, data[:-1] + bytes([data[-1] ^ 1]), status=400)
         preview = import_file(admin, csrf, data)
         fields = e2e.Inputs(admin.call(f"{HOME}?preview={preview}")).values
@@ -294,8 +390,6 @@ def exercise(tmp):
             },
             303,
         )
-        member = e2e.Browser(admin.origin)
-        member.login("member", secret)
         cmd = [
             "cargo",
             "test",
@@ -342,20 +436,35 @@ def exercise(tmp):
                 "--ignored",
                 "--nocapture",
             ]
-        env = dict(os.environ, RIFT_TEST_DATA=str(tmp), RIFT_TEST_REIGN=admin.origin)
-        approvals = 0
+        for user, value in (("member", secret), ("admin", password)):
+            with os.fdopen(
+                os.open(
+                    tmp / (user + ".secret"),
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                    0o600,
+                ),
+                "w",
+            ) as handle:
+                handle.write(value)
+        env = dict(
+            os.environ,
+            RIFT_TEST_DATA=str(tmp),
+            RIFT_TEST_REIGN=address,
+            RIFT_TEST_PIN=pin,
+        )
+        if not (desktop or mobile):
+            native_only(env)
+            print(
+                "Native pin, consent, account-only, refresh and revocation without Portal OK",
+                flush=True,
+            )
         backups = []
         env["RIFT_TEST_LIFECYCLE"] = "1" if (tmp / "998.0.0.reign").exists() else "0"
         with running(cmd, cwd=ROOT, env=env) as client:
-            until = time.monotonic() + 260
+            until = time.monotonic() + 300
             while client.poll() is None:
                 if time.monotonic() > until:
                     raise TimeoutError("Rift account smoke test")
-                if (tmp / "request").is_file():
-                    who, url, code = json.loads((tmp / "request").read_text())
-                    (tmp / "request").unlink()
-                    approve({"admin": admin, "member": member}[who], url, code)
-                    approvals += 1
                 lifecycle(tmp, admin, csrf, backups)
                 if (tmp / "restart").is_file():
                     for action, label in [("stop", "已停用"), ("start", "运行中")]:
@@ -364,23 +473,29 @@ def exercise(tmp):
                         wait_for(admin, lambda html, label=label: label in html)
                     (tmp / "restart").unlink()
                 time.sleep(0.04)
-            assert client.returncode == 0 and approvals == (1 if desktop else 2 if mobile else 6), (
-                "Rift sync test did not complete"
-            )
+            assert client.returncode == 0, "Rift sync test did not complete"
         if not desktop:
             audit_check(admin)
-        databases = list(tmp.rglob("service.sqlite3*"))
-        assert databases
-        for path in databases:
-            body = path.read_bytes()
-            for raw in [
-                b"owner-desk",
-                b"guest-phone",
-                b"server-1.invalid",
-                b"only-on-source",
-                b"synthetic-host",
-                b"dev-group",
-            ]:
+        # Check managed databases, including any retained generations. No
+        # account secrets or connection strings are printed by this probe.
+        dbs = lab.query(
+            "SELECT name FROM service_databases WHERE service_id='rift'"
+        ).splitlines()
+        assert dbs
+        for name in dbs:
+            assert re.fullmatch(r"rg_[0-9a-f]{40}", name)
+            body = lab.query(
+                "SELECT concat(ns,coalesce(envelope,'')) FROM spaces UNION ALL SELECT name FROM devices",
+                name,
+            )
+            for raw in (
+                "owner-desk",
+                "guest-phone",
+                "server-1.invalid",
+                "only-on-source",
+                "synthetic-host",
+                "dev-group",
+            ):
                 assert raw not in body
         print(
             "Desktop login, pair, sync and sign out OK"

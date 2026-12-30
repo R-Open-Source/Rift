@@ -671,7 +671,7 @@ pub struct AppSettings {
     pub window_material: WindowMaterial,
     #[serde(default)]
     pub terminal_control: crate::ControlAccess,
-    /// Device keys themselves live in the OS vault.
+    /// Legacy RiftServer preferences round-trip for older installations only.\n    /// They no longer start a client or authorize Reign access.
     #[serde(default)]
     pub device_paired: bool,
     #[serde(default)]

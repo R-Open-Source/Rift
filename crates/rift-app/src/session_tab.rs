@@ -63,7 +63,7 @@ pub enum TabKind {
     },
     RemoteProfile {
         profile: ConnectionProfile,
-        probe_report: Option<ProbeReport>,
+        probe_report: Option<Box<ProbeReport>>,
         last_error: Option<String>,
         /// The same split view is retained while authenticating and on retry.
         browser: Option<Box<FileBrowser>>,
@@ -155,39 +155,6 @@ impl WorkspaceTab {
         })
     }
 
-    pub(crate) fn remote_terminal(
-        id: u64,
-        title: String,
-        remote: rift_link::RemoteTerminal,
-    ) -> Self {
-        Self {
-            id,
-            title,
-            source_profile: None,
-            loading: None,
-            operation_id: 0,
-            alias: None,
-            kind: TabKind::LocalTerminal {
-                config: LocalTerminalConfig::default(),
-                session: EmbeddedSession::Remote(remote),
-                ssh: None,
-                command_input: String::new(),
-                files: None,
-            },
-        }
-    }
-    pub fn remote(&self) -> Option<&rift_link::RemoteTerminal> {
-        match &self.kind {
-            TabKind::LocalTerminal { session, .. } => session.remote(),
-            _ => None,
-        }
-    }
-    pub fn share(&self) -> Option<&rift_link::Share> {
-        match &self.kind {
-            TabKind::LocalTerminal { session, .. } => session.share(),
-            _ => None,
-        }
-    }
     pub fn open_local_files(id: u64, fs: LocalFs) -> Self {
         Self::open_file_browser(
             id,
@@ -451,9 +418,6 @@ impl WorkspaceTab {
             ..
         } = &mut self.kind
         {
-            if session.remote().is_some() {
-                return Err("请在远程设备中重新接入共享会话".into());
-            }
             let next = ssh
                 .as_ref()
                 .map(|link| {
@@ -534,7 +498,7 @@ impl WorkspaceTab {
         {
             match probe_connection(profile, Duration::from_secs(2)) {
                 Ok(report) => {
-                    *probe_report = Some(report);
+                    *probe_report = Some(Box::new(report));
                     *last_error = None;
                 }
                 Err(err) => {

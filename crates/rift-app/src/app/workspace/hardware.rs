@@ -377,7 +377,6 @@ impl RiftApp {
         let details = matches!(&self.ui.menu,Some((Menu::Details(id),_)) if self.store.get(id).is_some_and(|p|p.kind()==ProtocolKind::LocalTerminal));
         let listing = self.active_tab().is_none()
             && !self.showing_credentials()
-            && !self.showing_devices()
             && !self.showing_reign()
             && self.settings.settings().connection_list_view
             && self

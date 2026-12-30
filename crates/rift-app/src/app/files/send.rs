@@ -252,11 +252,7 @@ fn safe_directory(path: &str) -> bool {
 
 pub(super) fn default_side(tab: &WorkspaceTab) -> Option<Side> {
     match &tab.kind {
-        TabKind::LocalTerminal { session, .. }
-            if session.remote().is_none() && session.is_alive() =>
-        {
-            Some(RIGHT)
-        }
+        TabKind::LocalTerminal { session, .. } if session.is_alive() => Some(RIGHT),
         TabKind::RemoteProfile { .. } => Some(RIGHT),
         TabKind::FileBrowser { browser } => {
             // A local + bucket tab always receives on the bucket, even if the
@@ -281,7 +277,7 @@ impl RiftApp {
         let TabKind::LocalTerminal { session, ssh, .. } = &source.kind else {
             return None;
         };
-        if session.remote().is_some() || !session.is_alive() || session.process_id() != pick.pid {
+        if !session.is_alive() || session.process_id() != pick.pid {
             return None;
         }
         if ssh.is_none() && source.protocol() == ProtocolKind::LocalTerminal {

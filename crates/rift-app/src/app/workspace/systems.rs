@@ -63,9 +63,6 @@ impl RiftApp {
     }
 
     pub(super) fn tab_glyph(&self, tab: &WorkspaceTab) -> Icon {
-        if tab.remote().is_some() {
-            return Icon::Devices;
-        }
         if let Some(system) = self.ui.systems.get(&tab.id).and_then(|s| s.system) {
             return Icon::System(system);
         }

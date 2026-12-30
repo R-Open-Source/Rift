@@ -3,15 +3,14 @@ package org.ropensource.rift
 import android.app.Application
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.content.Context
-import android.content.Intent
-import android.net.Uri
 import android.os.PersistableBundle
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material3.*
@@ -26,32 +25,28 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.*
 import org.ropensource.rift.core.*
-import java.lang.ref.WeakReference
 
-private class Slots(app: Application, state: AccountModel) : AccountStorage {
+private class Slots(app: Application) : AccountStorage {
     private val vault = HostVault(app, "org.ropensource.rift.reign.v1")
-    private val model = WeakReference(state)
     override fun readSlot(slot: String): String? =
         runCatching { vault.unlock("reign-$slot") }.getOrNull()
     override fun writeSlot(slot: String, value: String?) =
         runCatching { vault.protect("reign-$slot", value) }.isSuccess
-    override fun authorization(url: String, code: String) {
-        val state = model.get() ?: return
-        state.viewModelScope.launch(Dispatchers.Main) { state.challenge = url to code }
-    }
+
 }
 
 internal class AccountModel(app: Application) : AndroidViewModel(app) {
-    private val client = MobileAccount(Slots(app, this))
+    private val client = MobileAccount(Slots(app))
     var show by mutableStateOf(false)
     var busy by mutableStateOf(false)
-    var challenge by mutableStateOf<Pair<String,String>?>(null)
+    var challenge by mutableStateOf<LoginPrompt?>(null)
+    var wantsSync by mutableStateOf(false)
     var info by mutableStateOf<AccountInfo?>(null)
     var message by mutableStateOf("")
     var origin by mutableStateOf("")
     var name by mutableStateOf("我的 Android 设备")
     var code by mutableStateOf("")
-    private var loggingIn = false
+    private var generation = 0
 
     private fun <T> runTask(action: () -> T, done: suspend (T) -> Unit) {
         if (busy) return
@@ -62,19 +57,41 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
             catch (error: CancellationException) { throw error }
             catch (error: MobileException.Failed) { message = error.detail }
             catch (_: Exception) { message = "连接未保存，请检查网络与设备加密存储" }
-            finally { challenge = null; loggingIn = false; busy = false }
+            finally { busy = false }
         }
     }
     private fun update(state: AccountInfo?) {
         info = state
+        challenge = null
+        if (state != null) origin = state.origin
         message = state?.note.orEmpty()
         code = ""
     }
-    fun refresh() = runTask({ client.resume() }) { update(it) }
-    fun login() {
-        val url = origin
-        loggingIn = true
-        runTask({ client.signIn(url) }) { update(it) }
+    fun refresh() = runTask({ client.resume() to client.savedAddress() }) { (account, address) ->
+        if (origin.isBlank()) origin = address
+        update(account)
+    }
+
+    private fun request(action: () -> LoginPrompt) {
+        val current = generation
+        challenge = null
+        runTask(action) { prompt ->
+            if (current == generation && show) challenge = prompt else client.cancelLogin()
+        }
+    }
+
+    fun start(recheck: Boolean = false) {
+        val address = info?.origin ?: origin.trim()
+        val sync = info != null || wantsSync
+        origin = address
+        request { client.beginLogin(address, sync, recheck) }
+    }
+
+    fun verify(pin: String) = request { client.verifyServer(pin) }
+
+    fun approve(username: String, password: String) {
+        challenge = null
+        runTask({ client.approveLogin(username, password) }) { update(it) }
     }
     fun join() {
         val label = name
@@ -82,7 +99,13 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
         code = ""
         runTask({ client.join(label, token) }) { update(it) }
     }
-    fun cancel() { if (loggingIn) client.cancelLogin() }
+    fun cancel() {
+        generation++
+        client.cancelLogin()
+        challenge = null
+        code = ""
+        message = ""
+    }
     fun logout() {
         update(null)
         runTask({ client.signOut() }) { message = "已退出，本机连接已保留" }
@@ -126,7 +149,6 @@ internal fun AccountAction(model: SessionModel) {
     val info = state.info
     var confirm by remember { mutableStateOf<AccountPeer?>(null) }
     var merge by remember { mutableStateOf(false) }
-    var configure by remember { mutableStateOf(state.origin.isNotBlank()) }
     val can = !state.busy
     ModalBottomSheet(onDismissRequest = {
         state.cancel(); state.code = ""; state.show = false
@@ -135,35 +157,75 @@ internal fun AccountAction(model: SessionModel) {
             .padding(horizontal = 24.dp).padding(bottom = 30.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text("账号与同步", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
-                if (info != null) TextButton(onClick = state::logout, enabled = can) { Text("退出登录") }
+                if (info != null && state.challenge == null) TextButton(onClick = state::logout, enabled = can) { Text("退出登录") }
             }
             if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             val prompt = state.challenge
             if (prompt != null) {
-                Text("在浏览器登录 Reign，核对授权码")
-                SelectionContainer { Text(prompt.second, style = MaterialTheme.typography.headlineMedium) }
-                Text(prompt.first, style = MaterialTheme.typography.bodySmall)
+                // Input lives only in this sheet. Nothing enters savedInstanceState.
+                var pin by remember(prompt) { mutableStateOf("") }
+                var user by remember(prompt) { mutableStateOf("") }
+                var password by remember(prompt) { mutableStateOf("") }
+                LaunchedEffect(prompt) {
+                    if (!prompt.verify) {
+                        delay(prompt.expiresMs.toLong())
+                        if (state.challenge === prompt) {
+                            password = ""
+                            state.cancel()
+                            state.message = "授权请求已超时，请重新连接"
+                        }
+                    }
+                }
+                Text(state.origin, style = MaterialTheme.typography.bodyMedium)
+                if (prompt.verify) {
+                    Text("核对服务器指纹", style = MaterialTheme.typography.titleMedium)
+                    Text("SHA-256\n" + prompt.fingerprint.chunked(32).joinToString("\n"),
+                        fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                    OutlinedTextField(pin, { pin = it }, singleLine = true, enabled = can,
+                        label = { Text("粘贴管理员提供的 64 位指纹") },
+                        modifier = Modifier.fillMaxWidth())
+                } else {
+                    Text(prompt.app, style = MaterialTheme.typography.titleMedium)
+                    prompt.permissions.forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
+                    OutlinedTextField(user, { user = it }, label = { Text("账号") },
+                        singleLine = true, enabled = can, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(password, { password = it }, label = { Text("密码") },
+                        singleLine = true, enabled = can, visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        modifier = Modifier.fillMaxWidth())
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Button(onClick = {
-                        val url = Uri.parse(prompt.first).buildUpon().appendQueryParameter("user_code",prompt.second).build()
-                        runCatching { activity.startActivity(Intent(Intent.ACTION_VIEW,url)) }
-                            .onFailure { state.message = "请在浏览器中访问上面的地址" }
-                    }) { Text("打开浏览器") }
+                        if (prompt.verify) state.verify(pin) else state.approve(user, password)
+                        password = ""
+                        pin = ""
+                    }, enabled = can && (if (prompt.verify) pin.trim().length == 64 else user.isNotBlank() && password.isNotEmpty())) {
+                        Text(if (prompt.verify) "核对并继续" else "登录并授权")
+                    }
                     TextButton(onClick = state::cancel) { Text("取消") }
                 }
             } else if (info == null) {
-                Text("使用 Reign 在自己的设备间同步 SSH 地址。直接连接无需登录。")
-                if (configure) OutlinedTextField(state.origin, { state.origin = it }, label = { Text("Reign 入口") },
-                    placeholder = { Text("http://localhost:8780") }, singleLine = true, enabled = can, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(state.origin, { state.origin = it }, label = { Text("Reign 服务器") },
+                    placeholder = { Text("route://主机:8788") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                    singleLine = true, enabled = can, modifier = Modifier.fillMaxWidth())
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(state.wantsSync, { state.wantsSync = it }, enabled = can)
+                    Text("同时授权连接库同步")
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = state::login, enabled = can) { Text("登录 Reign") }
-                    TextButton(onClick = { configure = !configure }, enabled = can) { Text("服务地址") }
+                    Button(onClick = { state.start() }, enabled = can && state.origin.isNotBlank()) { Text("继续") }
+                    if (state.origin.isNotBlank())
+                        TextButton(onClick = { state.start(true) }, enabled = can) { Text("重新核对指纹") }
+                    TextButton(onClick = { state.cancel(); state.show = false }) { Text("暂不登录") }
                 }
             } else {
                 Text(info.displayName, style = MaterialTheme.typography.titleMedium)
                 Text(info.origin, style = MaterialTheme.typography.bodySmall)
-                if (!info.paired) {
-                    Text("配对只用于连接库，不会开放终端。")
+                if (!info.syncEnabled) {
+                    Text("连接库同步未开启，连接仅保存在本机。")
+                    Button(onClick = { state.start() }, enabled = can) { Text("授权同步") }
+                } else if (!info.paired) {
+                    Text("加入加密连接库")
                     OutlinedTextField(state.name, { state.name = it }, label = { Text("设备名称") },
                         enabled = can, singleLine = true, modifier = Modifier.fillMaxWidth())
                     if (info.initialized) OutlinedTextField(state.code, { state.code = it }, label = { Text("主设备配对码") },
@@ -189,8 +251,10 @@ internal fun AccountAction(model: SessionModel) {
                         }
                     }
                 }
-                TextButton(onClick = state::refresh,enabled = can) { Text("刷新设备") }
-                Text("服务指纹  ${info.fingerprint}", style = MaterialTheme.typography.labelSmall)
+                if (info.syncEnabled) {
+                    TextButton(onClick = state::refresh, enabled = can) { Text("刷新设备") }
+                    Text("连接库指纹  ${info.fingerprint}", style = MaterialTheme.typography.labelSmall)
+                }
             }
             if (state.message.isNotEmpty()) Text(state.message, color = MaterialTheme.colorScheme.primary)
         }

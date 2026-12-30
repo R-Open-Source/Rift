@@ -349,12 +349,6 @@ fn main() {
         return;
     }
     #[cfg(unix)]
-    if has_renderer && std::env::var_os("RIFT_CAPTURE_DEVICES").is_some() {
-        capture_devices(&mut cx);
-        return;
-    }
-
-    #[cfg(unix)]
     if has_renderer && std::env::var_os("RIFT_CAPTURE_TABS").is_some() {
         capture_live_ssh(&mut cx, &fixtures::start(true));
         return;
@@ -1715,7 +1709,7 @@ fn capture_host_library(cx: &mut HeadlessAppContext) {
         }
         #[cfg(feature = "online")]
         {
-            click_at(cx, win, 78., 188.);
+            click_at(cx, win, 78., 152.);
             shot(cx, "windows-account.png");
         }
         cx.update_entity(&view, |app, cx| {
@@ -3165,96 +3159,6 @@ read done"#;
 
 /// A real pair, only loopback services and disposable PTYs. Never render a
 /// pairing code, a real host address or the caller's saved connection library.
-#[cfg(unix)]
-fn capture_devices(cx: &mut HeadlessAppContext) {
-    use gpui::EntityInputHandler;
-    use rift_link::{DeviceKey, Link};
-    use rift_server::{Database, RiftServer};
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let temp = tempfile::tempdir().unwrap();
-    let db = Arc::new(Database::open(temp.path()).unwrap());
-    let server = runtime
-        .block_on(RiftServer::start(
-            db.clone(),
-            "127.0.0.1:0".parse().unwrap(),
-            None,
-        ))
-        .unwrap();
-    let code = db
-        .bootstrap(&format!("http://{}", server.address()), None)
-        .unwrap()
-        .encode()
-        .unwrap();
-    let owner = runtime.block_on(DeviceKey::pair(&code, "Studio")).unwrap();
-    let host = runtime
-        .block_on(Link::start(owner, false, Arc::new(|| {})))
-        .unwrap();
-    let cfg=LocalTerminalConfig{shell:Some("/bin/sh".into()),args:vec!["-c".into(),
-        "printf '\\033[36mStudio\\033[0m  ~/workspace\\r\\n$ echo Ready\\r\\nReady\\r\\n$ '; exec cat".into()],
-        working_dir:Some(temp.path().into()),..Default::default()};
-    let pty = Arc::new(
-        rift_desktop::LocalPtySession::spawn(&cfg, rift_core::TerminalSize::DEFAULT, None).unwrap(),
-    );
-    let _share = host.share(pty.clone(), "项目终端", false).unwrap();
-    let invitation = runtime.block_on(host.invite()).unwrap();
-    let win = cx
-        .open_window(size(px(1120.), px(720.)), |w, cx| {
-            let view = cx.new(|cx| RiftApp::new(ProfileStore::with_starter_profiles(), cx));
-            w.focus(&view.read(cx).focus_handle(cx), cx);
-            view
-        })
-        .unwrap();
-    let view = win.entity(cx).unwrap();
-    let draw = |cx: &mut HeadlessAppContext| {
-        cx.run_until_parked();
-        cx.advance_clock(Duration::from_millis(360));
-        cx.update_window(win.into(), |_, w, cx| {
-            let _ = w.draw(cx);
-        })
-        .unwrap();
-        cx.run_until_parked();
-    };
-    draw(cx);
-    click_at(cx, win, 80., 143.);
-    draw(cx);
-    save_review_image!("pair.png", &cx.capture_screenshot(win.into()).unwrap());
-    cx.update_window(win.into(), |_, w, cx| {
-        view.update(cx, |app, cx| {
-            assert_eq!(app.focused_target(), rift_app::FocusedTarget::PairCode);
-            app.replace_text_in_range(None, &invitation, w, cx);
-        });
-        w.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx);
-    })
-    .unwrap();
-    let end = Instant::now() + Duration::from_secs(12);
-    loop {
-        draw(cx);
-        if cx.read_entity(&view, |app, _| app.settings().settings().device_paired) {
-            break;
-        }
-        assert!(Instant::now() < end, "no pairing");
-        thread::sleep(Duration::from_millis(30));
-    }
-    cx.update_entity(&view, |a, _| {
-        a.open_embedded_local_terminal("本机终端".into(), cfg)
-    });
-    draw(cx);
-    click_at(cx, win, 54., 24.);
-    draw(cx);
-    click_at(cx, win, 82., 143.);
-    for _ in 0..10 {
-        draw(cx);
-        thread::sleep(Duration::from_millis(45));
-    }
-    save_review_image!("devices.png", &cx.capture_screenshot(win.into()).unwrap());
-    cx.update_window(win.into(), |_, w, _| w.remove_window())
-        .unwrap();
-    host.close();
-    runtime.block_on(server.shutdown()).unwrap();
-}
-
-/// Optional native renderer check with a real monitor in one pane and a
-/// loopback SSH session in the other. Never read a user's btop configuration.
 #[cfg(unix)]
 fn capture_terminal_panes(cx: &mut HeadlessAppContext, fixture: &fixtures::Fixture) {
     use gpui::{

@@ -31,7 +31,7 @@ impl Pending {
 struct RestartActivity {
     // Include the terminal generation so a newly reconnected tab isn't
     // closed under consent given for its previous session.
-    terminals: Vec<(u64, u64, String, bool)>,
+    terminals: Vec<(u64, u64, String)>,
     forwards: Vec<u64>,
 }
 
@@ -43,7 +43,7 @@ impl RestartActivity {
                 .terminals
                 .iter()
                 .take(2)
-                .map(|(_, _, title, _)| {
+                .map(|(_, _, title)| {
                     title
                         .chars()
                         .filter(|c| !c.is_control())
@@ -59,9 +59,6 @@ impl RestartActivity {
                 "关闭 {} 个终端会话（{names}）",
                 self.terminals.len()
             ));
-            if self.terminals.iter().any(|t| t.3) {
-                actions.push("停止会话共享".to_owned());
-            }
         }
         if !self.forwards.is_empty() {
             actions.push(format!("停止 {} 条端口转发", self.forwards.len()));
@@ -347,22 +344,16 @@ impl RiftApp {
         if self.show_new_profile_modal || self.management.blocks_restart() {
             return Err("请先完成连接或端口转发的编辑和配置，再重启更新");
         }
-        if self.fonts.busy
-            || self.devices.blocks_restart()
-            || self.tabs.iter().any(|t| t.loading.is_some())
-        {
+        if self.fonts.busy || self.tabs.iter().any(|t| t.loading.is_some()) {
             return Err("正在处理任务，请完成后再重启更新");
         }
         let terminals = self
             .tabs
             .iter()
             .filter_map(|tab| match &tab.kind {
-                TabKind::LocalTerminal { session, .. } if session.is_alive() => Some((
-                    tab.id,
-                    tab.operation_id,
-                    tab.display_title(),
-                    tab.share().is_some(),
-                )),
+                TabKind::LocalTerminal { session, .. } if session.is_alive() => {
+                    Some((tab.id, tab.operation_id, tab.display_title()))
+                }
                 _ => None,
             })
             .collect();

@@ -30,10 +30,24 @@ fn optional_sign_in_does_not_replace_the_local_workspace(cx: &mut TestAppContext
         assert!(cx.opened_url().is_none());
         assert!(cx.debug_bounds("connection-search").is_none());
         assert!(cx.debug_bounds("reign-login").is_some());
-        assert!(cx.debug_bounds("reign-origin").is_none());
-        click(cx, "reign-endpoint");
         assert!(cx.debug_bounds("reign-origin").is_some());
-        click(cx, "reign-endpoint");
+        for retired in [
+            "library-devices",
+            "devices-page",
+            "device-pair",
+            "reign-device-login",
+            "reign-password",
+            "terminal-sharing",
+        ] {
+            assert!(
+                cx.debug_bounds(retired).is_none(),
+                "unexpected entry {retired}"
+            );
+        }
+        assert!(!view.read_with(cx, |app, _| app.reign.wants_sync));
+        click(cx, "reign-sync-opt-in");
+        assert!(view.read_with(cx, |app, _| app.reign.wants_sync));
+        click(cx, "reign-sync-opt-in");
         assert!(!view.read_with(cx, |app, _| app.reign.busy()));
         click(cx, "library-connections");
     }
@@ -64,23 +78,59 @@ fn desktop_login_pair_and_sign_out(cx: &mut TestAppContext) {
         });
     };
     click(cx, "library-reign");
-    click(cx, "reign-endpoint");
+    let dir = PathBuf::from(std::env::var("RIFT_TEST_DATA").unwrap());
+    let password = Zeroizing::new(std::fs::read_to_string(dir.join("admin.secret")).unwrap());
+    click(cx, "reign-origin");
     cx.simulate_input(&std::env::var("RIFT_TEST_REIGN").unwrap());
     click(cx, "reign-login");
-    let start = std::time::Instant::now();
-    while cx.opened_url().is_none() {
-        tick(cx);
-        assert!(start.elapsed() < Duration::from_secs(15));
-        std::thread::sleep(Duration::from_millis(18));
-    }
-    let dir = PathBuf::from(std::env::var("RIFT_TEST_DATA").unwrap());
-    std::fs::write(
-        dir.join("new"),
-        serde_json::to_vec(&("admin", cx.opened_url().unwrap(), None::<String>)).unwrap(),
-    )
-    .unwrap();
-    std::fs::rename(dir.join("new"), dir.join("request")).unwrap();
     wait(cx);
+    assert!(cx.opened_url().is_none());
+    assert!(cx.debug_bounds("reign-password").is_none());
+    click(cx, "reign-pin");
+    cx.simulate_input(&std::env::var("RIFT_TEST_PIN").unwrap());
+    click(cx, "reign-verify");
+    wait(cx);
+    click(cx, "reign-user");
+    cx.simulate_input("admin");
+    click(cx, "reign-password");
+    cx.simulate_input("temporary-input");
+    click(cx, "library-credentials");
+    assert!(view.read_with(cx, |app, _| app.reign.password.is_empty()
+        && app.reign.request.is_none()));
+    click(cx, "library-reign");
+    click(cx, "reign-login");
+    wait(cx);
+    assert!(cx.debug_bounds("reign-pin").is_none());
+    click(cx, "reign-password");
+    cx.simulate_input("should-disappear");
+    cx.executor().advance_clock(Duration::from_secs(121));
+    tick(cx);
+    assert!(cx.debug_bounds("reign-password").is_none());
+    assert!(view.read_with(cx, |app, _| app.reign.password.is_empty()
+        && app.reign.failed));
+    click(cx, "reign-login");
+    wait(cx);
+    click(cx, "reign-user");
+    cx.simulate_input("admin");
+    click(cx, "reign-password");
+    cx.simulate_input(&password);
+    click(cx, "reign-approve");
+    wait(cx);
+    assert!(cx.debug_bounds("reign-create").is_none());
+    assert!(cx.debug_bounds("reign-pair").is_none());
+    assert!(view.read_with(cx, |app, _| {
+        app.reign.login.as_ref().is_some_and(|a| !a.sync_enabled())
+    }));
+    click(cx, "reign-enable-sync");
+    wait(cx);
+    click(cx, "reign-user");
+    cx.simulate_input("admin");
+    click(cx, "reign-password");
+    cx.simulate_input(&password);
+    click(cx, "reign-approve");
+    wait(cx);
+    assert!(cx.opened_url().is_none());
+    assert!(view.read_with(cx, |app, _| app.reign.password.is_empty()));
     assert!(view.read_with(cx, |app, _| app.reign.directory.is_none()
         && app.store.sync_index().is_none()));
     click(cx, "reign-create");

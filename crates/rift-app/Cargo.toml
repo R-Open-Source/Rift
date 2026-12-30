@@ -23,7 +23,6 @@ online = ["dep:rift-account", "rift-desktop/online", "dep:anyhow"]
 [dependencies]
 anyhow = { workspace = true, optional = true }
 rift-account = { workspace = true, optional = true, features = ["client"] }
-rift-link.workspace = true
 tokio.workspace = true
 chrono.workspace = true
 regex = "1"
@@ -53,7 +52,6 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 embed-resource = "3"
 
 [dev-dependencies]
-rift-server = { path = "../../server" }
 serde.workspace = true
 serde_json.workspace = true
 gpui = { workspace = true, features = ["test-support"] }

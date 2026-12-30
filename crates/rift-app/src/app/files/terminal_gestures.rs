@@ -88,8 +88,7 @@ impl RiftApp {
         else {
             return None;
         };
-        if session.remote().is_some()
-            || screen.alternate_screen
+        if screen.alternate_screen
             || (screen.mouse_tracking && screen.scrollback_offset == 0)
             || !screen.alive
             || (tab.protocol() == ProtocolKind::Ssh && tab.ssh_session().is_none())
@@ -455,9 +454,7 @@ impl RiftApp {
                 // Auto-copy only output, file links and read-only selections.
                 if let Some(tab) = self.active_tab()
                     && let TabKind::LocalTerminal { session, .. } = &tab.kind
-                    && (!selected
-                        || session.remote().is_some_and(|s| !s.status().writable)
-                        || !view.command_selected(tab.id))
+                    && (!selected || !view.command_selected(tab.id))
                     && let Some(text) = view.clipboard_text(session).filter(|s| !s.is_empty())
                 {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));

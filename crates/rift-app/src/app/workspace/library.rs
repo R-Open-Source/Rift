@@ -7,7 +7,6 @@ enum Section {
     #[default]
     Connections,
     Credentials,
-    Devices,
     #[cfg(feature = "online")]
     Reign,
 }
@@ -105,32 +104,12 @@ impl RiftApp {
         }
     }
 
-    pub(in crate::app) fn showing_devices(&self) -> bool {
-        self.active_tab.is_none() && self.ui.library.section == Section::Devices
-    }
-
-    pub(in crate::app) fn show_devices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.enter_library(false);
-        self.ui.library.section = Section::Devices;
-        self.set_focused_target(
-            if self.settings.settings().device_paired || self.devices_connected() {
-                FocusedTarget::None
-            } else {
-                FocusedTarget::PairCode
-            },
-        );
-        self.sync_text_editor();
-        window.focus(&self.focus_handle, cx);
-        cx.notify();
-    }
-
     pub(in crate::app) fn enter_library(&mut self, credentials: bool) {
         self.hide_credential();
         if let Some(tab) = self.active_tab().filter(|t| !is_utility(t)) {
             self.ui.last_session = Some(tab.id);
         }
         self.active_tab = None;
-        self.cancel_device_action();
         self.ui.library.section = if credentials {
             Section::Credentials
         } else {
@@ -145,7 +124,7 @@ impl RiftApp {
         self.text_editor.select_all();
     }
 
-    pub(super) fn show_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::app) fn show_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.enter_library(false);
         window.focus(&self.focus_handle, cx);
         cx.notify();
@@ -283,9 +262,6 @@ impl RiftApp {
         if self.showing_reign() {
             return self.reign_key(event, window, cx);
         }
-        if self.showing_devices() {
-            return self.device_key(event, window, cx);
-        }
         if key == "f" && (mods.platform || mods.control) && !mods.alt {
             self.focused_target = FocusedTarget::ConnectionSearch;
             window.focus(&self.focus_handle, cx);
@@ -390,20 +366,12 @@ impl RiftApp {
         let width = available - rail;
         let pad = if width < 540. { 14. } else { 26. };
         let stacked = rail == 0. && width - 2. * pad < 400.;
-        let auxiliary = self.showing_devices() || self.showing_reign();
-        let content = if auxiliary {
+        let auxiliary = self.showing_reign();
+        let content = match self.ui.library.section {
             #[cfg(feature = "online")]
-            if self.showing_reign() {
-                self.render_reign(width, p, cx)
-            } else {
-                self.render_devices(width, p, cx)
-            }
-            #[cfg(not(feature = "online"))]
-            self.render_devices(width, p, cx)
-        } else if self.showing_credentials() {
-            self.render_keychain(width, p, cx)
-        } else {
-            self.render_library(width, p, cx)
+            Section::Reign => self.render_reign(width, p, cx),
+            Section::Credentials => self.render_keychain(width, p, cx),
+            _ => self.render_library(width, p, cx),
         };
         element("connection-center")
             .flex()
@@ -520,12 +488,6 @@ impl RiftApp {
                 "登录凭据",
                 Icon::Key,
             ),
-            (
-                Section::Devices,
-                "library-devices",
-                "远程设备",
-                Icon::Devices,
-            ),
             #[cfg(feature = "online")]
             (Section::Reign, "library-reign", "账号与同步", Icon::Cloud),
         ] {
@@ -567,12 +529,9 @@ impl RiftApp {
                             Section::Reign if !app.showing_reign() => {
                                 app.enter_library(false);
                                 app.ui.library.section = Section::Reign;
-                                app.set_focused_target(FocusedTarget::None);
+                                app.focus_reign(cx);
                                 app.sync_text_editor();
                                 cx.notify();
-                            }
-                            Section::Devices if !app.showing_devices() => {
-                                app.show_devices(window, cx)
                             }
                             _ => {}
                         }
@@ -1222,6 +1181,39 @@ impl RiftApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn connection_center_never_offers_terminal_pairing(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = cx.add_window_view(|_, cx| {
+            let mut app = RiftApp::new(ProfileStore::with_starter_profiles(), cx);
+            // Keep the legacy preferences intact on upgrades. They no longer
+            // start a network connection or enable any sharing surfaces.
+            app.settings.settings_mut().device_paired = true;
+            app.settings.settings_mut().sync_connections = true;
+            app
+        });
+        for width in [1260., 810., 500.] {
+            cx.simulate_resize(gpui::size(px(width), px(620.)));
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("library-connections").is_some());
+            assert!(cx.debug_bounds("library-credentials").is_some());
+            assert_eq!(
+                cx.debug_bounds("library-reign").is_some(),
+                cfg!(feature = "online")
+            );
+            for id in [
+                "library-devices",
+                "devices-page",
+                "device-pair",
+                "pair-code",
+                "terminal-sharing",
+            ] {
+                assert!(cx.debug_bounds(id).is_none());
+            }
+            assert!(app.read_with(cx, |a, _| a.settings.settings().device_paired
+                && a.settings.settings().sync_connections));
+        }
+    }
 
     #[gpui::test]
     fn profiles_sort_logins_and_hosts_naturally_without_losing_search_or_pins(

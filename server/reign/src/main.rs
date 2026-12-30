@@ -1,4 +1,5 @@
 //! Managed child. No listening port, OAuth password, or terminal access.
+mod migrate;
 mod store;
 use reign_service::{
     Audit, Bootstrap, CallContext, LogEvent, LogLevel, Outcome, ServiceDb,
@@ -112,23 +113,24 @@ impl Host for SyncHost {
         if buf.len() > 8192 || s.recv().await?.is_some() {
             return Err(Code::InvalidArgument);
         }
-        let body = self
-            .blocking(move |db| {
-                call.remaining_budget_ms()?;
-                match call.open.operation.as_str() {
-                    "space.describe" if buf.as_ref() == b"{}" => {
-                        serde_json::to_vec(&db.space(&ns)?.0).map_err(|_| Code::Internal)
-                    }
-                    "bootstrap.create" => {
-                        let req =
-                            serde_json::from_slice(&buf).map_err(|_| Code::InvalidArgument)?;
-                        db.bootstrap(&ns, req, || call.remaining_budget_ms().map(drop))?;
-                        Ok(b"{}".to_vec())
-                    }
-                    _ => Err(Code::InvalidArgument),
+        let body = async {
+            let _slot = self.jobs.try_acquire().map_err(|_| Code::Busy)?;
+            call.remaining_budget_ms()?;
+            let db = Store(&self.store);
+            match call.open.operation.as_str() {
+                "space.describe" if buf.as_ref() == b"{}" => {
+                    serde_json::to_vec(&db.space(&ns).await?.0).map_err(|_| Code::Internal)
                 }
-            })
-            .await;
+                "bootstrap.create" => {
+                    let req = serde_json::from_slice(&buf).map_err(|_| Code::InvalidArgument)?;
+                    db.bootstrap(&ns, req, || call.remaining_budget_ms().map(drop))
+                        .await?;
+                    Ok(b"{}".to_vec())
+                }
+                _ => Err(Code::InvalidArgument),
+            }
+        }
+        .await;
         if open.operation == "bootstrap.create" {
             self.record(ctx, &open.operation, "device.bootstrap", start, &body)
                 .await?;
@@ -137,24 +139,6 @@ impl Host for SyncHost {
     }
 }
 impl SyncHost {
-    async fn blocking<T: Send + 'static>(
-        &self,
-        job: impl FnOnce(&mut Store<'_>) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        let slot = self
-            .jobs
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Code::Busy)?;
-        self.store
-            .run(move |db| {
-                let _permit = slot;
-                Ok(job(&mut Store(db)))
-            })
-            .await
-            .map_err(|_| Code::Internal)?
-    }
-
     async fn record<T>(
         &self,
         ctx: CallContext<'_>,
@@ -212,27 +196,27 @@ impl SyncHost {
         let hello = s.recv().await?.ok_or(Code::InvalidArgument)?;
         let ns = session.space.clone();
         let context = prologue(&ns, &session.client, &session.id);
-        let (peer, answer, mut channel) = self
-            .blocking(move |db| {
-                let (_, id) = db.space(&ns)?;
-                let mut state = id.responder(&context).map_err(|_| Code::Internal)?;
-                read_hello(&mut state, &hello).map_err(|_| Code::Forbidden)?;
-                let peer: Key = state
-                    .get_remote_static()
-                    .ok_or(Code::Forbidden)?
-                    .try_into()
-                    .map_err(|_| Code::Forbidden)?;
-                if !db.can_bind(&ns, peer)? {
-                    return Err(Code::Forbidden);
-                }
-                let answer = write_hello(&mut state).map_err(|_| Code::Internal)?;
-                Ok((
-                    peer,
-                    answer,
-                    Channel::new(state).map_err(|_| Code::Internal)?,
-                ))
-            })
-            .await?;
+        let (peer, answer, mut channel) = {
+            let _slot = self.jobs.try_acquire().map_err(|_| Code::Busy)?;
+            let db = Store(&self.store);
+            let (_, id) = db.space(&ns).await?;
+            let mut state = id.responder(&context).map_err(|_| Code::Internal)?;
+            read_hello(&mut state, &hello).map_err(|_| Code::Forbidden)?;
+            let peer: Key = state
+                .get_remote_static()
+                .ok_or(Code::Forbidden)?
+                .try_into()
+                .map_err(|_| Code::Forbidden)?;
+            if !db.can_bind(&ns, peer).await? {
+                return Err(Code::Forbidden);
+            }
+            let answer = write_hello(&mut state).map_err(|_| Code::Internal)?;
+            (
+                peer,
+                answer,
+                Channel::new(state).map_err(|_| Code::Internal)?,
+            )
+        };
         s.send(answer).await?;
         let proof = s.recv().await?.ok_or(Code::InvalidArgument)?;
         channel
@@ -294,16 +278,18 @@ impl CiphertextHandler for SyncHost {
         let ns = session.space.clone();
         let start = Instant::now();
         let read_only = self.config.read_only;
-        let reply = self
-            .blocking(move |db| {
-                if read_only && matches!(req, Request::Put { .. }) {
-                    return Err(Code::Forbidden);
-                }
-                db.handle(&ns, who, req, call.open.idempotency_key.as_deref(), || {
+        let reply = async {
+            let _slot = self.jobs.try_acquire().map_err(|_| Code::Busy)?;
+            if read_only && matches!(req, Request::Put { .. }) {
+                return Err(Code::Forbidden);
+            }
+            Store(&self.store)
+                .handle(&ns, who, req, key.as_deref(), || {
                     call.remaining_budget_ms().map(drop)
                 })
-            })
-            .await;
+                .await
+        }
+        .await;
         let action = match op.as_str() {
             "devices.enroll" => Some("device.pair"),
             "devices.remove" => Some("device.revoke"),
@@ -342,15 +328,26 @@ async fn main() -> anyhow::Result<()> {
         "Rift 服务协议或标识不匹配"
     );
     let config = b.config::<Config>()?;
-    let store = b.database(&[store::schema_1]).await?;
+    let previous = b.resources()?.previous;
+    let legacy = migrate::requires_import(previous)?;
+    anyhow::ensure!(b.resources()?.data_version == 2, "不兼容的连接库数据格式");
+    let store = b.database(&[store::SCHEMA_1]).await?;
     let audit = b.audit()?;
-    b.serve(Arc::new(SyncHost {
-        store,
-        audit,
-        config,
-        bindings: Default::default(),
-        jobs: Arc::new(tokio::sync::Semaphore::new(16)),
-    }))
+    b.serve_with_init(
+        Arc::new(SyncHost {
+            store: store.clone(),
+            audit,
+            config,
+            bindings: Default::default(),
+            jobs: Arc::new(tokio::sync::Semaphore::new(16)),
+        }),
+        async move {
+            if legacy {
+                migrate::import(&store).await?;
+            }
+            Ok(())
+        },
+    )
     .await
 }
 #[cfg(test)]

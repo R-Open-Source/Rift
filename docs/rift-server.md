@@ -1,4 +1,6 @@
-# RiftServer
+# RiftServer 历史版本说明
+
+> 适用范围为 Rift 0.2.10 及更早版本。0.3.0 起，桌面和手机只在 Online 中提供可选的 [Reign 登录与连接库同步](reign.md)。远程协助使用 [Remote](https://github.com/R-Open-Source/Remote)。新版没有下文的终端配对入口，不读取独立 RiftServer 配对凭据。已有独立部署不会被修改。
 
 本文介绍独立的终端共享与私有中继。若只需账号和连接库同步，请参阅 [Reign 受管服务](reign.md)。两套设备配对码互不通用。
 

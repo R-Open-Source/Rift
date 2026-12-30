@@ -4,8 +4,6 @@ import Security
 import UIKit
 
 private final class AccountSlots: AccountStorage, @unchecked Sendable {
-    @MainActor weak var state: ReignModel?
-
     private func key(_ slot: String) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
          kSecAttrService as String: "org.ropensource.rift.reign.v1",
@@ -38,31 +36,23 @@ private final class AccountSlots: AccountStorage, @unchecked Sendable {
         }
         return status == errSecSuccess
     }
-    func authorization(url: String, code: String) {
-        Task { @MainActor [weak self] in
-            guard let state = self?.state, state.loginPending else { return }
-            var parts = URLComponents(string: url)
-            parts?.queryItems = [URLQueryItem(name: "user_code", value: code)]
-            state.prompt = (code, parts?.url)
-        }
-    }
 }
 
 @MainActor
 private final class ReignModel: ObservableObject {
     @Published var info: AccountInfo?
-    @Published var prompt: (String, URL?)?
+    @Published var prompt: LoginPrompt?
+    @Published var wantsSync = false
     @Published var busy = false
     @Published var message = ""
     @Published var name = UIDevice.current.userInterfaceIdiom == .pad ? "我的 iPad" : "我的 iPhone"
     @Published var origin = ""
     @Published var code = ""
-    var loginPending = false
+    private var generation = 0
     private let client: MobileAccount
     init() {
         let slots = AccountSlots()
         client = MobileAccount(storage: slots)
-        slots.state = self
     }
 
     private func perform<T>(_ operation: @escaping (MobileAccount) throws -> T,
@@ -71,7 +61,7 @@ private final class ReignModel: ObservableObject {
         busy = true
         message = ""
         Task {
-            defer { busy = false; loginPending = false; prompt = nil }
+            defer { busy = false }
             do {
                 let api = client
                 let value = try await Task.detached { try operation(api) }.value
@@ -85,16 +75,48 @@ private final class ReignModel: ObservableObject {
     }
     private func update(_ state: AccountInfo?) {
         info = state
+        prompt = nil
+        if let state { origin = state.origin }
         message = state?.note ?? ""
         code = ""
     }
-    func refresh() { perform({ try $0.resume() }) { self.update($0) } }
-    func login() {
-        let url = origin
-        loginPending = true
-        perform({ try $0.signIn(origin: url) }) { self.update($0) }
+    func refresh() {
+        perform({ (try $0.resume(), try $0.savedAddress()) }) { status in
+            if self.origin.isEmpty { self.origin = status.1 }
+            self.update(status.0)
+        }
     }
-    func cancel() { if loginPending { client.cancelLogin() } }
+    private func request(_ action: @escaping (MobileAccount) throws -> LoginPrompt) {
+        let token = generation
+        prompt = nil
+        perform(action) { next in
+            guard self.generation == token else {
+                self.client.cancelLogin()
+                return
+            }
+            self.prompt = next
+        }
+    }
+    func begin(recheck: Bool = false) {
+        let address = info?.origin ?? origin.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sync = info != nil || wantsSync
+        origin = address
+        request { try $0.beginLogin(origin: address, sync: sync, recheck: recheck) }
+    }
+    func verify(_ pin: String) {
+        request { try $0.verifyServer(pin: pin) }
+    }
+    func approve(_ username: String, _ password: String) {
+        prompt = nil
+        perform({ try $0.approveLogin(username: username, password: password) }) { self.update($0) }
+    }
+    func cancel() {
+        generation += 1
+        client.cancelLogin()
+        prompt = nil
+        code = ""
+        message = ""
+    }
     func logout() {
         update(nil)
         perform({ try $0.signOut() }) { self.message = "已退出，本机连接已保留" }
@@ -135,7 +157,9 @@ private final class ReignModel: ObservableObject {
 struct AccountSheet: View {
     @ObservedObject var model: SessionModel
     @StateObject private var state = ReignModel()
-    @State private var configure = false
+    @State private var username = ""
+    @State private var password = ""
+    @State private var pin = ""
     @State private var merge = false
     @State private var removing: AccountPeer?
     @Environment(\.dismiss) private var dismiss
@@ -145,21 +169,59 @@ struct AccountSheet: View {
             Form {
                 if state.busy { ProgressView().frame(maxWidth: .infinity) }
                 if let prompt = state.prompt {
-                    Section("登录 Reign 并核对授权码") {
-                        Text(prompt.0).font(.title.monospaced()).textSelection(.enabled)
-                        if let url = prompt.1 { Link("打开浏览器", destination: url) }
-                        Button("取消登录", action: state.cancel)
+                    Section {
+                        Text(state.origin).font(.footnote)
+                        if prompt.verify {
+                            Text("核对服务器指纹").font(.headline)
+                            Text(prompt.fingerprint).font(.footnote.monospaced())
+                            TextField("粘贴管理员提供的 64 位指纹", text: $pin)
+                                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                                .accessibilityIdentifier("reign.pin")
+                            Button("核对并继续") {
+                                state.verify(pin)
+                                pin = ""
+                            }.disabled(pin.trimmingCharacters(in: .whitespacesAndNewlines).count != 64)
+                        } else {
+                            Text(prompt.app).font(.headline)
+                            ForEach(prompt.permissions, id: \.self) { scope in Text(scope).font(.footnote) }
+                            TextField("账号", text: $username)
+                                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                                .accessibilityIdentifier("reign.user")
+                            SecureField("密码", text: $password).accessibilityIdentifier("reign.password")
+                            Button("登录并授权") {
+                                state.approve(username, password)
+                                clearFields()
+                            }.disabled(username.isEmpty || password.isEmpty)
+                        }
+                        Button("取消", role: .cancel) {
+                            clearFields()
+                            state.cancel()
+                        }
+                    }.disabled(state.busy)
+                    .task(id: prompt.expiresMs) {
+                        guard !prompt.verify else { return }
+                        do { try await Task.sleep(for: .milliseconds(Int(prompt.expiresMs))) }
+                        catch { return }
+                        guard !Task.isCancelled && state.prompt != nil else { return }
+                        clearFields()
+                        state.cancel()
+                        state.message = "授权请求已超时，请重新连接"
                     }
                 } else if let info = state.info {
                     signedIn(info).disabled(state.busy)
                 } else {
                     Section {
-                        Button("登录 Reign", action: state.login).accessibilityIdentifier("reign.login")
-                        DisclosureGroup("服务地址", isExpanded: $configure) {
-                            TextField("http://localhost:8780", text: $state.origin)
-                                .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                        TextField("route://主机:8788", text: $state.origin)
+                            .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                            .accessibilityIdentifier("reign.origin")
+                        Toggle("同时授权连接库同步", isOn: $state.wantsSync)
+                        Button("继续") { state.begin() }.accessibilityIdentifier("reign.login")
+                            .disabled(state.origin.isEmpty)
+                        if !state.origin.isEmpty {
+                            Button("重新核对指纹") { state.begin(recheck: true) }
                         }
-                    } footer: { Text("用 Reign 在自己的设备间同步 SSH 地址。直接连接无需登录。") }
+                        Button("暂不登录") { dismiss() }
+                    }
                     .disabled(state.busy)
                 }
                 if !state.message.isEmpty { Text(state.message).font(.callout).textSelection(.enabled) }
@@ -167,7 +229,7 @@ struct AccountSheet: View {
             .navigationTitle("账号与同步").navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("完成") { dismiss() }.accessibilityIdentifier("reign.done") }
             .onAppear { state.refresh() }
-            .onDisappear { state.cancel() }
+            .onDisappear { clearFields(); state.cancel() }
             .confirmationDialog("合并本机和云端的 SSH 地址？", isPresented: $merge, titleVisibility: .visible) {
                 Button("确认合并") { state.sync(model, upload: true) }
             } message: { Text("上传本机新增的名称、地址、端口和用户名，同时取回新地址。") }
@@ -177,12 +239,26 @@ struct AccountSheet: View {
             } message: { _ in Text("移除后无法继续同步，已保存的连接保留。") }
         }
     }
+    private func clearFields() {
+        username = ""
+        password = ""
+        pin = ""
+    }
     @ViewBuilder private func signedIn(_ info: AccountInfo) -> some View {
         Section {
             LabeledContent("Reign", value: info.displayName)
             Text(info.origin).font(.footnote).textSelection(.enabled)
-        } footer: { Text("服务指纹  \(info.fingerprint)").textSelection(.enabled) }
-        if !info.paired {
+        } footer: {
+            if info.syncEnabled {
+                Text("连接库指纹  \(info.fingerprint)").textSelection(.enabled)
+            }
+        }
+        if !info.syncEnabled {
+            Section {
+                Button("授权同步") { state.begin() }
+            } header: { Text("连接库同步") }
+              footer: { Text("未开启，连接仅保存在本机。") }
+        } else if !info.paired {
             Section {
                 TextField("设备名称", text: $state.name)
                 if info.initialized {
@@ -191,7 +267,7 @@ struct AccountSheet: View {
                 }
                 Button(info.initialized ? "加入同步" : "设为首台设备", action: state.join)
                     .disabled(state.name.isEmpty || (info.initialized && state.code.isEmpty))
-            } footer: { Text("配对只用于连接库，不会开放终端。") }
+            } header: { Text("加入加密连接库") }
         } else {
             Section {
                 Button("取回连接") { state.sync(model, upload: false) }
@@ -211,7 +287,7 @@ struct AccountSheet: View {
                 if info.owner { Button("复制配对码", action: state.invite) }
             }
         }
-        Button("刷新设备", action: state.refresh)
+        if info.syncEnabled { Button("刷新设备", action: state.refresh) }
         Button("退出登录", role: .destructive, action: state.logout)
     }
 }

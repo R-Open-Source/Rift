@@ -19,6 +19,17 @@ fn internal<T>(_: T) -> Code {
 pub fn opaque(s: &str, max: usize) -> bool {
     (38..=max).contains(&s.len()) && token(s)
 }
+/// Accept only the bounded, canonical ciphertext envelope. The service
+/// never receives a library key and cannot inspect credentials or verify
+/// the authentication tag. Clients authenticate before deserialization.
+pub(crate) fn library_envelope(s: &str) -> bool {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    const MIN_BYTES: usize = 12 + 16 + 2;
+    s.len() <= MAX_DOCUMENT
+        && URL_SAFE_NO_PAD
+            .decode(s)
+            .is_ok_and(|bytes| bytes.len() >= MIN_BYTES)
+}
 fn token(s: &str) -> bool {
     s.bytes()
         .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
@@ -256,7 +267,7 @@ impl Store<'_> {
             }
             Request::Put { base, envelope } => {
                 let id = key.filter(|s| receipt_id(s)).ok_or(Code::InvalidArgument)?;
-                if !opaque(&envelope, MAX_DOCUMENT) {
+                if !library_envelope(&envelope) {
                     return Err(Code::InvalidArgument);
                 }
                 let mut h = Sha256::new();

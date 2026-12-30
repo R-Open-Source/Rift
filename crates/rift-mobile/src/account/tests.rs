@@ -1,4 +1,5 @@
 use super::*;
+use address::MobileLogin;
 
 type Secrets = Arc<Mutex<std::collections::HashMap<String, Zeroizing<String>>>>;
 struct Device(Secrets);
@@ -46,7 +47,7 @@ fn mobile_sync() -> Result<(), MobileError> {
     let url = std::env::var("RIFT_TEST_REIGN").unwrap();
     let secrets = Secrets::default();
     let a = MobileAccount::new(Box::new(Device(secrets.clone())));
-    assert!(a.resume()?.is_none() && a.sync_addresses(vec![]).is_err());
+    assert!(a.resume()?.is_none() && a.sync_addresses(vec![], false, false, None).is_err());
     assert!(a.begin_login(url.clone(), false, false)?.verify);
     a.cancel_login();
     assert!(
@@ -64,8 +65,18 @@ fn mobile_sync() -> Result<(), MobileError> {
         host: "server-1.invalid".into(),
         user: "tester".into(),
         port: 2222,
+        login: Some(MobileLogin::new(
+            "fixture-mobile-login".into(),
+            String::new(),
+            String::new(),
+            String::new(),
+        )),
     };
-    assert_eq!(a.sync_addresses(vec![item.clone()])?.uploaded, 1);
+    assert_eq!(
+        a.sync_addresses(vec![item.clone()], true, false, None)?
+            .uploaded,
+        1
+    );
     let invite = a.invite()?;
     drop(a);
     let a = MobileAccount::new(Box::new(Device(secrets)));
@@ -75,10 +86,103 @@ fn mobile_sync() -> Result<(), MobileError> {
     assert!(authorize(&b, url, true)?.initialized);
     let d = b.join("guest-phone".into(), Some(invite))?;
     assert!(d.paired && !d.owner);
-    let book = b.sync_addresses(vec![])?;
+    let book = b.sync_addresses(vec![], false, false, None)?;
     assert_eq!(book.uploaded, 0);
     assert_eq!(book.hosts[0].port, 2222);
-    assert_eq!(b.sync_addresses(vec![item])?.uploaded, 0);
+    assert_eq!(
+        b.sync_addresses(vec![item.clone()], true, false, None)?
+            .uploaded,
+        0
+    );
+    assert!(
+        book.hosts[0]
+            .login
+            .as_ref()
+            .is_some_and(|v| v.password() == "fixture-mobile-login" && v.private_key().is_empty())
+    );
+    // Generate only a disposable test key; no system identities or user
+    // account storage are available to either simulated phone.
+    use ssh_key::{Algorithm, LineEnding, PrivateKey, getrandom::SysRng, rand_core::UnwrapErr};
+    let key = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)
+        .unwrap()
+        .encrypt(&mut SysRng, b"fixture-key-passphrase")
+        .unwrap()
+        .to_openssh(LineEnding::LF)
+        .unwrap();
+    let mut with_key = item.clone();
+    with_key.login = Some(MobileLogin::new(
+        "fixture-mobile-login".into(),
+        key.to_string(),
+        "fixture-key-passphrase".into(),
+        String::new(),
+    ));
+    assert_eq!(
+        a.sync_addresses(vec![with_key.clone()], true, false, None)?
+            .uploaded,
+        0
+    );
+    assert_eq!(
+        a.sync_addresses(vec![with_key], true, true, None)?.uploaded,
+        1
+    );
+    let opted_out = b.sync_addresses(vec![], false, false, None)?;
+    assert!(
+        opted_out.hosts[0]
+            .login
+            .as_ref()
+            .is_some_and(|v| v.private_key().is_empty() && v.passphrase().is_empty())
+    );
+    let selected = b.sync_addresses(vec![], false, true, None)?;
+    assert!(
+        selected.hosts[0]
+            .login
+            .as_ref()
+            .is_some_and(|v| v.private_key() == *key && v.passphrase() == "fixture-key-passphrase")
+    );
+    let mut changed = item.clone();
+    changed.login = Some(MobileLogin::new(
+        "fixture-mobile-replaced".into(),
+        String::new(),
+        String::new(),
+        String::new(),
+    ));
+    let review = b.sync_addresses(vec![changed.clone()], true, false, None)?;
+    assert!(review.hosts.is_empty() && review.conflicts == 1 && review.uploaded == 0);
+    assert!(
+        b.sync_addresses(
+            vec![changed.clone()],
+            true,
+            false,
+            Some(CredentialChoice {
+                revision: 0,
+                prefer_local: true
+            })
+        )
+        .is_err()
+    );
+    let approved = CredentialChoice {
+        revision: review.revision,
+        prefer_local: true,
+    };
+    assert_eq!(
+        b.sync_addresses(vec![changed], true, false, Some(approved))?
+            .uploaded,
+        1
+    );
+    let next = a.sync_addresses(vec![], false, false, None)?;
+    assert!(
+        next.hosts[0]
+            .login
+            .as_ref()
+            .is_some_and(|l| l.password() == "fixture-mobile-replaced")
+    );
+    let preserved = a.sync_addresses(vec![], false, true, None)?;
+    assert!(
+        preserved.hosts[0]
+            .login
+            .as_ref()
+            .is_some_and(|v| v.private_key() == *key && v.password() == "fixture-mobile-replaced")
+    );
     let phone = a
         .resume()?
         .unwrap()
@@ -88,58 +192,9 @@ fn mobile_sync() -> Result<(), MobileError> {
         .unwrap();
     assert!(b.remove_device(phone.id.clone()).is_err());
     assert_eq!(a.remove_device(phone.id)?.peers.len(), 1);
-    assert!(b.sync_addresses(vec![]).is_err());
+    assert!(b.sync_addresses(vec![], false, false, None).is_err());
     b.sign_out()?;
     a.sign_out()?;
     assert!(a.resume()?.is_none());
     Ok(())
-}
-
-#[test]
-fn ssh_additions_never_change_existing_entries_or_bypass_jump_rules() {
-    let mut s = ProfileStore::with_starter_profiles();
-    let host = Address {
-        label: "demo".into(),
-        host: "host.example".into(),
-        port: 22,
-        user: "tester".into(),
-    };
-    let jump = ConnectionProfile::new(
-        "jump",
-        "jump",
-        ConnectionConfig::Ssh(SshConfig {
-            username: "tester".into(),
-            host: "host.example".into(),
-            jump_host: Some("example.org".into()),
-            ..Default::default()
-        }),
-    );
-    s.add(jump.clone()).unwrap();
-    assert!(address(&jump).is_none());
-    assert_eq!(
-        add_bookmarks(&mut s, vec![host.clone(), host.clone()]).unwrap(),
-        1
-    );
-    assert_eq!(
-        add_bookmarks(
-            &mut s,
-            vec![Address {
-                label: "new".into(),
-                ..host
-            }]
-        )
-        .unwrap(),
-        0
-    );
-    assert_eq!(s.len(), 3);
-    assert_eq!(s.get("jump"), Some(&jump));
-    assert_eq!(
-        s.profiles()
-            .iter()
-            .filter_map(address)
-            .next()
-            .unwrap()
-            .label,
-        "demo"
-    );
 }

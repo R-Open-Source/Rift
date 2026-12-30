@@ -39,6 +39,7 @@ pub struct SshTarget {
     /// The picker reads only the selected file. No path is interpreted by SSH.
     pub private_key: String,
     pub passphrase: String,
+    pub certificate: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -107,11 +108,15 @@ struct MobileAuth {
     password: Mutex<Zeroizing<String>>,
     passphrase: Mutex<Zeroizing<String>>,
     key: Option<Arc<Zeroizing<String>>>,
+    certificate: String,
 }
 #[async_trait::async_trait]
 impl Interaction for MobileAuth {
     fn private_key(&self) -> Option<Arc<Zeroizing<String>>> {
         self.key.clone()
+    }
+    fn user_certificate(&self) -> Option<&str> {
+        (!self.certificate.is_empty()).then_some(&self.certificate)
     }
     async fn answer(&self, challenge: Challenge) -> rift_ssh::Result<Zeroizing<String>> {
         let (phase, message, fingerprint) = match challenge {
@@ -225,6 +230,7 @@ impl MobileTerminal {
                 password: Mutex::new(Zeroizing::new(target.password)),
                 passphrase: Mutex::new(Zeroizing::new(target.passphrase)),
                 key: (!key.trim().is_empty()).then(|| Arc::new(key)),
+                certificate: target.certificate,
             }),
         };
         let notify = signal.clone();

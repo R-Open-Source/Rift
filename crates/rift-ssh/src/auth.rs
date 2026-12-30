@@ -71,8 +71,18 @@ pub trait Interaction: Send + Sync {
         .map(LoginChoice::Password)
         .map(Some)
     }
+    /// Desktop may wrap an imported file with a device-local vault key.
+    /// The SSH client still checks the host key and matching certificate.
+    async fn read_key_file(&self, path: &Path) -> Result<Zeroizing<String>> {
+        read_identity(path).await
+    }
     /// A key explicitly selected by a sandboxed mobile file picker.
     fn private_key(&self) -> Option<Arc<Zeroizing<String>>> {
+        None
+    }
+    /// Certificate for an in-memory private key. The same validation as
+    /// a desktop certificate file applies before contacting the SSH server.
+    fn user_certificate(&self) -> Option<&str> {
         None
     }
     /// Called only after the entire authentication sequence succeeds.
@@ -93,7 +103,7 @@ async fn key_file(
     ui: &dyn Interaction,
     explicit: bool,
 ) -> Result<(keys::PrivateKey, bool)> {
-    let raw = Arc::new(read_identity(path).await?);
+    let raw = Arc::new(ui.read_key_file(path).await?);
     decode_key(raw, ui, explicit).await
 }
 
@@ -193,12 +203,13 @@ async fn sign_identity(
 }
 
 async fn selected_key(
+    ui: &dyn Interaction,
     handle: &mut Handle,
     user: &str,
     path: &Path,
     passphrase: Zeroizing<String>,
 ) -> Result<AuthResult> {
-    let raw = read_identity(path).await?;
+    let raw = ui.read_key_file(path).await?;
     let key = tokio::task::spawn_blocking(move || {
         if passphrase.is_empty() {
             unprotected_key(&raw)
@@ -264,7 +275,21 @@ async fn public_key(handle: &mut Handle, login: &Login) -> Result<Option<(AuthRe
     let interaction = login.interaction.as_ref();
     if let Some(raw) = interaction.private_key() {
         let (key, encrypted) = decode_key(raw, interaction, true).await?;
-        return Ok(Some((sign(handle, user, key).await?, encrypted)));
+        let result = if let Some(cert) = interaction.user_certificate() {
+            let cert = super::identity::check_user_certificate(cert, key.public_key())
+                .map_err(|e| Error::Invalid(e.into()))?;
+            let hash = handle.best_supported_rsa_hash().await?.flatten();
+            handle
+                .authenticate_openssh_cert(
+                    user,
+                    PrivateKeyWithHashAlg::new(Arc::new(key), hash),
+                    cert,
+                )
+                .await?
+        } else {
+            sign(handle, user, key).await?
+        };
+        return Ok(Some((result, encrypted)));
     }
     match &login.config.auth {
         SshAuth::PrivateKey { key_path, .. } => {
@@ -393,7 +418,15 @@ pub(super) async fn authenticate(handle: &mut Handle, login: &Login) -> Result<(
             }
             Some(LoginChoice::KeyFile { path, passphrase }) if public_key => {
                 retry = Some(SecretKind::KeyPassphrase);
-                match selected_key(handle, user, &expand_home(&path), passphrase).await {
+                match selected_key(
+                    login.interaction.as_ref(),
+                    handle,
+                    user,
+                    &expand_home(&path),
+                    passphrase,
+                )
+                .await
+                {
                     Ok(result) => {
                         used_key = accepted_step(&result);
                         if used_key {

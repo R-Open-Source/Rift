@@ -92,6 +92,7 @@ jobs:
         run: |
           cargo test --locked --workspace
           cargo test --locked -p rift-app -p rift-mobile -p rift-desktop --features online --lib
+          cargo test --locked -p rift-desktop --features online --test credential_sync
 
       - name: Check rendered title bar and optional account page
         if: runner.os == 'macOS'

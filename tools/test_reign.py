@@ -325,6 +325,16 @@ def lifecycle(work, admin, csrf, backups):
         flag.unlink()
 
 
+# Synthetic values shared with the Rust fixtures. Do not print a
+# database dump, an authentication payload or the dumped log body on error.
+CREDENTIAL_MARKERS = (
+    "fixture-login-password", "fixture-access-id", "fixture-storage-secret",
+    "fixture-session-token", "fixture-mobile-login", "fixture-mobile-replaced",
+    "fixture-desktop-password", "fixture-key-passphrase", "PRIVATE KEY-----",
+    "shared-credentials",
+)
+
+
 def audit_check(admin):
     events = exported(admin, "/admin/audit/download?service=rift")
     writes = [
@@ -346,6 +356,7 @@ def audit_check(admin):
     logs = exported(admin, "/admin/logs/download?service=rift")
     text = json.dumps([logs, events])
     for value in (
+        *CREDENTIAL_MARKERS,
         "owner-desk",
         "guest-phone",
         "server-1.invalid",
@@ -485,10 +496,12 @@ def exercise(tmp):
         for name in dbs:
             assert re.fullmatch(r"rg_[0-9a-f]{40}", name)
             body = lab.query(
-                "SELECT concat(ns,coalesce(envelope,'')) FROM spaces UNION ALL SELECT name FROM devices",
+                "SELECT row_to_json(s)::text FROM spaces s UNION ALL SELECT row_to_json(d)::text FROM devices d "
+                "UNION ALL SELECT row_to_json(r)::text FROM receipts r UNION ALL SELECT row_to_json(i)::text FROM invitations i",
                 name,
             )
             for raw in (
+                *CREDENTIAL_MARKERS,
                 "owner-desk",
                 "guest-phone",
                 "server-1.invalid",

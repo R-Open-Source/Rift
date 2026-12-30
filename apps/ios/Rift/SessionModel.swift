@@ -10,6 +10,7 @@ struct Host: Codable, Equatable, Identifiable {
     var password = ""
     var privateKey = ""
     var passphrase = ""
+    var certificate: String?
     var remember = true
 
     var id: String {
@@ -21,6 +22,7 @@ struct Host: Codable, Equatable, Identifiable {
         password = ""
         privateKey = ""
         passphrase = ""
+        certificate = nil
     }
     mutating func setAddress(_ value: String) {
         if value != host { clearSecrets() }
@@ -108,21 +110,45 @@ final class SessionModel: ObservableObject {
         } catch { self.error = "设备钥匙串不可用，连接未保存" }
     }
     #if RIFT_ONLINE
-    func importAddresses(_ addresses: [Address]) throws -> Int {
-        guard canStore else { throw CocoaError(.fileWriteNoPermission) }
-        var seen = Set(hosts.map(\.id))
-        let added = addresses.compactMap { address -> Host? in
-            let host = Host(host: address.host, user: address.user, port: String(address.port), label: address.label)
-            guard !host.user.isEmpty, !host.host.isEmpty, seen.insert(host.id).inserted else { return nil }
-            return host
+    func importAddresses(before: [Host], _ addresses: [Address]) throws -> Int {
+        guard canStore && hosts == before else { throw CocoaError(.fileWriteNoPermission) }
+        var next = before
+        var changed = 0
+        for addr in addresses {
+            guard !addr.user.isEmpty, !addr.host.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+            let i = next.firstIndex {
+                $0.host.lowercased() == addr.host.lowercased() && $0.user == addr.user && UInt16($0.port) == addr.port
+            }
+            var host = i.map { next[$0] } ?? Host(host: addr.host, user: addr.user,
+                                                   port: String(addr.port), label: addr.label)
+            if let login = addr.login {
+                let password = login.password()
+                if !password.isEmpty { host.password = password }
+                let file = login.privateKey()
+                if !file.isEmpty {
+                    let passphrase = login.passphrase()
+                    if !passphrase.isEmpty ||
+                        host.privateKey.trimmingCharacters(in: .whitespacesAndNewlines) != file.trimmingCharacters(in: .whitespacesAndNewlines) {
+                        host.passphrase = passphrase
+                    }
+                    host.privateKey = file
+                    host.certificate = login.certificate()
+                }
+            }
+            if let i {
+                guard next[i] != host else { continue }
+                next[i] = host
+            } else {
+                next.append(host)
+            }
+            changed += 1
         }
-        if !added.isEmpty {
-            let next = hosts + added
+        if changed > 0 {
             try HostVault.save(next)
             hosts = next
             if draft == Host() { editing = false }
         }
-        return added.count
+        return changed
     }
     #endif
     func remove(_ host: Host) {
@@ -147,7 +173,7 @@ final class SessionModel: ObservableObject {
             let root = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
                 appropriateFor: nil, create: true)
             let target = SshTarget(host: host.host, port: port, user: host.user, password: host.password,
-                                   privateKey: host.privateKey, passphrase: host.passphrase)
+                                   privateKey: host.privateKey, passphrase: host.passphrase, certificate: host.certificate ?? "")
             let live = try MobileTerminal(target: target, privateDirectory: root.path, cols: 48, rows: 24)
             session = live
             current = host

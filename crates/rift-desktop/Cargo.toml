@@ -12,6 +12,8 @@ default = []
 online = []
 
 [dependencies]
+# Both editions can unlock local SSH files imported by Online.
+rift-library.workspace = true
 portable-pty.workspace = true
 async-trait = "0.1"
 tokio = { workspace = true, features = ["io-util", "sync"] }

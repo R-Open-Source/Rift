@@ -40,6 +40,7 @@ fn direct_login_host_pin_key_reconnect_and_terminal_io() {
                 password: password.into(),
                 private_key,
                 passphrase: String::new(),
+                certificate: String::new(),
             },
             path.to_str().unwrap().into(),
             46,
@@ -123,4 +124,31 @@ fn direct_login_host_pin_key_reconnect_and_terminal_io() {
         2
     );
     assert_eq!(fs::read_to_string(known).unwrap(), format!("{other}\n"));
+}
+
+#[test]
+#[ignore = "requires the loopback-only SSH fixture"]
+fn imported_ssh_certificate_is_used_with_the_in_memory_key() {
+    let svc = fixtures::start(false);
+    fs::write(svc.base.join("a.key-only"), "").unwrap();
+    let app = svc.base.join("app");
+    let login = MobileTerminal::new(
+        SshTarget {
+            host: "127.0.0.1".into(),
+            port: svc.ports[0],
+            user: "certuser".into(),
+            password: String::new(),
+            private_key: fs::read_to_string(svc.base.join("identity")).unwrap(),
+            passphrase: String::new(),
+            certificate: fs::read_to_string(svc.base.join("user-cert.pub")).unwrap(),
+        },
+        app.to_str().unwrap().into(),
+        46,
+        21,
+    )
+    .unwrap();
+    let prompt = wait(&login, |f| f.phase == Phase::ConfirmHost);
+    assert!(login.answer(prompt.prompt_id, true, String::new()));
+    wait(&login, |f| f.phase == Phase::Connected);
+    login.disconnect();
 }

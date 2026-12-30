@@ -1,13 +1,13 @@
 //! Consume only the signed Rift v2 / data v1 schema exported by Reign.
 //! This runs on the inactive candidate, in one transaction, before readiness.
-use crate::store::{opaque, receipt_id};
+use crate::store::{library_envelope, opaque, receipt_id};
 use anyhow::{Result, anyhow, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reign_service::{
     PreviousData, ServiceDb,
     sqlx::{self, PgConnection, query, query_scalar},
 };
-use rift_account::wire::{Identity, MAX_DEVICES, MAX_DOCUMENT};
+use rift_account::wire::{Identity, MAX_DEVICES};
 use serde::{Deserialize, de::DeserializeOwned};
 use zeroize::Zeroizing;
 
@@ -87,7 +87,7 @@ async fn insert(db: &mut PgConnection, table: &str, row: &str) -> Result<()> {
                 hash(&s.ns)
                     && s.revision >= 0
                     && (s.revision == 0) == s.envelope.is_none()
-                    && s.envelope.as_ref().is_none_or(|e| opaque(e, MAX_DOCUMENT)),
+                    && s.envelope.as_ref().is_none_or(|e| library_envelope(e)),
                 "无效的旧空间"
             );
             let raw = s.identity.decode()?;

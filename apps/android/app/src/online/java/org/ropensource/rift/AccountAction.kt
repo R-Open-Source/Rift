@@ -41,6 +41,10 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
     var busy by mutableStateOf(false)
     var challenge by mutableStateOf<LoginPrompt?>(null)
     var wantsSync by mutableStateOf(false)
+    var includeKeys by mutableStateOf(false)
+    class Review(val hosts: List<Host>, val upload: Boolean, val keys: Boolean,
+                 val revision: ULong, val count: UInt)
+    var review by mutableStateOf<Review?>(null)
     var info by mutableStateOf<AccountInfo?>(null)
     var message by mutableStateOf("")
     var origin by mutableStateOf("")
@@ -100,6 +104,8 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
         runTask({ client.join(label, token) }) { update(it) }
     }
     fun cancel() {
+        includeKeys = false
+        review = null
         generation++
         client.cancelLogin()
         challenge = null
@@ -107,6 +113,7 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
         message = ""
     }
     fun logout() {
+        cancel()
         update(null)
         runTask({ client.signOut() }) { message = "已退出，本机连接已保留" }
     }
@@ -119,15 +126,44 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
     fun remove(peer: AccountPeer) =
         runTask({ if (peer.local) client.leave() else client.removeDevice(peer.id) }) { update(it) }
 
-    fun sync(model: SessionModel, publish: Boolean) {
-        val added = if (publish) model.saved.map {
-            Address(it.label, it.host, it.port.toUShort(), it.user)
-        } else emptyList()
-        runTask({ client.syncAddresses(added) }) { book ->
-            val n = model.importAddresses(book.hosts.map { Host(host = it.host, user = it.user,
-                label = it.label, port = it.port.toString()) })
-            info = info?.copy(revision = book.revision)
-            message = "本机新增 $n 项 · 云端新增 ${book.uploaded} 项"
+    fun sync(model: SessionModel, publish: Boolean, decision: Boolean? = null) {
+        if (busy) return
+        val before = model.saved
+        val pending = review
+        review = null
+        val selected = pending?.keys ?: includeKeys
+        val current = generation
+        if (pending != null && (before != pending.hosts || publish != pending.upload)) {
+            message = "本机连接已变更，请重新同步"
+            return
+        }
+        val resolution = if (pending != null && decision != null) CredentialChoice(pending.revision, decision) else null
+        val local = before.map { h ->
+            val login = MobileLogin(h.password, if (selected) h.privateKey else "",
+                if (selected) h.passphrase else "", if (selected) h.certificate else "")
+            Address(h.label, h.host, h.port.toUShort(), h.user, login)
+        }
+        includeKeys = false
+        runTask({
+            try { client.syncAddresses(local, publish, selected, resolution) }
+            finally { local.forEach { it.login?.close() } }
+        }) { book ->
+            try {
+                if (generation != current) return@runTask
+                if (book.conflicts > 0u) {
+                    review = Review(before, publish, selected, book.revision, book.conflicts)
+                    return@runTask
+                }
+                val n = model.importAddresses(before, book.hosts.map { h ->
+                    val login = h.login
+                    Host(host = h.host, user = h.user, label = h.label, port = h.port.toString(),
+                        password = login?.password().orEmpty(), privateKey = login?.privateKey().orEmpty(),
+                        passphrase = login?.passphrase().orEmpty(), certificate = login?.certificate().orEmpty())
+                })
+                info = info?.copy(revision = book.revision)
+                message = "本机更新 $n 项 · 云端更新 ${book.uploaded} 项" +
+                    if (book.skipped > 0u) " · 同址重复，跳过 ${book.skipped} 项" else ""
+            } finally { book.hosts.forEach { it.login?.close() } }
         }
     }
     override fun onCleared() {
@@ -235,7 +271,11 @@ internal fun AccountAction(model: SessionModel) {
                         (!info.initialized || state.code.isNotBlank())) { Text(if (info.initialized) "加入同步" else "设为首台设备") }
                 } else {
                     Text("连接库 · 版本 ${info.revision}", style = MaterialTheme.typography.titleMedium)
-                    Text("只新增直连 SSH 地址。已有连接、密码和私钥保留在本机。")
+                    Text("直连 SSH 和已保存的密码端到端加密同步。")
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("本次同步 SSH 私钥和口令", modifier = Modifier.weight(1f))
+                        Switch(checked = state.includeKeys, enabled = can, onCheckedChange = { state.includeKeys = it })
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         Button(onClick = { state.sync(model, false) }, enabled = can) { Text("取回连接") }
                         OutlinedButton(onClick = { merge = true },enabled = can && model.saved.isNotEmpty()) { Text("合并连接") }
@@ -259,9 +299,19 @@ internal fun AccountAction(model: SessionModel) {
             if (state.message.isNotEmpty()) Text(state.message, color = MaterialTheme.colorScheme.primary)
         }
     }
+    state.review?.let { pending ->
+        AlertDialog(onDismissRequest = { state.review = null },
+            title = { Text("${pending.count} 个连接的凭据不同") },
+            text = { Text("只替换有冲突的凭据。其他连接和本机未选中的私钥会保留。") },
+            confirmButton = { TextButton(onClick = { state.sync(model,pending.upload,false) }) { Text("使用云端") } },
+            dismissButton = { Row {
+                TextButton(onClick = { state.review = null }) { Text("取消") }
+                if (pending.upload) TextButton(onClick = { state.sync(model,true,true) }) { Text("使用本机") }
+            } })
+    }
     if (merge || confirm != null) AlertDialog(onDismissRequest = { merge = false; confirm = null },
-        title = {Text(if (merge) "合并本机和云端的 SSH 地址？" else "移除「${confirm?.label}」？")},
-        text = {Text(if (merge) "上传本机新增的名称、地址、端口和用户名，同时取回新地址。" else "此设备将无法继续同步，已保存的连接保留。")},
+        title = {Text(if (merge) "合并连接和登录凭据？" else "移除「${confirm?.label}」？")},
+        text = {Text(if (merge) if (state.includeKeys) "包含已保存的密码、SSH 私钥和口令。已配对设备可取回并使用。" else "已配对设备可取回已保存的 SSH 密码。本次不同步私钥。" else "此设备将无法继续同步，已保存的连接保留。")},
         confirmButton = {TextButton(onClick = {
             if (merge) state.sync(model, true) else confirm?.let(state::remove)
             merge = false; confirm = null

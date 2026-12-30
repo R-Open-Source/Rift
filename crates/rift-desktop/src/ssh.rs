@@ -353,6 +353,15 @@ impl DesktopAuth {
 
 #[async_trait::async_trait]
 impl Interaction for DesktopAuth {
+    async fn read_key_file(&self, path: &std::path::Path) -> rift_ssh::Result<Zeroizing<String>> {
+        let vault = self.vault.clone();
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || keys::read_private(&path, &vault))
+            .await
+            .map_err(|_| Error::Key)?
+            .map_err(|_| Error::Key)
+    }
+
     async fn answer(&self, challenge: Challenge) -> rift_ssh::Result<Zeroizing<String>> {
         match self.ask(challenge, None).await? {
             LoginChoice::Password(value) => Ok(value),

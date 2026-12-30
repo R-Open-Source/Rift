@@ -193,7 +193,39 @@ async fn cross_device() -> Result<()> {
         local.add(profile(i))?;
     }
     local.create_group("dev-group")?;
-    ensure!(apply(&a, &mut local).await? == 1);
+    let mut credentials = Credentials::default();
+    credentials.logins.insert(
+        "ssh-1".into(),
+        Secret {
+            password: "fixture-login-password".into(),
+            username: String::new(),
+            token: String::new(),
+        },
+    );
+    credentials.identities.insert(
+        "test-bucket".into(),
+        SharedLogin {
+            name: "shared-credentials".into(),
+            username: String::new(),
+            protocol: rift_core::ProtocolKind::S3,
+            secret: Some(Secret {
+                username: "fixture-access-id".into(),
+                password: "fixture-storage-secret".into(),
+                token: "fixture-session-token".into(),
+            }),
+        },
+    );
+    let SyncResult::Applied {
+        library,
+        revision: 1,
+        ..
+    } = a
+        .sync_saved(SyncInput::saved(&local, &credentials, false), None)
+        .await?
+    else {
+        bail!("initial credential sync was not acknowledged")
+    };
+    local = library;
     let code = a.invite().await?;
     let other = login(CLIENTS[2], Arc::default(), "member").await?;
     ensure!(other.fingerprint() != a.fingerprint());
@@ -220,6 +252,10 @@ async fn cross_device() -> Result<()> {
     ensure!(c.pair("replay", Some(&code)).await.is_err());
     let mut peer = ProfileStore::new_in_memory();
     ensure!(apply(&b, &mut peer).await? == 1 && peer.profiles().len() == 420);
+    let (_, saved, rev) = b.pull_saved(false).await?;
+    ensure!(*saved == credentials && rev == 1);
+    let (_, isolated, _) = other.pull_saved(true).await?;
+    ensure!(isolated.is_empty());
     let p = peer.get("ssh-1").unwrap();
     ensure!(p.notes.is_empty() && p.name == "synthetic-host-1");
     ensure!(matches!(&p.config,ConnectionConfig::Ssh(cfg) if matches!(cfg.auth,SshAuth::Agent)));
@@ -260,6 +296,7 @@ async fn cross_device() -> Result<()> {
         .err()
         .context("revoked device retained access")?;
     ensure!(device_rejected(&err), "unexpected device failure: {err}");
+    ensure!(b.pull_saved(true).await.is_err());
     let new_code = a.invite().await?;
     ensure!(b.pair("guest-phone", Some(&new_code)).await?.devices.len() == 2);
     b.leave().await?;
@@ -289,6 +326,11 @@ async fn cross_device() -> Result<()> {
     ensure!(
         a.sync(&later, None).await.is_err(),
         "client must detect a rolled back revision"
+    );
+    let (_, restored, rev) = a.pull_saved(true).await?;
+    ensure!(
+        *restored == credentials && rev == 2,
+        "restored encrypted credentials changed"
     );
     other.logout().await?;
     ensure!(other.directory().await.is_err());

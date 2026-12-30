@@ -32,6 +32,7 @@ path = "src/bindgen.rs"
 required-features = ["bindings"]
 
 [dev-dependencies]
+ssh-key = { version = "0.7.1", default-features = false, features = ["std", "ed25519", "encryption", "getrandom"] }
 serde.workspace = true
 serde_json.workspace = true
 

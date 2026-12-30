@@ -58,9 +58,29 @@ fn optional_sign_in_does_not_replace_the_local_workspace(cx: &mut TestAppContext
 fn desktop_login_pair_and_sign_out(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(|w, cx| {
         let mut store = ProfileStore::with_starter_profiles();
-        let profile = parse_quick_uri("ssh://demo@demo.invalid").unwrap();
-        store.add(profile).unwrap();
+        let dir = PathBuf::from(std::env::var("RIFT_TEST_DATA").unwrap());
+        let mut profile = parse_quick_uri("ssh://demo@demo.invalid").unwrap();
+        if let rift_core::ConnectionConfig::Ssh(c) = &mut profile.config {
+            c.auth = rift_core::SshAuth::PrivateKey {
+                key_path: rift_desktop::generate_key(&dir, "demo_key", "fixture-key-passphrase")
+                    .unwrap(),
+                has_passphrase: true,
+            };
+        }
+        store.add(profile.clone()).unwrap();
         let app = RiftApp::new(store, cx);
+        app.vault
+            .set_password(
+                &LoginKey::ssh_password(&profile).unwrap(),
+                "fixture-desktop-password",
+            )
+            .unwrap();
+        app.vault
+            .set_password(
+                &LoginKey::ssh_passphrase(&profile).unwrap(),
+                "fixture-key-passphrase",
+            )
+            .unwrap();
         w.focus(&app.focus_handle, cx);
         app
     });
@@ -142,6 +162,55 @@ fn desktop_login_pair_and_sign_out(cx: &mut TestAppContext) {
         view.read_with(cx, |app, _| app.store.sync_index().unwrap().revision),
         1
     );
+    let account = view.read_with(cx, |app, _| app.reign.login.clone().unwrap());
+    let (_, first, rev) = network()
+        .unwrap()
+        .block_on(account.pull_saved(true))
+        .unwrap();
+    assert!(
+        first.keys.is_empty()
+            && first
+                .logins
+                .values()
+                .any(|v| v.password == "fixture-desktop-password")
+            && rev == 1
+    );
+    click(cx, "reign-include-keys");
+    click(cx, "reign-sync");
+    click(cx, "reign-confirm-cancel");
+    assert!(!view.read_with(cx, |app, _| app.reign.include_keys));
+    assert_eq!(
+        network()
+            .unwrap()
+            .block_on(account.directory())
+            .unwrap()
+            .revision,
+        1
+    );
+    click(cx, "reign-include-keys");
+    click(cx, "reign-sync");
+    click(cx, "reign-confirm");
+    wait(cx);
+    assert!(!view.read_with(cx, |app, _| app.reign.include_keys));
+    let (_, second, rev) = network()
+        .unwrap()
+        .block_on(account.pull_saved(true))
+        .unwrap();
+    assert!(
+        second.keys.len() == 1
+            && second
+                .profile_keys
+                .values()
+                .any(|v| v.passphrase == "fixture-key-passphrase")
+            && rev == 2
+    );
+    click(cx, "reign-sync");
+    wait(cx);
+    let (_, kept, rev) = network()
+        .unwrap()
+        .block_on(account.pull_saved(true))
+        .unwrap();
+    assert!(kept == second && rev == 2);
     click(cx, "reign-invite");
     wait(cx);
     let invited = cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap());

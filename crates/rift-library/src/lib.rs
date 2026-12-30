@@ -1,5 +1,10 @@
 //! Shared, user-approved profile merge. The transport only sees an opaque envelope.
+#[cfg(test)]
+mod credential_tests;
+mod credentials;
 pub mod crypto;
+pub use credentials::{Credentials, KeyBinding, KeyMaterial, Secret, SharedLogin};
+use credentials::{Merge, Tags, same_destination};
 pub const MAX_DOCUMENT: usize = 2 * 1024 * 1024;
 use anyhow::{Result, bail, ensure};
 use crypto::{open, seal};
@@ -13,6 +18,10 @@ use std::collections::{BTreeMap, BTreeSet};
 struct Library {
     profiles: BTreeMap<String, ConnectionProfile>,
     groups: BTreeSet<String>,
+    // 0.3 documents have no extension. Legacy readers reject unknown fields
+    // and therefore cannot silently discard a vault on their next write.
+    #[serde(default, skip_serializing_if = "Credentials::is_empty")]
+    credentials: Credentials,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -29,10 +38,17 @@ pub struct Review {
     version: u64,
     fingerprint: String,
 }
+impl Review {
+    fn conflict(&mut self, label: &str, deletion: bool) {
+        self.deletions += usize::from(deletion);
+        self.names.push(label.to_owned());
+    }
+}
 pub enum SyncResult {
     Review(Review),
     Applied {
         library: ProfileStore,
+        credentials: Box<Credentials>,
         revision: u64,
         uploaded: bool,
         changed: usize,
@@ -65,28 +81,19 @@ fn keep_local_fields(
 ) -> ConnectionProfile {
     let Some(local) = original else { return remote };
     remote.notes.clone_from(&local.notes);
+    if !same_destination(&remote, local) {
+        return remote;
+    }
     match (&mut remote.config, &local.config) {
-        (ConnectionConfig::Ssh(new), ConnectionConfig::Ssh(old))
-            if new.host == old.host
-                && new.port == old.port
-                && new.username == old.username
-                && new.jump_host == old.jump_host
-                && new.jump_profile_id == old.jump_profile_id =>
-        {
+        (ConnectionConfig::Ssh(new), ConnectionConfig::Ssh(old)) => {
             new.auth.clone_from(&old.auth);
             new.terminal_target.clone_from(&old.terminal_target);
         }
-        (ConnectionConfig::Sftp(new), ConnectionConfig::Sftp(old))
-            if new.host == old.host && new.port == old.port && new.username == old.username =>
-        {
-            new.auth.clone_from(&old.auth);
+        (ConnectionConfig::Sftp(new), ConnectionConfig::Sftp(old)) => {
+            new.auth.clone_from(&old.auth)
         }
-        (ConnectionConfig::S3(new), ConnectionConfig::S3(old))
-            if new.endpoint == old.endpoint
-                && new.bucket == old.bucket
-                && new.use_tls == old.use_tls =>
-        {
-            new.access_key_id.clone_from(&old.access_key_id);
+        (ConnectionConfig::S3(new), ConnectionConfig::S3(old)) => {
+            new.access_key_id.clone_from(&old.access_key_id)
         }
         _ => {}
     }
@@ -104,6 +111,7 @@ impl Library {
         Self {
             profiles,
             groups: store.groups().clone(),
+            credentials: Credentials::default(),
         }
     }
     fn validate(&self) -> Result<()> {
@@ -111,6 +119,7 @@ impl Library {
             self.profiles.len() <= 2048 && self.groups.len() <= 1024,
             "连接库超过个人服务上限"
         );
+        self.credentials.validate(&self.profiles)?;
         for (id, p) in &self.profiles {
             ensure!(
                 id == &p.id && portable(p).as_ref() == Some(p),
@@ -134,6 +143,7 @@ impl Library {
             revision,
             items,
             groups: self.groups.iter().map(digest).collect(),
+            credential_tags: BTreeMap::new(),
         })
     }
 }
@@ -162,6 +172,15 @@ fn merge(
         };
         let chosen = if a == b {
             a
+        } else if a.zip(b).is_some_and(|(a, b)| !same_destination(a, b))
+            && (local.credentials.has_profile(key) || remote.credentials.has_profile(key))
+        {
+            review.conflict(&format!("{} · 登录目标已变更", a.unwrap().name), false);
+            if decision == Some(Prefer::Cloud) {
+                b
+            } else {
+                a
+            }
         } else if old.is_some() && (a.is_none() || b.is_none()) {
             // Never silently propagate a deletion, even in automatic mode.
             review.deletions += 1;
@@ -207,15 +226,43 @@ pub fn needs_sync(store: &ProfileStore, device: String, revision: u64) -> bool {
     if old.device != device || revision != old.revision {
         return true;
     }
-    Library::local(store)
-        .index(device, old.revision)
-        .is_ok_and(|new| &new != old)
+    let now = Library::local(store);
+    now.index(device, old.revision)
+        .is_ok_and(|new| new.items != old.items || new.groups != old.groups)
+}
+
+/// A missing selection preserves cloud credentials on metadata-only clients.
+pub struct SyncInput<'a> {
+    pub store: &'a ProfileStore,
+    pub credentials: Option<&'a Credentials>,
+    pub include_keys: bool,
+}
+
+impl<'a> SyncInput<'a> {
+    pub fn profiles(store: &'a ProfileStore) -> Self {
+        Self {
+            store,
+            credentials: None,
+            include_keys: false,
+        }
+    }
+    pub fn saved(
+        store: &'a ProfileStore,
+        credentials: &'a Credentials,
+        include_keys: bool,
+    ) -> Self {
+        Self {
+            store,
+            credentials: Some(credentials),
+            include_keys,
+        }
+    }
 }
 
 /// Stage an encrypted upload and the local result together. The caller must
 /// obtain a matching CAS acknowledgement before applying any staged change.
 pub fn prepare(
-    store: &ProfileStore,
+    input: SyncInput<'_>,
     device: String,
     group: &[u8; 32],
     context: impl Fn(u64) -> String,
@@ -223,12 +270,23 @@ pub fn prepare(
     envelope: Option<String>,
     resolution: Option<(Review, Prefer)>,
 ) -> Result<(SyncResult, Option<String>)> {
+    let SyncInput {
+        store,
+        credentials,
+        include_keys,
+    } = input;
     let empty = SyncIndex::default();
     let base = store
         .sync_index()
         .filter(|idx| idx.device == device)
         .unwrap_or(&empty);
-    let local = Library::local(store);
+    let mut local = Library::local(store);
+    if let Some(data) = credentials {
+        local.credentials = data.clone();
+        if !include_keys {
+            local.credentials.omit_keys();
+        }
+    }
     local.validate()?;
     ensure!(
         revision >= base.revision,
@@ -240,16 +298,30 @@ pub fn prepare(
         _ => bail!("云端连接库不完整"),
     };
     cloud.validate()?;
+    let tags = Tags::new(group, &device);
     let mut review = Review {
         names: Vec::new(),
         deletions: 0,
         version: revision,
-        fingerprint: digest(serde_json::to_vec(&local)?),
+        fingerprint: tags.sign(&(&local, &cloud, include_keys, base))?,
     };
     let prefer = resolution
         .filter(|(r, _)| r.version == revision && r.fingerprint == review.fingerprint)
         .map(|(_, choice)| choice);
-    let merged = merge(base, &local, &cloud, prefer, &mut review)?;
+    let mut merged = merge(base, &local, &cloud, prefer, &mut review)?;
+    let mut plan = Merge {
+        base,
+        tags: &tags,
+        prefer,
+        review: &mut review,
+        include_keys,
+        active: credentials.is_some(),
+        markers: BTreeMap::new(),
+        changed: 0,
+    };
+    plan.merge_credentials(&local, &cloud, &mut merged)?;
+    let credential_changes = plan.changed;
+    let markers = plan.markers;
     if !review.names.is_empty() && prefer.is_none() {
         return Ok((SyncResult::Review(review), None));
     }
@@ -258,12 +330,14 @@ pub fn prepare(
     let next = revision
         .checked_add(u64::from(uploaded))
         .ok_or_else(|| anyhow::anyhow!("云端版本异常"))?;
-    let idx = merged.index(device, next)?;
-    let changed = merged
-        .profiles
-        .iter()
-        .filter(|(id, p)| local.profiles.get(*id) != Some(*p))
-        .count()
+    let mut idx = merged.index(device, next)?;
+    idx.credential_tags = markers;
+    let changed = credential_changes
+        + merged
+            .profiles
+            .iter()
+            .filter(|(id, p)| local.profiles.get(*id) != Some(*p))
+            .count()
         + local
             .profiles
             .keys()
@@ -291,8 +365,17 @@ pub fn prepare(
     } else {
         None
     };
+    let mut result = if credentials.is_some() {
+        merged.credentials
+    } else {
+        Credentials::default()
+    };
+    if !include_keys {
+        result.omit_keys();
+    }
     Ok((
         SyncResult::Applied {
+            credentials: Box::new(result),
             library,
             revision: next,
             uploaded,

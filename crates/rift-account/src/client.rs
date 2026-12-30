@@ -12,7 +12,10 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use reign_client::{NativeClient, TokenResponse, Tokens};
 use rift_core::ProfileStore;
 use rift_library::crypto::{open, random_key, seal};
-pub use rift_library::{Prefer, Review, SyncResult};
+pub use rift_library::{
+    Credentials, KeyBinding, KeyMaterial, Prefer, Review, Secret, SharedLogin, SyncInput,
+    SyncResult,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     sync::Arc,
@@ -394,7 +397,9 @@ impl Account {
             revision,
             uploaded: false,
             ..
-        } = self.merge(&empty, None, false).await?
+        } = self
+            .merge(SyncInput::profiles(&empty), None, false, None)
+            .await?
         else {
             bail!("无法读取连接库快照")
         };
@@ -406,13 +411,45 @@ impl Account {
         store: &ProfileStore,
         resolution: Option<(Review, Prefer)>,
     ) -> Result<SyncResult> {
-        self.merge(store, resolution, true).await
+        self.merge(SyncInput::profiles(store), resolution, true, None)
+            .await
+    }
+    pub async fn sync_saved(
+        &self,
+        input: SyncInput<'_>,
+        resolution: Option<(Review, Prefer)>,
+    ) -> Result<SyncResult> {
+        self.merge(input, resolution, true, None).await
+    }
+
+    /// Mobile edits start with a fresh, read-only snapshot. The upload is
+    /// conditional on that exact revision, including credential-only updates.
+    pub async fn pull_saved(&self, keys: bool) -> Result<(ProfileStore, Box<Credentials>, u64)> {
+        let store = ProfileStore::new_in_memory();
+        let empty = Credentials::default();
+        let SyncResult::Applied {
+            library,
+            credentials,
+            revision,
+            uploaded: false,
+            ..
+        } = self
+            .merge(SyncInput::saved(&store, &empty, keys), None, false, None)
+            .await?
+        else {
+            bail!("无法读取云端连接和凭据")
+        };
+        Ok((library, credentials, revision))
+    }
+    pub async fn save_snapshot(&self, input: SyncInput<'_>, expected: u64) -> Result<SyncResult> {
+        self.merge(input, None, true, Some(expected)).await
     }
     async fn merge(
         &self,
-        store: &ProfileStore,
+        input: SyncInput<'_>,
         resolution: Option<(Review, Prefer)>,
         writable: bool,
+        expected: Option<u64>,
     ) -> Result<SyncResult> {
         let (_guard, conn) = self.session().await?;
         let device = self.member()?;
@@ -421,9 +458,13 @@ impl Account {
         else {
             bail!("未取得云端连接库")
         };
+        ensure!(
+            expected.is_none_or(|old| old == revision),
+            "连接库已变化，请重新核对凭据"
+        );
         let id = self.index_id(&device);
         let (result, upload) = rift_library::prepare(
-            store,
+            input,
             id,
             &device.group,
             |rev| self.context(&format!("library/{rev}")),

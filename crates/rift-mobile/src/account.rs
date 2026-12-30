@@ -1,6 +1,8 @@
-//! Optional mobile sync. The FFI only accepts address records. SSH passwords,
-//! private keys, non-SSH profiles and jump chains never enter the mobile list.
+//! Optional mobile sync. Only a direct SSH destination can enter the phone's
+//! protected store. Secrets are transported inside the encrypted library.
+mod address;
 use super::{MobileError, fail};
+use address::{Address, AddressBook, CredentialChoice};
 use anyhow::{Context, Result, ensure};
 use rift_account::{Account, Login, SyncResult, Vault};
 use rift_core::{ConnectionConfig, ConnectionProfile, ProfileStore, ProtocolKind, SshConfig};
@@ -52,65 +54,6 @@ pub struct AccountInfo {
     pub owner: bool,
     pub revision: u64,
     pub note: String,
-}
-
-#[derive(uniffi::Record, Clone)]
-pub struct Address {
-    pub label: String,
-    pub host: String,
-    pub port: u16,
-    pub user: String,
-}
-#[derive(uniffi::Record)]
-pub struct AddressBook {
-    pub hosts: Vec<Address>,
-    pub uploaded: u32,
-    pub revision: u64,
-}
-fn address(p: &ConnectionProfile) -> Option<Address> {
-    let ConnectionConfig::Ssh(h) = &p.config else {
-        return None;
-    };
-    if h.jump_host.is_some() || h.jump_profile_id.is_some() {
-        return None;
-    }
-    Some(Address {
-        label: p.name.clone(),
-        host: h.host.clone(),
-        port: h.port,
-        user: h.username.clone(),
-    })
-}
-fn add_bookmarks(store: &mut ProfileStore, hosts: Vec<Address>) -> Result<u32> {
-    let mut count = 0;
-    ensure!(hosts.len() <= 2048, "地址数量过多");
-    for h in hosts {
-        if store.profiles().iter().any(|p| {
-            matches!(&p.config,ConnectionConfig::Ssh(s)
-            if s.host.eq_ignore_ascii_case(&h.host) && s.username==h.user && s.port==h.port
-                && s.jump_host.is_none() && s.jump_profile_id.is_none())
-        }) {
-            continue;
-        }
-        let name = if h.label.trim().is_empty() {
-            format!("{}@{}", h.user, h.host)
-        } else {
-            h.label
-        };
-        let id = store.next_unique_id(ProtocolKind::Ssh, &name);
-        store.add(ConnectionProfile::new(
-            id,
-            name,
-            ConnectionConfig::Ssh(SshConfig {
-                host: h.host,
-                port: h.port,
-                username: h.user,
-                ..Default::default()
-            }),
-        ))?;
-        count += 1;
-    }
-    Ok(count)
 }
 
 #[derive(uniffi::Record)]
@@ -372,31 +315,18 @@ impl MobileAccount {
             Self::info(a).await
         })
     }
-    /// Read a fresh snapshot. Only an explicit second action submits local
-    /// addresses. Omitted profiles do not represent local deletions.
-    pub fn sync_addresses(&self, add: Vec<Address>) -> Result<AddressBook, MobileError> {
+    /// A pull never publishes local data. Uploads require a separate action.
+    pub fn sync_addresses(
+        &self,
+        local: Vec<Address>,
+        upload: bool,
+        include_keys: bool,
+        choice: Option<CredentialChoice>,
+    ) -> Result<AddressBook, MobileError> {
         let current = self.lock()?;
         self.execute(async {
             let a = current.as_ref().context("请先登录")?;
-            let (mut records, mut revision) = a.pull().await?;
-            let uploaded = add_bookmarks(&mut records, add)?;
-            if uploaded != 0 {
-                let SyncResult::Applied {
-                    library,
-                    revision: v,
-                    ..
-                } = a.sync(&records, None).await?
-                else {
-                    anyhow::bail!("连接库已变化，请重新获取后再合并")
-                };
-                records = library;
-                revision = v;
-            }
-            Ok(AddressBook {
-                hosts: records.profiles().iter().filter_map(address).collect(),
-                uploaded,
-                revision,
-            })
+            address::sync(a, local, upload, include_keys, choice).await
         })
     }
 }

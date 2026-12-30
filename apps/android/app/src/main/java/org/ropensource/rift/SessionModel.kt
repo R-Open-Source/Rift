@@ -25,12 +25,21 @@ import javax.crypto.spec.GCMParameterSpec
 internal data class Host(
     val host: String = "", val port: String = "22", val user: String = "",
     val password: String = "", val privateKey: String = "", val passphrase: String = "",
-    val label: String = "", val remember: Boolean = true
+    val label: String = "", val remember: Boolean = true, val certificate: String = ""
 ) {
     val endpoint: String get() = user + "@" + (if (host.contains(':')) "[" + host + "]" else host) +
         if (port == "22") "" else ":$port"
     val title: String get() = label.ifBlank { endpoint }
     override fun toString() = "SSH Host"
+
+    fun withSyncedLogin(remote: Host): Host {
+        require(user == remote.user && host.equals(remote.host, true) && port == remote.port)
+        val key = remote.privateKey.isNotEmpty()
+        return copy(password = remote.password.ifEmpty { password },
+            privateKey = if (key) remote.privateKey else privateKey,
+            passphrase = if (key && (remote.passphrase.isNotEmpty() || privateKey.trim() != remote.privateKey.trim())) remote.passphrase else passphrase,
+            certificate = if (key) remote.certificate else certificate)
+    }
 
     fun normalized(): Host? {
         val parsed = address(host)
@@ -42,7 +51,7 @@ internal data class Host(
     }
     fun address(input: String): Host {
         // A newly typed destination must not inherit a saved secret.
-        val base = if (host == input) this else copy(password = "", privateKey = "", passphrase = "")
+        val base = if (host == input) this else copy(password = "", privateKey = "", passphrase = "", certificate = "")
         val value = input.trim().removePrefix("ssh://")
         val login = if ('@' in value) value.substringBefore('@') else user
         val tail = value.substringAfter('@').trimEnd('/')
@@ -88,7 +97,7 @@ internal class HostVault(context: Context, private val alias: String = "org.rope
         return List(array.length()) { i ->
             val item = array.getJSONObject(i)
             Host(item.getString("host"), item.getString("port"), item.getString("user"),
-                item.getString("password"), item.getString("key"), item.getString("passphrase"), item.getString("label"))
+                item.getString("password"), item.getString("key"), item.getString("passphrase"), item.getString("label"), certificate = item.optString("certificate"))
         }
     }
 
@@ -97,7 +106,7 @@ internal class HostVault(context: Context, private val alias: String = "org.rope
         hosts.forEach { h ->
             json.put(JSONObject().put("host", h.host).put("port", h.port).put("user", h.user)
                 .put("password", h.password).put("key", h.privateKey)
-                .put("passphrase", h.passphrase).put("label", h.label))
+                .put("passphrase", h.passphrase).put("label", h.label).put("certificate", h.certificate))
         }
         protect("hosts", json.toString())
     }
@@ -161,17 +170,29 @@ internal class SessionModel(app: Application) : AndroidViewModel(app) {
             finally { vaultLock.unlock() }
         }
     }
-    suspend fun importAddresses(incoming: List<Host>): Int = vaultLock.withLock {
-        check(canStore)
-        val seen = saved.mapTo(mutableSetOf()) { it.endpoint }
-        val added = incoming.filter { it.normalized() == it && seen.add(it.endpoint) }
-        if (added.isNotEmpty()) {
-            val next = saved + added
+    suspend fun importAddresses(before: List<Host>, incoming: List<Host>): Int = vaultLock.withLock {
+        check(canStore && before == saved)
+        val next = before.toMutableList()
+        var changed = 0
+        for (remote in incoming) {
+            check(remote.normalized() == remote)
+            val i = next.indexOfFirst { it.user == remote.user && it.host.equals(remote.host, true) && it.port == remote.port }
+            if (i < 0) {
+                next.add(remote)
+                changed++
+            } else {
+                val h = next[i]
+                val updated = h.withSyncedLogin(remote)
+                if (h != updated) { next[i] = updated; changed++ }
+            }
+        }
+        if (changed > 0) {
             withContext(Dispatchers.IO) { vault.write(next) }
+            check(saved == before)
             saved = next
             if (draft == Host()) editing = false
         }
-        added.size
+        changed
     }
     fun remove(h: Host) {
         persist(saved.filterNot { it.endpoint == h.endpoint })
@@ -184,7 +205,7 @@ internal class SessionModel(app: Application) : AndroidViewModel(app) {
         draft = Host()
         message = ""
         val t = try {
-            MobileTerminal(SshTarget(h.host, h.port.toUShort(), h.user, h.password, h.privateKey, h.passphrase),
+            MobileTerminal(SshTarget(h.host, h.port.toUShort(), h.user, h.password, h.privateKey, h.passphrase, h.certificate),
                 folder, 48u, 24u)
         } catch (_: Exception) {
             message = "无法初始化 SSH，请检查连接参数"

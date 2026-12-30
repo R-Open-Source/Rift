@@ -230,8 +230,10 @@ async def run(base):
                     log.write("once\n")
                 process.stdout.write("rift-ack\nrift-hardware\n")
                 if name == "a":
+                    total = base / "a.mem-total-kib"
+                    ram = f"ram-total-kib {int(total.read_text())}" if total.is_file() else "ram 1236950581248"
                     process.stdout.write("cpu AMD EPYC 7763 64-Core Processor\ncpu-cores 64\ncpu-sockets 1\ncpu-threads 128\ngpu NVIDIA GeForce RTX 4090\n"
-                                         "gpu NVIDIA GeForce RTX 4090\nram 137438953472\nram-type DDR4\n"
+                                         f"gpu NVIDIA GeForce RTX 4090\n{ram}\nram-type DDR4\n"
                                          "drives 2 0 0\ndrive-bytes 2000000000000 0 0 0\ndrive ssd 1 1000000000000\ndrive ssd 1 1000000000000\narray raid1 2\n")
                 elif name == "b" and release.is_file():
                     process.stdout.write("cpu AMD Ryzen 9 9950X 16-Core Processor\ncpu-cores 4\ncpu-sockets 1\ncpu-threads 8\ngpu Device 1234:1111\n"

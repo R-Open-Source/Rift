@@ -24,7 +24,7 @@ impl Link {
             bail!("未获取到云端连接库")
         };
         let (result, upload) = rift_library::prepare(
-            store,
+            rift_library::SyncInput::profiles(store),
             self.device.id().to_string(),
             &self.device.group,
             |v| format!("rift/1/{}/library/{v}", self.device.server.id),

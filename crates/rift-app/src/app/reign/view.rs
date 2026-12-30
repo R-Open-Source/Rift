@@ -5,6 +5,35 @@ fn key(id: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
     let id = id.into();
     div().id(id.clone()).debug_selector(move || id.to_string())
 }
+fn check(
+    id: &'static str,
+    label: &'static str,
+    checked: bool,
+    p: ThemePalette,
+) -> gpui::Stateful<gpui::Div> {
+    key(id)
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .cursor_pointer()
+        .text_size(px(12.))
+        .text_color(p.text_secondary)
+        .child(
+            div()
+                .size(px(15.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.))
+                .border_1()
+                .border_color(if checked { p.accent } else { p.text_muted })
+                .when(checked, |s| {
+                    s.bg(p.accent).child(Icon::Check.draw(12., p.bg_window))
+                }),
+        )
+        .child(label)
+}
+
 fn row() -> gpui::Div {
     div().flex().items_center().gap(px(10.)).min_w(px(0.))
 }
@@ -87,35 +116,16 @@ impl RiftApp {
                         cx,
                     ))
                     .child(
-                        key("reign-sync-opt-in")
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .cursor_pointer()
-                            .text_size(px(12.))
-                            .text_color(p.text_secondary)
-                            .child(
-                                div()
-                                    .size(px(15.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(4.))
-                                    .border_1()
-                                    .border_color(if state.wants_sync {
-                                        p.accent
-                                    } else {
-                                        p.text_muted
-                                    })
-                                    .when(state.wants_sync, |s| {
-                                        s.bg(p.accent).child(Icon::Check.draw(12., p.bg_window))
-                                    }),
-                            )
-                            .child("同时授权连接库同步")
-                            .on_click(cx.listener(|app, _, _, cx| {
-                                app.reign.wants_sync = !app.reign.wants_sync;
-                                cx.notify();
-                            })),
+                        check(
+                            "reign-sync-opt-in",
+                            "同时授权连接库同步",
+                            state.wants_sync,
+                            p,
+                        )
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.reign.wants_sync = !app.reign.wants_sync;
+                            cx.notify();
+                        })),
                     );
                 if !state.origin.trim().is_empty() {
                     buttons = buttons.child(
@@ -311,7 +321,7 @@ impl RiftApp {
                                         true,
                                         p,
                                         cx.listener(|app, _, _, cx| {
-                                            if !app.reign.reviewed {
+                                            if !app.reign.reviewed || app.reign.include_keys {
                                                 app.reign.confirm = Some(Confirm::Merge);
                                                 cx.notify();
                                             } else {
@@ -347,6 +357,7 @@ impl RiftApp {
                                     p,
                                     cx.listener(|app, _, _, cx| {
                                         app.reign.review = None;
+                                        app.reign.include_keys = false;
                                         cx.notify()
                                     }),
                                 ))
@@ -371,15 +382,39 @@ impl RiftApp {
                         );
                 } else {
                     sync = sync.child(info(
-                        "手动合并连接和分组。密码、私钥和本机命令留在设备上。",
+                        "连接、分组、已保存的密码、访问密钥和通用凭据会一起加密同步。",
                         p,
                     ));
+                    if !state.busy() && state.confirm.is_none() {
+                        sync = sync.child(
+                            check(
+                                "reign-include-keys",
+                                "本次同步绑定的 SSH 私钥和口令",
+                                state.include_keys,
+                                p,
+                            )
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.reign.include_keys = !app.reign.include_keys;
+                                cx.notify();
+                            })),
+                        );
+                    }
                 }
                 body = body.child(sync);
                 if let Some(confirm) = state.confirm {
                     let (question, button) = match confirm {
                         Confirm::Merge => (
-                            format!("将本机连接与「{}」的个人空间合并？", user.name()),
+                            if state.include_keys {
+                                format!(
+                                    "与「{}」同步连接和登录凭据？本次包含绑定的 SSH 私钥、证书和已保存的口令。其他已配对设备可取回并使用它们。",
+                                    user.name()
+                                )
+                            } else {
+                                format!(
+                                    "与「{}」同步连接和登录凭据？已配对设备可以使用已保存的密码和访问密钥。本次不同步 SSH 私钥。",
+                                    user.name()
+                                )
+                            },
                             "确认同步",
                         ),
                         Confirm::Remove(id) => (
@@ -409,6 +444,7 @@ impl RiftApp {
                                     p,
                                     cx.listener(|app, _, _, cx| {
                                         app.reign.confirm = None;
+                                        app.reign.include_keys = false;
                                         cx.notify()
                                     }),
                                 ))

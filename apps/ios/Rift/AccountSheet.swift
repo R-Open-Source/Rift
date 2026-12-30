@@ -43,6 +43,15 @@ private final class ReignModel: ObservableObject {
     @Published var info: AccountInfo?
     @Published var prompt: LoginPrompt?
     @Published var wantsSync = false
+    @Published var includeKeys = false
+    struct Review {
+        let hosts: [Host]
+        let upload: Bool
+        let keys: Bool
+        let revision: UInt64
+        let count: UInt32
+    }
+    @Published var review: Review?
     @Published var busy = false
     @Published var message = ""
     @Published var name = UIDevice.current.userInterfaceIdiom == .pad ? "我的 iPad" : "我的 iPhone"
@@ -111,6 +120,8 @@ private final class ReignModel: ObservableObject {
         perform({ try $0.approveLogin(username: username, password: password) }) { self.update($0) }
     }
     func cancel() {
+        review = nil
+        includeKeys = false
         generation += 1
         client.cancelLogin()
         prompt = nil
@@ -118,6 +129,7 @@ private final class ReignModel: ObservableObject {
         message = ""
     }
     func logout() {
+        cancel()
         update(nil)
         perform({ try $0.signOut() }) { self.message = "已退出，本机连接已保留" }
     }
@@ -141,15 +153,35 @@ private final class ReignModel: ObservableObject {
             return try api.removeDevice(id: peer.id)
         }) { self.update($0) }
     }
-    func sync(_ model: SessionModel, upload: Bool) {
-        let add: [Address] = upload ? model.hosts.compactMap { h in
+    func sync(_ model: SessionModel, upload: Bool, review pending: Review? = nil, preferLocal: Bool = false) {
+        guard !busy else { return }
+        let before = model.hosts
+        let selected = pending?.keys ?? includeKeys
+        if let pending, pending.hosts != before || pending.upload != upload {
+            message = "本机连接已变更，请重新同步"
+            return
+        }
+        let token = generation
+        let decision = pending.map { CredentialChoice(revision: $0.revision, preferLocal: preferLocal) }
+        let local: [Address] = before.compactMap { h in
             guard let p = UInt16(h.port) else { return nil }
-            return Address(label: h.label, host: h.host, port: p, user: h.user)
-        } : []
-        perform({ try $0.syncAddresses(add: add) }) { book in
-            let added = try model.importAddresses(book.hosts)
+            let login = MobileLogin(password: h.password, privateKey: selected ? h.privateKey : "",
+                                    passphrase: selected ? h.passphrase : "", certificate: selected ? (h.certificate ?? "") : "")
+            return Address(label: h.label, host: h.host, port: p, user: h.user, login: login)
+        }
+        includeKeys = false
+        review = nil
+        perform({ try $0.syncAddresses(local: local, upload: upload, includeKeys: selected, choice: decision) }) { book in
+            guard token == self.generation else { return }
+            if book.conflicts > 0 {
+                self.review = Review(hosts: before, upload: upload, keys: selected,
+                                     revision: book.revision, count: book.conflicts)
+                return
+            }
+            let n = try model.importAddresses(before: before, book.hosts)
             self.info?.revision = book.revision
-            self.message = "本机新增 \(added) 项 · 云端新增 \(book.uploaded) 项"
+            self.message = "本机更新 \(n) 项 · 云端更新 \(book.uploaded) 项" +
+                (book.skipped == 0 ? "" : " · 同址重复，跳过 \(book.skipped) 项")
         }
     }
 }
@@ -230,9 +262,19 @@ struct AccountSheet: View {
             .toolbar { Button("完成") { dismiss() }.accessibilityIdentifier("reign.done") }
             .onAppear { state.refresh() }
             .onDisappear { clearFields(); state.cancel() }
-            .confirmationDialog("合并本机和云端的 SSH 地址？", isPresented: $merge, titleVisibility: .visible) {
+            .confirmationDialog("登录凭据不同", isPresented: Binding(get: { state.review != nil },
+                set: { if !$0 { state.review = nil } }), titleVisibility: .visible, presenting: state.review) { pending in
+                Button("使用云端") { state.sync(model, upload: pending.upload, review: pending) }
+                if pending.upload {
+                    Button("使用本机") { state.sync(model, upload: true, review: pending, preferLocal: true) }
+                }
+                Button("取消", role: .cancel) {}
+            } message: { pending in Text("\(pending.count) 个连接的凭据不同。只替换冲突项。") }
+            .confirmationDialog("合并连接和登录凭据？", isPresented: $merge, titleVisibility: .visible) {
                 Button("确认合并") { state.sync(model, upload: true) }
-            } message: { Text("上传本机新增的名称、地址、端口和用户名，同时取回新地址。") }
+            } message: { Text(state.includeKeys
+                ? "包含已保存的密码、SSH 私钥和口令。已配对设备可取回并使用。"
+                : "已配对设备可取回已保存的 SSH 密码。本次不同步私钥。") }
             .confirmationDialog("移除设备？", isPresented: Binding(get: { removing != nil },
                 set: { if !$0 { removing = nil } }), titleVisibility: .visible, presenting: removing) { peer in
                 Button("移除「\(peer.label)」", role: .destructive) { state.remove(peer) }
@@ -270,10 +312,12 @@ struct AccountSheet: View {
             } header: { Text("加入加密连接库") }
         } else {
             Section {
+                Toggle("本次同步 SSH 私钥和口令", isOn: $state.includeKeys)
+                    .accessibilityIdentifier("reign.includeKeys")
                 Button("取回连接") { state.sync(model, upload: false) }
                 Button("合并连接") { merge = true }.disabled(model.hosts.isEmpty)
             } header: { Text("连接库 · 版本 \(info.revision)") }
-              footer: { Text("只新增直连 SSH 地址。已有连接、密码和私钥保留在本机。") }
+              footer: { Text("直连 SSH 和已保存的密码端到端加密同步。") }
             Section("同步设备") {
                 ForEach(info.peers, id: \.id) { peer in
                     HStack {

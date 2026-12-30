@@ -221,7 +221,7 @@ private fun ConnectionForm(model: SessionModel) {
                     }
                 }
                 require(material.contains("PRIVATE KEY-----"))
-                model.draft = model.draft.copy(privateKey = material, passphrase = "")
+                model.draft = model.draft.copy(privateKey = material, passphrase = "", certificate = "")
             } catch (_: Exception) { model.message = "请选择 1 MB 以内的 OpenSSH 或 PEM 私钥文件" }
         }
     }
@@ -238,11 +238,11 @@ private fun ConnectionForm(model: SessionModel) {
                 model.draft = h.copy(user = originalUser, port = originalPort).address(input)
             }
             Field("端口", h.port, Modifier.width(90.dp), KeyboardType.Number) {
-                if (it.length <= 5 && it.all(Char::isDigit)) model.draft = h.copy(port = it, password = "", privateKey = "", passphrase = "")
+                if (it.length <= 5 && it.all(Char::isDigit)) model.draft = h.copy(port = it, password = "", privateKey = "", passphrase = "", certificate = "")
             }
         }
         Field("用户名", h.user, kind = KeyboardType.Ascii) {
-            model.draft = h.copy(user = it, password = "", privateKey = "", passphrase = "")
+            model.draft = h.copy(user = it, password = "", privateKey = "", passphrase = "", certificate = "")
         }
         Field(if (h.privateKey.isBlank()) "登录密码" else "登录密码（可选）", h.password,
             kind = KeyboardType.Password, secret = true) { model.draft = h.copy(password = it) }
@@ -254,7 +254,7 @@ private fun ConnectionForm(model: SessionModel) {
             Text(if (h.privateKey.isEmpty()) "选择私钥" else "已选私钥", fontSize = 14.sp)
             Spacer(Modifier.weight(1f))
             if (h.privateKey.isEmpty()) Text("可选", color = Muted, fontSize = 13.sp)
-            else IconButton(onClick = { model.draft = h.copy(privateKey = "", passphrase = "") }) {
+            else IconButton(onClick = { model.draft = h.copy(privateKey = "", passphrase = "", certificate = "") }) {
                 Icon(Icons.Default.Close, "移除私钥", tint = Muted, modifier = Modifier.size(18.dp))
             }
         }

@@ -9,6 +9,8 @@
 #[cfg(unix)]
 pub mod control;
 mod credentials;
+#[cfg(feature = "online")]
+pub use credentials::{CapturedCredentials, CredentialImport};
 mod recycle;
 pub use recycle::{TRASH_LABEL, move_to_trash};
 pub mod remote_edit;

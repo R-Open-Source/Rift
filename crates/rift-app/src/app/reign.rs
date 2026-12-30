@@ -3,8 +3,8 @@
 mod tests;
 mod view;
 use super::*;
-use rift_account::{Account, Directory, Login, Prefer, Review, SyncResult, Vault};
-use rift_desktop::{CredentialVault, LoginKey};
+use rift_account::{Account, Directory, Login, Prefer, Review, SyncInput, SyncResult, Vault};
+use rift_desktop::{CapturedCredentials, CredentialImport, CredentialVault, LoginKey};
 use std::sync::Arc;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -61,6 +61,7 @@ pub(super) struct Panel {
     pub(super) password: Zeroizing<String>,
     request: Option<Login>,
     wants_sync: bool,
+    include_keys: bool,
     remembered: bool,
     failed: bool,
     note: String,
@@ -91,6 +92,7 @@ impl Default for Panel {
             password: Zeroizing::default(),
             request: None,
             wants_sync: false,
+            include_keys: false,
             remembered: false,
             failed: false,
             note: String::new(),
@@ -106,6 +108,8 @@ impl Panel {
         self.task.is_some()
     }
     pub(super) fn leave_page(&mut self) {
+        self.include_keys = false;
+        self.review = None;
         if self.authenticating
             || self.request.is_some()
             || !self.code.is_empty()
@@ -151,12 +155,23 @@ enum Action {
     Sync(Option<Prefer>),
     Logout,
 }
+struct MergedLibrary {
+    source: ProfileStore,
+    library: ProfileStore,
+    pending: CredentialImport,
+    revision: u64,
+    changed: usize,
+    uploaded: bool,
+    with_keys: bool,
+}
+
 enum Outcome {
     Challenge(Login),
     Login(Arc<Account>, Option<Directory>, Option<String>),
     Devices(Directory),
     Invite(Zeroizing<String>),
-    Library(Box<(ProfileStore, SyncResult)>),
+    Review(Review),
+    Library(Box<MergedLibrary>),
     Exit(Option<String>),
     Left,
 }
@@ -210,6 +225,7 @@ impl RiftApp {
                             app.reign.reviewed = false;
                             app.reign.review = None;
                         }
+                        app.reign.include_keys = false;
                         app.reign.note = err.to_string();
                         app.reign.failed = true;
                     }
@@ -274,6 +290,7 @@ impl RiftApp {
                 self.reign.directory = Some(directory);
             }
             Outcome::Left => {
+                self.reign.include_keys = false;
                 self.reign.directory = None;
                 self.reign.review = None;
                 self.reign.reviewed = false;
@@ -283,8 +300,22 @@ impl RiftApp {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(code.to_string()));
                 self.reign.note = "配对码已复制，有效期 10 分钟，只可使用一次".into();
             }
+            Outcome::Review(review) => {
+                if self.showing_reign() {
+                    self.reign.review = Some(review);
+                }
+            }
             Outcome::Library(result) => {
-                let (source, result) = *result;
+                let MergedLibrary {
+                    source,
+                    library,
+                    pending,
+                    revision,
+                    changed,
+                    uploaded,
+                    with_keys,
+                } = *result;
+                self.reign.include_keys = false;
                 if self.store.profiles() != source.profiles()
                     || self.store.groups() != source.groups()
                     || self.store.sync_index() != source.sync_index()
@@ -294,35 +325,31 @@ impl RiftApp {
                     self.reign.failed = true;
                     return;
                 }
-                match result {
-                    SyncResult::Review(review) => self.reign.review = Some(review),
-                    SyncResult::Applied {
-                        library,
-                        revision,
-                        changed,
-                        uploaded,
-                    } => {
-                        if let Err(e) = library.save() {
-                            self.reign.failed = true;
-                            self.reign.note = format!("无法保存连接库，{e}");
-                            return;
-                        }
-                        self.store = library;
-                        if self.prune_system_hints() {
-                            self.persist_settings();
-                        }
-                        self.reset_library_cursor();
-                        self.reign.reviewed = true;
-                        if let Some(d) = &mut self.reign.directory {
-                            d.revision = revision;
-                        }
-                        self.reign.note = if changed == 0 && !uploaded {
-                            "连接库已是最新".into()
-                        } else {
-                            format!("同步完成 · 版本 {revision} · 本机更新 {changed} 项")
-                        };
-                    }
+                if let Err(e) = pending.commit(&mut self.settings, &library) {
+                    self.reign.failed = true;
+                    self.reign.note = e;
+                    return;
                 }
+                self.store = library;
+                self.hide_credential();
+                if with_keys {
+                    self.refresh_local_keys(cx);
+                }
+                if self.prune_system_hints() {
+                    self.persist_settings();
+                }
+                self.reset_library_cursor();
+                self.reign.reviewed = true;
+                if let Some(d) = &mut self.reign.directory {
+                    d.revision = revision;
+                }
+                self.reign.note = if changed == 0 && !uploaded {
+                    "连接库已是最新".into()
+                } else if changed == 0 {
+                    format!("已加密上传 · 版本 {revision}")
+                } else {
+                    format!("同步完成 · 版本 {revision} · 本机更新 {changed} 项")
+                };
             }
             Outcome::Exit(note) => {
                 let serial = self.reign.serial;
@@ -490,6 +517,14 @@ impl RiftApp {
             return;
         };
         let source = self.store.clone();
+        let with_keys = self.reign.include_keys;
+        let vault = self.vault.clone();
+        let identities = self.settings.settings().login_identities.clone();
+        let directory = self
+            .settings
+            .path()
+            .and_then(|p| p.parent())
+            .map(|p| p.join("ssh-keys"));
         let name = self.reign.name.clone();
         let code = if matches!(action, Action::Join) {
             std::mem::take(&mut self.reign.code)
@@ -522,8 +557,45 @@ impl RiftApp {
                         Outcome::Left
                     }
                     Action::Sync(choice) => {
-                        let result = user.sync(&source, pending.zip(choice)).await?;
-                        Outcome::Library(Box::new((source, result)))
+                        let (source, captured) = tokio::task::spawn_blocking(move || {
+                            let data = CapturedCredentials::capture(
+                                vault, &source, identities, with_keys,
+                            )?;
+                            Ok::<_, String>((source, data))
+                        })
+                        .await?
+                        .map_err(anyhow::Error::msg)?;
+                        let input = SyncInput::saved(&source, &captured.data, with_keys);
+                        match user.sync_saved(input, pending.zip(choice)).await? {
+                            SyncResult::Review(review) => Outcome::Review(review),
+                            SyncResult::Applied {
+                                mut library,
+                                credentials,
+                                revision,
+                                uploaded,
+                                changed,
+                            } => {
+                                let (library, pending) = tokio::task::spawn_blocking(move || {
+                                    let imports = captured.stage(
+                                        &mut library,
+                                        &credentials,
+                                        directory.as_deref(),
+                                    )?;
+                                    Ok::<_, String>((library, imports))
+                                })
+                                .await?
+                                .map_err(anyhow::Error::msg)?;
+                                Outcome::Library(Box::new(MergedLibrary {
+                                    source,
+                                    library,
+                                    pending,
+                                    revision,
+                                    uploaded,
+                                    changed,
+                                    with_keys,
+                                }))
+                            }
+                        }
                     }
                 })
             },
@@ -541,8 +613,11 @@ impl RiftApp {
             "escape" => {
                 if self.reign.authenticating || self.reign.request.is_some() {
                     self.cancel_login(cx);
-                } else if self.reign.confirm.take().is_none() && self.reign.review.take().is_none()
+                } else if self.reign.confirm.take().is_some() || self.reign.review.take().is_some()
                 {
+                    self.reign.include_keys = false;
+                    cx.notify();
+                } else {
                     self.reign.code.zeroize();
                     self.enter_library(false);
                     window.focus(&self.focus_handle, cx)

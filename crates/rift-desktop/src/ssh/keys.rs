@@ -1,5 +1,7 @@
 //! Key generation and private key import are local. The passphrase
 //! never travels through command-line arguments or the environment.
+use crate::{CredentialVault, LoginKey};
+use rift_library::crypto;
 use ssh_key::{
     Algorithm, LineEnding, PrivateKey, PublicKey, getrandom::SysRng, rand_core::UnwrapErr,
 };
@@ -9,6 +11,29 @@ use std::{
     path::{Path, PathBuf},
 };
 use zeroize::Zeroizing;
+
+const WRAPPED: &str = "RIFT LOCAL SSH KEY 1\n";
+
+pub(crate) fn read_private(
+    path: &Path,
+    vault: &CredentialVault,
+) -> Result<Zeroizing<String>, String> {
+    let file = read_limited(path, 2 * 1024 * 1024)?;
+    let Some(data) = file.strip_prefix(WRAPPED) else {
+        if file.len() > 1024 * 1024 {
+            return Err("私钥文件超过大小限制".into());
+        }
+        return Ok(file);
+    };
+    let secret = vault
+        .read_password(&LoginKey::local_key(path))?
+        .ok_or("无法解锁本机保存的同步密钥")?;
+    let key =
+        Zeroizing::new(serde_json::from_str::<[u8; 32]>(&secret).map_err(|_| "设备密钥无效")?);
+    let private =
+        crypto::open::<String>(&key, "rift/local/ssh/v1", data).map_err(|_| "无法验证同步密钥")?;
+    Ok(Zeroizing::new(private))
+}
 
 pub fn public_companion(key: &Path) -> PathBuf {
     let mut path = key.as_os_str().to_owned();
@@ -23,7 +48,7 @@ pub fn read_public_key(key: &Path) -> Result<String, String> {
         .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
     {
         // Copying the public key never writes next to an external key.
-        let raw = read_limited(key, 1024 * 1024)?;
+        let raw = read_private(key, &CredentialVault::system())?;
         return derive_public(&raw).ok_or_else(|| "找不到配对公钥，无法从此私钥直接读取".into());
     }
     if !path
@@ -141,7 +166,7 @@ pub struct SshKeyDetails {
 }
 
 pub fn key_requires_passphrase(path: &Path) -> Result<bool, String> {
-    let raw = read_limited(path, 1024 * 1024)?;
+    let raw = read_private(path, &CredentialVault::system())?;
     rift_ssh::requires_passphrase(&raw).map_err(|e| e.to_string())
 }
 
@@ -194,7 +219,10 @@ impl SshKeyImport {
     }
 
     pub fn from_file(path: &Path) -> Result<Self, String> {
-        let private = read_limited(path, 1024 * 1024)?;
+        Self::from_vault_file(path, &CredentialVault::system())
+    }
+    pub(crate) fn from_vault_file(path: &Path, vault: &CredentialVault) -> Result<Self, String> {
+        let private = read_private(path, vault)?;
         let private = normalize_key(&private)?;
         let mut public = companion(&public_companion(path))?;
         if public.is_empty() {
@@ -205,6 +233,38 @@ impl SshKeyImport {
             public,
             certificate: companion(&rift_ssh::certificate_companion(path))?,
             source: Some(path.to_owned()),
+        })
+    }
+
+    #[cfg(feature = "online")]
+    pub(crate) fn save_protected(
+        directory: &Path,
+        name: &str,
+        key: &rift_library::KeyMaterial,
+        wrap: &[u8; 32],
+    ) -> Result<PathBuf, String> {
+        let private = normalize_key(&key.private)?;
+        let file = Self {
+            private,
+            public: key.public.clone(),
+            certificate: key.certificate.clone(),
+            source: None,
+        };
+        let details = file.details()?;
+        // The server cannot select a local filename. Never materialize an
+        // unprotected private key, not even in staging or during rollback.
+        let ciphertext = crypto::seal(wrap, "rift/local/ssh/v1", &*file.private)
+            .map_err(|_| "无法保护导入的私钥")?;
+        save_keypair(directory, name, "", |_| {
+            Ok(KeyFiles {
+                private: Zeroizing::new(format!("{WRAPPED}{ciphertext}")),
+                public: if details.public.is_empty() {
+                    String::new()
+                } else {
+                    details.public + "\n"
+                },
+                certificate: (!details.certificate.is_empty()).then(|| details.certificate + "\n"),
+            })
         })
     }
 
@@ -395,7 +455,9 @@ fn save_keypair(
         Ok(file)
     };
     let private_file = stage(files.private.as_bytes())?;
-    let public_file = stage(files.public.as_bytes())?;
+    let public_file = (!files.public.is_empty())
+        .then(|| stage(files.public.as_bytes()))
+        .transpose()?;
     let cert_file = files
         .certificate
         .as_deref()
@@ -405,7 +467,7 @@ fn save_keypair(
     // still refer to files created by this transaction.
     let mut created = Vec::new();
     for (dest, file) in [
-        (&public, Some(public_file)),
+        (&public, public_file),
         (&certificate, cert_file),
         (&path, Some(private_file)),
     ] {

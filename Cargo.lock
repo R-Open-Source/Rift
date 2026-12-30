@@ -7684,7 +7684,7 @@ dependencies = [
 
 [[package]]
 name = "rift-account"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7702,7 +7702,7 @@ dependencies = [
 
 [[package]]
 name = "rift-app"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7733,7 +7733,7 @@ dependencies = [
 
 [[package]]
 name = "rift-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "directories",
  "serde",
@@ -7743,7 +7743,7 @@ dependencies = [
 
 [[package]]
 name = "rift-desktop"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "block2 0.6.2",
@@ -7755,6 +7755,7 @@ dependencies = [
  "portable-pty",
  "reqwest 0.12.28",
  "rift-core",
+ "rift-library",
  "rift-protocols",
  "rift-ssh",
  "rift-terminal",
@@ -7777,7 +7778,7 @@ dependencies = [
 
 [[package]]
 name = "rift-library"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7791,7 +7792,7 @@ dependencies = [
 
 [[package]]
 name = "rift-link"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7813,7 +7814,7 @@ dependencies = [
 
 [[package]]
 name = "rift-mobile"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7822,6 +7823,7 @@ dependencies = [
  "rift-ssh",
  "serde",
  "serde_json",
+ "ssh-key",
  "thiserror 2.0.21",
  "tokio",
  "uniffi",
@@ -7830,7 +7832,7 @@ dependencies = [
 
 [[package]]
 name = "rift-protocols"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -7852,7 +7854,7 @@ dependencies = [
 
 [[package]]
 name = "rift-reign-server"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7870,7 +7872,7 @@ dependencies = [
 
 [[package]]
 name = "rift-server"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "iroh",
@@ -7886,7 +7888,7 @@ dependencies = [
 
 [[package]]
 name = "rift-ssh"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "directories",
@@ -7904,7 +7906,7 @@ dependencies = [
 
 [[package]]
 name = "rift-terminal"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "percent-encoding",
  "rift-core",

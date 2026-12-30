@@ -38,7 +38,7 @@ fn enroll(public: Key) -> Request {
 fn put(value: &str, base: u64) -> Request {
     Request::Put {
         base,
-        envelope: value.repeat(91),
+        envelope: value.repeat(92),
     }
 }
 
@@ -180,6 +180,18 @@ async fn conditional_write_receipts_survive_reopen_and_cancel_is_atomic() -> Res
     first(&db, B).await?;
     let server = db.space(A).await?.0.server;
     let op = Some("attempt-00000001");
+    for envelope in [
+        r#"{"password":"fixture-login-password"}"#.into(),
+        "a".repeat(39),
+        "b".repeat(91),
+        "x".repeat(MAX_DOCUMENT + 1),
+    ] {
+        assert!(matches!(
+            db.handle(A, OWNER, Request::Put { base: 0, envelope }, op, || Ok(()))
+                .await,
+            Err(Code::InvalidArgument)
+        ));
+    }
     let checked = Cell::new(false);
     let result = db
         .handle(A, OWNER, put("a", 0), op, || {
@@ -230,7 +242,7 @@ async fn conditional_write_receipts_survive_reopen_and_cancel_is_atomic() -> Res
         Reply::Saved { revision: 1 }
     ));
     assert!(
-        matches!(db.handle(A,OWNER,Request::Get,None,||Ok(())).await?,Reply::Document{revision:1,envelope:Some(data)} if data=="a".repeat(91))
+        matches!(db.handle(A,OWNER,Request::Get,None,||Ok(())).await?,Reply::Document{revision:1,envelope:Some(data)} if data=="a".repeat(92))
     );
     Ok(())
 }
@@ -303,11 +315,11 @@ async fn import_v2_is_atomic_and_preserves_spaces_and_versions() -> anyhow::Resu
     use sha2::Digest;
     h.update(OWNER);
     h.update(3u64.to_be_bytes());
-    h.update("z".repeat(91).as_bytes());
+    h.update("z".repeat(92).as_bytes());
     let rows = [
         (
             "spaces",
-            json!({"ns":ns,"identity":bytes(&serde_json::to_vec(&id)?),"revision":4,"envelope":"z".repeat(91)}),
+            json!({"ns":ns,"identity":bytes(&serde_json::to_vec(&id)?),"revision":4,"envelope":"z".repeat(92)}),
         ),
         (
             "devices",
@@ -355,7 +367,7 @@ async fn import_v2_is_atomic_and_preserves_spaces_and_versions() -> anyhow::Resu
     assert_eq!(db.space(ns).await?.0.server, id.public);
     assert!(db.can_bind(ns, TEMP).await?);
     assert!(
-        matches!(db.handle(ns,OWNER,Request::Get,None,||Ok(())).await?, Reply::Document{revision:4,envelope:Some(v)} if v=="z".repeat(91))
+        matches!(db.handle(ns,OWNER,Request::Get,None,||Ok(())).await?, Reply::Document{revision:4,envelope:Some(v)} if v=="z".repeat(92))
     );
     assert!(matches!(
         db.handle(ns, OWNER, put("z", 3), Some("previous-write-01"), || Ok(()))

@@ -113,6 +113,7 @@ private struct Connections: View {
                       let text = String(data: data, encoding: .utf8), text.contains("PRIVATE KEY-----")
                 else { throw CocoaError(.fileReadCorruptFile) }
                 model.draft.privateKey = text
+                model.draft.certificate = nil
                 model.draft.passphrase = ""
             } catch { model.error = "请选择 1 MB 以内的 OpenSSH 或 PEM 私钥文件" }
         }
@@ -195,6 +196,7 @@ private struct Connections: View {
                 if !model.draft.privateKey.isEmpty {
                     Button {
                         model.draft.privateKey = ""
+                        model.draft.certificate = nil
                         model.draft.passphrase = ""
                     } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(Color.subtle) }
                 }

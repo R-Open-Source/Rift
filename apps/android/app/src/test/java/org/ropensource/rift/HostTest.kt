@@ -4,6 +4,18 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class HostTest {
+    @Test fun syncPreservesSkippedKeysAndNeverChangesCredentialsAcrossEndpoints() {
+        val old = Host(host = "box", user = "demo", password = "before", privateKey = "key-a", passphrase = "unlock", certificate = "cert")
+        val fresh = Host(host = "box", user = "demo", password = "after")
+        val merged = old.withSyncedLogin(fresh)
+        assertTrue(merged.password == "after" && merged.privateKey == "key-a" && merged.passphrase == "unlock" && merged.certificate == "cert")
+        val rotated = merged.withSyncedLogin(fresh.copy(privateKey = "key-b"))
+        assertTrue(rotated.passphrase.isEmpty() && rotated.certificate.isEmpty())
+        assertTrue(runCatching { old.withSyncedLogin(fresh.copy(port = "2022")) }.isFailure)
+        assertTrue(runCatching { old.withSyncedLogin(fresh.copy(host = "new")) }.isFailure)
+        assertTrue(runCatching { old.withSyncedLogin(fresh.copy(user = "other")) }.isFailure)
+    }
+
     @Test fun normalizeHostAndKeepIpv6Intact() {
         val h = Host().address("ssh://demo@[2001:db8::1]:2222").normalized()!!
         assertEquals("2001:db8::1", h.host)

@@ -25,6 +25,13 @@ pub const STORE_NAME: &str = if cfg!(target_os = "macos") {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct LoginKey(String);
 impl LoginKey {
+    pub(crate) fn local_key(path: &std::path::Path) -> Self {
+        Self(format!(
+            "protected-key-{:x}",
+            Sha256::digest(path.as_os_str().as_encoded_bytes())
+        ))
+    }
+
     #[cfg(feature = "online")]
     pub fn reign(slot: &str) -> Self {
         Self(format!("rift-reign-v1-{slot}"))
@@ -106,6 +113,7 @@ impl LoginKey {
 
 /// An opaque credential for explicit copies and transactional rollback.
 /// Only the vault can decode or persist its contents.
+#[derive(PartialEq, Eq, Clone)]
 pub struct StoredLogin(Login);
 
 impl StoredLogin {
@@ -125,7 +133,7 @@ impl StoredLogin {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Eq, Clone)]
 struct Login {
     username: String,
     password: String,
@@ -138,6 +146,11 @@ impl Drop for Login {
         self.token.zeroize();
     }
 }
+
+#[cfg(feature = "online")]
+mod sync;
+#[cfg(feature = "online")]
+pub use sync::{CapturedCredentials, CredentialImport};
 
 enum Backend {
     System,

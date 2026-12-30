@@ -50,6 +50,9 @@ pub struct SyncIndex {
     pub revision: u64,
     pub items: BTreeMap<String, String>,
     pub groups: BTreeSet<String>,
+    /// Device-scoped keyed tags only. Never store logins or hashes of passwords.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub credential_tags: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -671,7 +674,8 @@ pub struct AppSettings {
     pub window_material: WindowMaterial,
     #[serde(default)]
     pub terminal_control: crate::ControlAccess,
-    /// Legacy RiftServer preferences round-trip for older installations only.\n    /// They no longer start a client or authorize Reign access.
+    /// Legacy RiftServer preferences round-trip for older installations only.
+    /// They no longer start a client or authorize Reign access.
     #[serde(default)]
     pub device_paired: bool,
     #[serde(default)]

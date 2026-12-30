@@ -3,7 +3,8 @@
 use crate::{CredentialVault, LoginKey};
 use rift_core::{ConnectionConfig, ConnectionProfile, ForwardRule, ProfileStore, TerminalSize};
 use rift_ssh::{
-    Challenge, Connection, Error, Interaction, KnownHosts, Login, SecretKind, SessionRef, Terminal,
+    Challenge, Connection, Error, Interaction, KnownHosts, Login, LoginChoice, LoginMethods,
+    SecretKind, SessionRef, Terminal,
 };
 use rift_terminal::WakeCallback;
 use std::{
@@ -16,13 +17,21 @@ use zeroize::Zeroizing;
 
 pub(crate) mod keys;
 
+enum PromptAnswer {
+    Interactive,
+    Text(Zeroizing<String>, bool),
+    KeyFile(PathBuf, Zeroizing<String>, oneshot::Sender<()>),
+}
+
 pub struct SshPrompt {
+    pub methods: Option<LoginMethods>,
+    pub passphrase: bool,
     pub message: String,
     pub confirm: bool,
     pub can_save: bool,
     pub gateway: Option<ConnectionProfile>,
     address: Option<String>,
-    answer: oneshot::Sender<(Zeroizing<String>, bool)>,
+    answer: oneshot::Sender<PromptAnswer>,
 }
 impl SshPrompt {
     pub fn host_challenge(&self) -> Option<&str> {
@@ -30,7 +39,25 @@ impl SshPrompt {
     }
     pub fn submit(self, value: String, remember: bool) {
         let secret = Zeroizing::new(if self.confirm { "yes".into() } else { value });
-        let _ = self.answer.send((secret, self.can_save && remember));
+        let _ = self
+            .answer
+            .send(PromptAnswer::Text(secret, self.can_save && remember));
+    }
+    pub fn request_interactive(self) {
+        if self.methods.is_some_and(|m| m.interactive) {
+            let _ = self.answer.send(PromptAnswer::Interactive);
+        }
+    }
+    /// The receipt succeeds only for this exact key after all factors succeed.
+    pub fn submit_key(self, path: PathBuf, passphrase: String) -> oneshot::Receiver<()> {
+        let passphrase = Zeroizing::new(passphrase);
+        let (notify, accepted) = oneshot::channel();
+        if self.methods.is_some_and(|m| m.public_key) {
+            let _ = self
+                .answer
+                .send(PromptAnswer::KeyFile(path, passphrase, notify));
+        }
+        accepted
     }
 }
 
@@ -139,6 +166,7 @@ impl SshLink {
                 hop,
                 proxy: index + 1 < count,
                 pending: Default::default(),
+                key_receipt: Default::default(),
             };
             let login = Login {
                 config,
@@ -205,6 +233,7 @@ struct DesktopAuth {
     hop: Hop,
     proxy: bool,
     pending: Mutex<HashMap<SecretKind, (LoginKey, Zeroizing<String>)>>,
+    key_receipt: Mutex<Option<oneshot::Sender<()>>>,
 }
 impl DesktopAuth {
     fn warn(&self, text: String) {
@@ -213,10 +242,18 @@ impl DesktopAuth {
             (self.wake)();
         }
     }
-}
-#[async_trait::async_trait]
-impl Interaction for DesktopAuth {
-    async fn answer(&self, challenge: Challenge) -> rift_ssh::Result<Zeroizing<String>> {
+    async fn ask(
+        &self,
+        challenge: Challenge,
+        methods: Option<LoginMethods>,
+    ) -> rift_ssh::Result<LoginChoice> {
+        let passphrase = matches!(
+            &challenge,
+            Challenge::Secret {
+                kind: SecretKind::KeyPassphrase,
+                ..
+            }
+        );
         let mut key = None;
         let mut address = None;
         let message = match challenge {
@@ -248,7 +285,9 @@ impl Interaction for DesktopAuth {
                                 .await
                                 .map_err(|_| Error::Closed)?
                             {
-                                Ok(Some(value)) if !value.is_empty() => return Ok(value),
+                                Ok(Some(value)) if !value.is_empty() => {
+                                    return Ok(LoginChoice::Password(value));
+                                }
                                 Err(warning) => self.warn(warning),
                                 _ => (),
                             }
@@ -267,6 +306,8 @@ impl Interaction for DesktopAuth {
         };
         let (answer, rx) = oneshot::channel();
         let prompt = SshPrompt {
+            methods,
+            passphrase,
             message,
             confirm: address.is_some(),
             can_save: key.is_some(),
@@ -279,16 +320,74 @@ impl Interaction for DesktopAuth {
             *state.prompt.lock().unwrap() = Some(prompt);
         }
         (self.wake)();
-        let (value, remember) = rx.await.map_err(|_| Error::Cancelled)?;
-        if remember && let Some((kind, key)) = key {
-            self.pending
-                .lock()
-                .unwrap()
-                .insert(kind, (key, value.clone()));
+        match rx.await.map_err(|_| Error::Cancelled)? {
+            PromptAnswer::Interactive if methods.is_some_and(|m| m.interactive) => {
+                Ok(LoginChoice::Interactive)
+            }
+            PromptAnswer::Text(value, remember) => {
+                if methods.is_some_and(|m| !m.password) {
+                    return Err(Error::Authentication);
+                }
+                if remember && let Some((kind, key)) = key {
+                    self.pending
+                        .lock()
+                        .unwrap()
+                        .insert(kind, (key, value.clone()));
+                }
+                Ok(LoginChoice::Password(value))
+            }
+            PromptAnswer::KeyFile(path, passphrase, notify)
+                if methods.is_some_and(|m| m.public_key) =>
+            {
+                self.pending
+                    .lock()
+                    .unwrap()
+                    .remove(&SecretKind::KeyPassphrase);
+                *self.key_receipt.lock().unwrap() = Some(notify);
+                Ok(LoginChoice::KeyFile { path, passphrase })
+            }
+            _ => Err(Error::Authentication),
         }
-        Ok(value)
     }
+}
+
+#[async_trait::async_trait]
+impl Interaction for DesktopAuth {
+    async fn answer(&self, challenge: Challenge) -> rift_ssh::Result<Zeroizing<String>> {
+        match self.ask(challenge, None).await? {
+            LoginChoice::Password(value) => Ok(value),
+            LoginChoice::KeyFile { .. } | LoginChoice::Interactive => Err(Error::Authentication),
+        }
+    }
+
+    fn offers_key_picker(&self) -> bool {
+        true
+    }
+
+    async fn choose_login(&self, methods: LoginMethods) -> rift_ssh::Result<Option<LoginChoice>> {
+        if methods.retry == Some(SecretKind::KeyPassphrase) {
+            self.key_receipt.lock().unwrap().take();
+        }
+        self.ask(
+            Challenge::Secret {
+                kind: SecretKind::Password,
+                retry: methods.retry.is_some(),
+                can_save: methods.password,
+            },
+            Some(methods),
+        )
+        .await
+        .map(Some)
+    }
+
     async fn accepted(&self, kind: SecretKind) {
+        if kind == SecretKind::KeyPassphrase
+            && let Some(receipt) = self.key_receipt.lock().unwrap().take()
+        {
+            let _ = receipt.send(());
+            (self.wake)();
+            return;
+        }
         let Some((key, secret)) = self.pending.lock().unwrap().remove(&kind) else {
             return;
         };

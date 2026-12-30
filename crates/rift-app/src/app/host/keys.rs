@@ -236,7 +236,7 @@ impl RiftApp {
                         } else {
                             app.management.local_keys.extend(entries);
                             app.management.credential_error = None;
-                            app.management.key_filter = None;
+                            app.hide_credential();
                             app.close_new_profile_modal();
                         }
                     }
@@ -305,7 +305,7 @@ impl RiftApp {
                             return;
                         }
                         app.management.local_keys.insert(path.clone(), kind);
-                        app.management.key_filter = None;
+                        app.hide_credential();
                         app.management.credential_error = None;
                         app.close_new_profile_modal();
                         if app.show_new_profile_modal {
@@ -317,6 +317,100 @@ impl RiftApp {
                 }
                 cx.notify();
             });
+        })
+        .detach();
+    }
+
+    // A key chosen in a login prompt is temporary unless explicitly
+    // remembered. Persist the file reference only after SSH authentication.
+    pub(in crate::app) fn remember_login_key(
+        &mut self,
+        original: ConnectionProfile,
+        path: PathBuf,
+        passphrase: Zeroizing<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.store.get(&original.id) != Some(&original) {
+            self.status_message = "连接已更改，未保存本次密钥".into();
+            cx.notify();
+            return;
+        }
+        let mut updated = original.clone();
+        let ConnectionConfig::Ssh(config) = &mut updated.config else {
+            return;
+        };
+        config.auth = rift_core::SshAuth::PrivateKey {
+            key_path: path,
+            has_passphrase: false,
+        };
+        let Some(slot) = LoginKey::ssh_passphrase(&updated) else {
+            return;
+        };
+        let old_password = LoginKey::ssh_password(&original);
+        let new_password = LoginKey::ssh_password(&updated);
+        let vault = self.vault.clone();
+        cx.spawn(async move |this, cx| {
+            let storage = vault.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut changes = Vec::new();
+                    // Changing the key also changes the account's vault slot. Keep
+                    // a password for the same host/user if used as a second factor.
+                    if old_password != new_password
+                        && let (Some(from), Some(to)) = (old_password, new_password)
+                        && let Some(value) = storage.stored_login(&from)?
+                    {
+                        changes.push((to, value));
+                    }
+                    if !passphrase.is_empty() {
+                        changes.push((slot, StoredLogin::new("", &passphrase, "")?));
+                    }
+                    LoginRollback::apply(&storage, changes)
+                })
+                .await;
+            let rollback = match result {
+                Ok(rollback) => rollback,
+                Err(error) => {
+                    let _ = this.update(cx, |app, cx| {
+                        app.status_message = format!("已连接，密钥未保存，{error}");
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let saved = this
+                .update(cx, |app, cx| {
+                    let mut next = app.store.clone();
+                    if app.store.get(&original.id) != Some(&original)
+                        || next
+                            .upsert(updated.clone())
+                            .and_then(|_| next.save())
+                            .is_err()
+                    {
+                        app.status_message = "已连接，连接已更改或无法写入，未保存密钥".into();
+                        cx.notify();
+                        return false;
+                    }
+                    app.store = next;
+                    for tab in &mut app.tabs {
+                        if tab.source_profile.as_ref() == Some(&original) {
+                            tab.source_profile = Some(updated.clone());
+                        }
+                    }
+                    if LoginKey::for_profile(&original) != LoginKey::for_profile(&updated) {
+                        app.management.cleanup.push(original);
+                    }
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if !saved {
+                let _ = cx
+                    .background_executor()
+                    .spawn(async move { rollback.restore(&vault) })
+                    .await;
+            }
         })
         .detach();
     }

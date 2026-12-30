@@ -282,6 +282,7 @@ impl RiftApp {
     }
 
     pub(in crate::app) fn process_ssh_events(&mut self, cx: &mut Context<Self>) {
+        self.collect_accepted_keys(cx);
         for tab in &self.tabs {
             let TabKind::LocalTerminal {
                 ssh: Some(link),
@@ -310,7 +311,7 @@ impl RiftApp {
         // a pane only if its own authenticated master has actually gone away.
         self.retire_disconnected_panes(cx);
         self.resume_mounts(cx);
-        self.show_ssh_challenge();
+        self.show_ssh_challenge(cx);
     }
 
     fn retire_disconnected_panes(&mut self, cx: &mut Context<Self>) {
@@ -343,7 +344,7 @@ impl RiftApp {
         }
     }
 
-    fn show_ssh_challenge(&mut self) {
+    fn show_ssh_challenge(&mut self, cx: &mut Context<Self>) {
         if self.show_new_profile_modal || self.file_ui.popup.is_some() {
             return;
         }
@@ -386,7 +387,14 @@ impl RiftApp {
         };
         let profile = ssh.gateway.clone().unwrap_or(profile);
         self.restore_workspace_focus();
-        self.focused_target = if ssh.confirm {
+        let key_mode = ssh.methods.is_some_and(|m| {
+            m.public_key
+                && (!m.password || m.retry == Some(rift_desktop::SshSecretKind::KeyPassphrase))
+        });
+        if key_mode {
+            self.refresh_local_keys(cx);
+        }
+        self.focused_target = if ssh.confirm || key_mode {
             FocusedTarget::None
         } else {
             FocusedTarget::AuthSecret
@@ -411,6 +419,7 @@ impl RiftApp {
                 confirm_key: ssh.confirm,
                 remember: ssh.can_save,
                 vault_unavailable: false,
+                key_picker: key_mode.then(ssh_auth::KeyPicker::default),
                 ssh: Some(ssh),
             },
         );

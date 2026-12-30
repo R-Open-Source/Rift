@@ -370,7 +370,13 @@ impl RiftApp {
             return;
         };
         if let Some(a) = self.file_ui.auth.remove(&id) {
-            if !a.confirm_key
+            if let Some(error) = a.key_error() {
+                self.file_ui.error = Some(error);
+                self.file_ui.auth.insert(id, a);
+                cx.notify();
+                return;
+            }
+            if a.needs_secret()
                 && (a.auth.password.is_empty()
                     || (a.profile.kind() == ProtocolKind::S3 && a.auth.username.is_empty()))
             {
@@ -381,7 +387,25 @@ impl RiftApp {
             }
             self.dismiss_file_popup();
             if let Some(ssh) = a.ssh {
-                ssh.submit(a.auth.password, a.remember);
+                if let Some(picker) = a.key_picker {
+                    if let Some(path) = picker.selected {
+                        let passphrase = picker
+                            .remember
+                            .then(|| zeroize::Zeroizing::new(a.auth.password.clone()));
+                        let accepted = ssh.submit_key(path.clone(), a.auth.password);
+                        if let Some(secret) = passphrase {
+                            self.file_ui.pending_keys.push(ssh_auth::PendingKey {
+                                tab: id,
+                                path,
+                                profile: a.profile,
+                                secret,
+                                accepted,
+                            });
+                        }
+                    }
+                } else {
+                    ssh.submit(a.auth.password, a.remember);
+                }
                 cx.notify();
             } else {
                 self.connect_files_using(

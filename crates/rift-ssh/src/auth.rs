@@ -15,6 +15,27 @@ pub enum SecretKind {
     KeyPassphrase,
 }
 
+/// Choices advertised at this stage of authentication. A second factor is
+/// never interchangeable with an already accepted key.
+#[derive(Clone, Copy)]
+pub struct LoginMethods {
+    pub password: bool,
+    pub public_key: bool,
+    pub interactive: bool,
+    pub retry: Option<SecretKind>,
+}
+
+/// A key passphrase only unlocks the selected local file. It must never
+/// enter the SSH password or keyboard-interactive response.
+pub enum LoginChoice {
+    Password(Zeroizing<String>),
+    Interactive,
+    KeyFile {
+        path: std::path::PathBuf,
+        passphrase: Zeroizing<String>,
+    },
+}
+
 pub enum Challenge {
     HostKey {
         address: String,
@@ -33,6 +54,23 @@ pub enum Challenge {
 #[async_trait::async_trait]
 pub trait Interaction: Send + Sync {
     async fn answer(&self, challenge: Challenge) -> Result<Zeroizing<String>>;
+    /// Existing non-desktop clients keep their configured authentication flow.
+    fn offers_key_picker(&self) -> bool {
+        false
+    }
+    async fn choose_login(&self, methods: LoginMethods) -> Result<Option<LoginChoice>> {
+        if !methods.password {
+            return Ok(None);
+        }
+        self.answer(Challenge::Secret {
+            kind: SecretKind::Password,
+            retry: methods.retry.is_some(),
+            can_save: true,
+        })
+        .await
+        .map(LoginChoice::Password)
+        .map(Some)
+    }
     /// A key explicitly selected by a sandboxed mobile file picker.
     fn private_key(&self) -> Option<Arc<Zeroizing<String>>> {
         None
@@ -55,16 +93,28 @@ async fn key_file(
     ui: &dyn Interaction,
     explicit: bool,
 ) -> Result<(keys::PrivateKey, bool)> {
+    let raw = Arc::new(read_identity(path).await?);
+    decode_key(raw, ui, explicit).await
+}
+
+async fn read_identity(path: &Path) -> Result<Zeroizing<String>> {
+    use tokio::io::AsyncReadExt;
     let meta = tokio::fs::metadata(path).await.map_err(|_| Error::Key)?;
     if !meta.is_file() || meta.len() > 1024 * 1024 {
         return Err(Error::Key);
     }
-    let raw = Arc::new(Zeroizing::new(
-        tokio::fs::read_to_string(path)
-            .await
-            .map_err(|_| Error::Key)?,
-    ));
-    decode_key(raw, ui, explicit).await
+    let mut raw = Zeroizing::new(String::new());
+    tokio::fs::File::open(path)
+        .await
+        .map_err(|_| Error::Key)?
+        .take(1024 * 1024 + 1)
+        .read_to_string(&mut raw)
+        .await
+        .map_err(|_| Error::Key)?;
+    if raw.len() > 1024 * 1024 {
+        return Err(Error::Key);
+    }
+    Ok(raw)
 }
 
 // An encrypted PKCS#8 envelope is not a plain PrivateKeyInfo. Recognize its
@@ -93,6 +143,11 @@ async fn decode_key(
         Err(keys::Error::KeyIsEncrypted) => {}
         Err(_) => return Err(Error::Key),
     }
+    // A discovered encrypted default is an option in the desktop picker.
+    // Do not demand its passphrase before the user can choose a password.
+    if !explicit && ui.offers_key_picker() {
+        return Err(Error::Key);
+    }
     for attempt in 0..3 {
         let secret = ui
             .answer(Challenge::Secret {
@@ -119,6 +174,42 @@ async fn sign(handle: &mut Handle, user: &str, key: keys::PrivateKey) -> Result<
     Ok(handle
         .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash))
         .await?)
+}
+
+async fn sign_identity(
+    handle: &mut Handle,
+    user: &str,
+    path: &Path,
+    key: keys::PrivateKey,
+) -> Result<AuthResult> {
+    if let Some(cert) = super::identity::load_certificate(path, key.public_key()).await? {
+        let hash = handle.best_supported_rsa_hash().await?.flatten();
+        Ok(handle
+            .authenticate_openssh_cert(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash), cert)
+            .await?)
+    } else {
+        sign(handle, user, key).await
+    }
+}
+
+async fn selected_key(
+    handle: &mut Handle,
+    user: &str,
+    path: &Path,
+    passphrase: Zeroizing<String>,
+) -> Result<AuthResult> {
+    let raw = read_identity(path).await?;
+    let key = tokio::task::spawn_blocking(move || {
+        if passphrase.is_empty() {
+            unprotected_key(&raw)
+        } else {
+            keys::decode_secret_key(&raw, Some(passphrase.as_str()))
+        }
+    })
+    .await
+    .map_err(|_| Error::Key)?
+    .map_err(|_| Error::Key)?;
+    sign_identity(handle, user, path, key).await
 }
 
 fn accepted_step(result: &AuthResult) -> bool {
@@ -179,19 +270,7 @@ async fn public_key(handle: &mut Handle, login: &Login) -> Result<Option<(AuthRe
         SshAuth::PrivateKey { key_path, .. } => {
             let path = expand_home(key_path);
             let (key, encrypted) = key_file(&path, interaction, true).await?;
-            let result = match super::identity::load_certificate(&path, key.public_key()).await? {
-                Some(cert) => {
-                    let hash = handle.best_supported_rsa_hash().await?.flatten();
-                    handle
-                        .authenticate_openssh_cert(
-                            user,
-                            PrivateKeyWithHashAlg::new(Arc::new(key), hash),
-                            cert,
-                        )
-                        .await?
-                }
-                None => sign(handle, user, key).await?,
-            };
+            let result = sign_identity(handle, user, &path, key).await?;
             Ok(Some((result, encrypted)))
         }
         SshAuth::Agent if login.use_system_identities => {
@@ -263,33 +342,72 @@ pub(super) async fn authenticate(handle: &mut Handle, login: &Login) -> Result<(
         .map_err(|_| Error::Timeout)??;
     let mut used_key = false;
     let mut used_password = false;
-    if permits(&status, MethodKind::PublicKey)
-        && let Some((result, encrypted)) = public_key(handle, login).await?
-    {
-        used_key = encrypted && accepted_step(&result);
-        status = result;
+    let mut retry = None;
+    if permits(&status, MethodKind::PublicKey) {
+        match public_key(handle, login).await {
+            Ok(Some((result, encrypted))) => {
+                used_key = encrypted && accepted_step(&result);
+                status = result;
+            }
+            Ok(None) => (),
+            // A removed or unreadable file is recoverable at the desktop
+            // prompt. Certificate errors and explicit cancellation still stop.
+            Err(Error::Key) if login.interaction.offers_key_picker() => {
+                retry = Some(SecretKind::KeyPassphrase);
+            }
+            Err(error) => return Err(error),
+        }
     }
-    for attempt in 0..3 {
-        if !permits(&status, MethodKind::Password) {
+    for _ in 0..3 {
+        if status.success() {
             break;
         }
-        let password = login
-            .interaction
-            .answer(Challenge::Secret {
-                kind: SecretKind::Password,
-                retry: attempt != 0,
-                can_save: true,
-            })
-            .await?;
-        status = timeout(
-            super::IO_TIMEOUT,
-            handle.authenticate_password(user, password.as_str()),
-        )
-        .await
-        .map_err(|_| Error::Timeout)??;
-        if accepted_step(&status) {
-            used_password = true;
+        let password = permits(&status, MethodKind::Password);
+        let public_key = login.interaction.offers_key_picker()
+            && !used_key
+            && !accepted_step(&status)
+            && permits(&status, MethodKind::PublicKey);
+        if !password && !public_key {
             break;
+        }
+        let methods = LoginMethods {
+            password,
+            public_key,
+            interactive: !password && permits(&status, MethodKind::KeyboardInteractive),
+            retry,
+        };
+        let choice = login.interaction.choose_login(methods).await?;
+        match choice {
+            Some(LoginChoice::Password(value)) if password => {
+                status = timeout(
+                    super::IO_TIMEOUT,
+                    handle.authenticate_password(user, value.as_str()),
+                )
+                .await
+                .map_err(|_| Error::Timeout)??;
+                if accepted_step(&status) {
+                    used_password = true;
+                    break;
+                }
+                retry = Some(SecretKind::Password);
+            }
+            Some(LoginChoice::KeyFile { path, passphrase }) if public_key => {
+                retry = Some(SecretKind::KeyPassphrase);
+                match selected_key(handle, user, &expand_home(&path), passphrase).await {
+                    Ok(result) => {
+                        used_key = accepted_step(&result);
+                        if used_key {
+                            retry = None;
+                        }
+                        status = result;
+                    }
+                    Err(Error::Key) => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            Some(LoginChoice::Interactive) if methods.interactive => break,
+            None => break,
+            _ => return Err(Error::Authentication),
         }
     }
     if !status.success()
@@ -297,11 +415,11 @@ pub(super) async fn authenticate(handle: &mut Handle, login: &Login) -> Result<(
     {
         return Err(Error::Authentication);
     }
-    if used_key {
-        login.interaction.accepted(SecretKind::KeyPassphrase).await;
-    }
     if used_password {
         login.interaction.accepted(SecretKind::Password).await;
+    }
+    if used_key {
+        login.interaction.accepted(SecretKind::KeyPassphrase).await;
     }
     Ok(())
 }

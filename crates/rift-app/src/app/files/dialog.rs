@@ -689,12 +689,16 @@ impl RiftApp {
                     );
                 button = "确认并连接";
             } else {
-                card = card.child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(p.text_secondary)
-                        .child(a.message.clone()),
-                );
+                if let Some(methods) = a.methods() {
+                    card = card.child(self.ssh_login_options(tab.id, a, methods, p, cx));
+                } else {
+                    card = card.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(p.text_secondary)
+                            .child(a.message.clone()),
+                    );
+                }
                 if let ConnectionConfig::S3(config) = &a.profile.config {
                     if config
                         .endpoint
@@ -719,22 +723,32 @@ impl RiftApp {
                         cx,
                     ));
                 }
-                card = card.child(self.render_col_input_box(
-                    "file-auth-secret",
-                    FocusedTarget::AuthSecret,
-                    &a.auth.password,
-                    if kind == ProtocolKind::S3 {
+                if a.needs_secret() {
+                    let placeholder = if a.key_picker.is_some()
+                        || a.ssh.as_ref().is_some_and(|s| s.passphrase)
+                    {
+                        "私钥口令"
+                    } else if a.methods().is_some() {
+                        "SSH 登录密码"
+                    } else if a.ssh.is_some() {
+                        "验证信息"
+                    } else if kind == ProtocolKind::S3 {
                         "访问密钥"
+                    } else if matches!(&a.profile.config,ConnectionConfig::Sftp(s) if matches!(s.auth,rift_core::SshAuth::PrivateKey{..}))
+                    {
+                        "私钥口令"
                     } else {
-                        if a.ssh.as_ref().is_some_and(|s| !s.can_save) {
-                            "认证信息"
-                        } else {
-                            "密码或私钥口令"
-                        }
-                    },
-                    p,
-                    cx,
-                ));
+                        "登录密码"
+                    };
+                    card = card.child(self.render_col_input_box(
+                        "file-auth-secret",
+                        FocusedTarget::AuthSecret,
+                        &a.auth.password,
+                        placeholder,
+                        p,
+                        cx,
+                    ));
+                }
                 if kind == ProtocolKind::S3 {
                     card = card.child(self.render_col_input_box(
                         "file-auth-token",
@@ -755,12 +769,23 @@ impl RiftApp {
                         );
                     }
                 }
-                if a.ssh.as_ref().is_none_or(|s| s.can_save) {
+                let save_key = a.key_picker.is_some()
+                    && self.store.get(&a.profile.id) == Some(&a.profile)
+                    && a.key_picker.as_ref().is_some_and(|k| k.selected.is_some())
+                    && (a.needs_secret() || a.key_error().is_none());
+                if save_key || (a.key_picker.is_none() && a.ssh.as_ref().is_none_or(|s| s.can_save))
+                {
+                    let remember = a.key_picker.as_ref().map_or(a.remember, |k| k.remember);
+                    let id = if save_key {
+                        "ssh-remember-key"
+                    } else {
+                        "remember-credentials"
+                    };
                     let tab_id = tab.id;
                     card = card.child(
                         div()
-                            .id("remember-credentials")
-                            .debug_selector(|| "remember-credentials".into())
+                            .id(id)
+                            .debug_selector(move || id.into())
                             .flex()
                             .items_center()
                             .gap(px(8.))
@@ -768,7 +793,11 @@ impl RiftApp {
                             .py(px(3.))
                             .on_click(cx.listener(move |app, _, _, cx| {
                                 if let Some(prompt) = app.file_ui.auth.get_mut(&tab_id) {
-                                    prompt.remember = !prompt.remember;
+                                    if let Some(picker) = &mut prompt.key_picker {
+                                        picker.remember = !picker.remember;
+                                    } else {
+                                        prompt.remember = !prompt.remember;
+                                    }
                                 }
                                 cx.notify();
                             }))
@@ -781,18 +810,21 @@ impl RiftApp {
                                     .justify_center()
                                     .rounded(px(4.))
                                     .border_1()
-                                    .border_color(if a.remember { p.accent } else { p.text_muted })
-                                    .when(a.remember, |s| {
+                                    .border_color(if remember { p.accent } else { p.text_muted })
+                                    .when(remember, |s| {
                                         s.bg(p.accent)
                                             .child(Icon::Check.draw(12., p.text_on_accent))
                                     }),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(p.text_secondary)
-                                    .child(format!("加密保存到{}", rift_desktop::STORE_NAME)),
-                            ),
+                            .child(div().text_size(px(12.)).text_color(p.text_secondary).child(
+                                if !save_key {
+                                    format!("加密保存到{}", rift_desktop::STORE_NAME)
+                                } else if a.needs_secret() {
+                                    format!("记住此密钥，口令保存到{}", rift_desktop::STORE_NAME)
+                                } else {
+                                    "此连接下次使用这把密钥".into()
+                                },
+                            )),
                     );
                 }
                 button = "连接";

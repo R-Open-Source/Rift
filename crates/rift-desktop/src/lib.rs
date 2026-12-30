@@ -15,8 +15,14 @@ pub mod remote_edit;
 mod ssh;
 pub use credentials::{CredentialVault, LoginKey, STORE_NAME, StoredLogin};
 pub use rift_ssh::certificate_companion;
-pub use rift_ssh::{SessionRef as SshSessionRef, Terminal as SshTerminal};
-pub use ssh::keys::{SshKeyImport, generate_key, public_companion, read_public_key};
+pub use rift_ssh::{
+    LoginMethods as SshLoginMethods, SecretKind as SshSecretKind, SessionRef as SshSessionRef,
+    Terminal as SshTerminal,
+};
+pub use ssh::keys::{
+    SshKeyDetails, SshKeyImport, generate_key, key_requires_passphrase, public_companion,
+    read_public_key,
+};
 pub use ssh::{PendingLogin, SshLink, SshOptions, SshPrompt, change_forward};
 mod external_terminal;
 pub mod host_hardware;

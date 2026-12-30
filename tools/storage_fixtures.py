@@ -64,13 +64,24 @@ class Server(asyncssh.SSHServer):
         return listen_host == LOCAL and listen_port == self.remote_port
 
     def password_auth_supported(self):
-        return True
+        return not (self.root.parent / f"{self.root.name}.key-only").exists()
 
     def validate_password(self, username, password):
         return username == LOGIN and password == PASSWORD
 
     def public_key_auth_supported(self):
-        return True
+        return not (self.root.parent / f"{self.root.name}.password-only").exists()
+
+    def kbdint_auth_supported(self):
+        if (self.root.parent / f"{self.root.name}.interactive").exists():
+            return True
+        return super().kbdint_auth_supported()
+
+    def get_kbdint_challenge(self, username, lang, submethods):
+        return ("Fixture", "", "", [("Verification code", False)])
+
+    def validate_kbdint_response(self, username, responses):
+        return username == LOGIN and list(responses) == ["fixture-code"]
 
     def validate_ca_key(self, username, key):
         return username == "certuser" and key == USER_CA.convert_to_public()

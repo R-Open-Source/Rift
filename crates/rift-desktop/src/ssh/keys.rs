@@ -130,7 +130,69 @@ fn derive_public(raw: &str) -> Option<String> {
     rift_ssh::public_key_from_identity(raw).ok()
 }
 
+/// Public metadata only. The private file is never kept by the card.
+#[derive(PartialEq, Eq)]
+pub struct SshKeyDetails {
+    pub public: String,
+    pub fingerprint: Option<String>,
+    pub certificate: String,
+    pub algorithm: String,
+    pub encrypted: bool,
+}
+
+pub fn key_requires_passphrase(path: &Path) -> Result<bool, String> {
+    let raw = read_limited(path, 1024 * 1024)?;
+    rift_ssh::requires_passphrase(&raw).map_err(|e| e.to_string())
+}
+
 impl SshKeyImport {
+    pub fn details(&self) -> Result<SshKeyDetails, String> {
+        let encrypted = rift_ssh::requires_passphrase(&self.private).map_err(|e| e.to_string())?;
+        let public = if self.public.is_empty() {
+            None // An encrypted PEM without a .pub file has no visible public part.
+        } else {
+            let parsed = PublicKey::from_openssh(&self.public).map_err(|_| "公钥格式无效")?;
+            if let Some(raw) = derive_public(&self.private) {
+                let own = PublicKey::from_openssh(&raw).map_err(|_| "无法识别私钥对应的公钥")?;
+                if parsed.key_data() != own.key_data() {
+                    return Err("公钥与私钥不匹配".into());
+                }
+            }
+            Some(parsed)
+        };
+        let certificate = if self.certificate.is_empty() {
+            String::new()
+        } else {
+            let cert = ssh_key::Certificate::from_openssh(&self.certificate)
+                .map_err(|_| "用户证书格式无效")?;
+            if public
+                .as_ref()
+                .is_some_and(|p| cert.public_key() != p.key_data())
+            {
+                return Err("证书与公钥不匹配".into());
+            }
+            cert.to_openssh().map_err(|_| "无法显示用户证书")?
+        };
+        let algorithm = match public.as_ref().map(|k| k.algorithm()) {
+            Some(Algorithm::Ed25519) => "Ed25519".into(),
+            Some(Algorithm::Rsa { .. }) => "RSA".into(),
+            Some(kind) => kind.to_string(),
+            None => "PEM".into(),
+        };
+        Ok(SshKeyDetails {
+            public: public
+                .as_ref()
+                .map(|k| k.to_openssh())
+                .transpose()
+                .map_err(|_| "无法显示公钥")?
+                .unwrap_or_default(),
+            fingerprint: public.map(|k| k.fingerprint(ssh_key::HashAlg::Sha256).to_string()),
+            algorithm,
+            encrypted,
+            certificate,
+        })
+    }
+
     pub fn from_file(path: &Path) -> Result<Self, String> {
         let private = read_limited(path, 1024 * 1024)?;
         let private = normalize_key(&private)?;
@@ -381,6 +443,36 @@ mod tests {
         }
         .save(directory, name, password)
     }
+    #[test]
+    fn key_preview_reads_metadata_without_a_password_or_writing_a_companion() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, pass) in [("plain", ""), ("protected", "example passphrase")] {
+            let path = generate_key(dir.path(), name, pass).unwrap();
+            let public = read_public_key(&path).unwrap();
+            let expected = PublicKey::from_openssh(&public)
+                .unwrap()
+                .fingerprint(ssh_key::HashAlg::Sha256)
+                .to_string();
+            assert_eq!(key_requires_passphrase(&path).unwrap(), !pass.is_empty());
+            let details = SshKeyImport::from_file(&path).unwrap().details().unwrap();
+            assert_eq!(details.algorithm, "Ed25519");
+            assert_eq!(details.public, public);
+            assert_eq!(details.fingerprint.as_deref(), Some(expected.as_str()));
+            assert_eq!(details.encrypted, !pass.is_empty());
+            fs::remove_file(public_companion(&path)).unwrap();
+            let derived = SshKeyImport::from_file(&path).unwrap().details().unwrap();
+            assert_eq!(derived.fingerprint, details.fingerprint);
+            assert!(!public_companion(&path).exists());
+        }
+        let path = dir.path().join("plain");
+        fs::write(
+            public_companion(&path),
+            read_public_key(&dir.path().join("protected")).unwrap(),
+        )
+        .unwrap();
+        assert!(SshKeyImport::from_file(&path).unwrap().details().is_err());
+    }
+
     #[test]
     fn empty_passphrase_creates_a_private_openssh_key_without_encryption() {
         let dir = tempfile::tempdir().unwrap();

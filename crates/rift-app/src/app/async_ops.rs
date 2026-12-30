@@ -137,7 +137,7 @@ impl RiftApp {
                             ..
                         } = &mut tab.kind
                         {
-                            *probe_report = Some(report);
+                            *probe_report = Some(Box::new(report));
                             *last_error = None;
                         }
                     }

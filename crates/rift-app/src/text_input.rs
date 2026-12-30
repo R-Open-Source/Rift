@@ -68,7 +68,7 @@ impl FocusedTarget {
         matches!(
             self,
             Self::AuthSecret
-                | Self::PairCode
+                | Self::ReignPassword
                 | Self::ReignCode
                 | Self::AuthToken
                 | Self::ProfilePassword
@@ -348,7 +348,7 @@ impl RiftApp {
         else {
             return;
         };
-        if !session.is_alive() || session.remote().is_some_and(|s| !s.status().writable) {
+        if !session.is_alive() {
             return;
         }
         if let Some(text) = cx

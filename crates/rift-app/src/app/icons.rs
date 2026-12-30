@@ -21,6 +21,7 @@ pub(super) enum Icon {
     Folder,
     Archive,
     Cloud,
+    #[cfg(feature = "online")]
     Devices,
     Drive,
     Cpu,
@@ -186,6 +187,7 @@ impl Icon {
             Self::Drive => {
                 path!("M3 13.5 6 5h12l3 8.5v4q0 2-2 2H5q-2 0-2-2ZM3 13h18M7 16.5h.5m3 0h.5")
             }
+            #[cfg(feature = "online")]
             Self::Devices => path!(
                 "M12 17H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2v2M9 17v4m-4 0h7m4-11h5a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-5a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1Zm2 8h1"
             ),

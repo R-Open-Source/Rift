@@ -1,13 +1,28 @@
 //! The optional account never owns the workspace or opens a terminal.
-//! Terminal access and paired, standalone RiftServer devices are separate.
 #[cfg(test)]
 mod tests;
 mod view;
 use super::*;
-use rift_account::{Account, DEFAULT_PORTAL, Directory, Prefer, Review, SyncResult, Vault};
+use rift_account::{Account, Directory, Login, Prefer, Review, SyncResult, Vault};
 use rift_desktop::{CredentialVault, LoginKey};
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 use zeroize::{Zeroize, Zeroizing};
+
+use std::sync::OnceLock;
+use tokio::runtime::Runtime;
+fn network() -> Result<&'static Runtime, String> {
+    static RUNTIME: OnceLock<std::io::Result<Runtime>> = OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .thread_name("rift-reign")
+                .build()
+        })
+        .as_ref()
+        .map_err(|_| "无法启动同步服务".into())
+}
 
 struct SystemVault(CredentialVault);
 impl Vault for SystemVault {
@@ -41,19 +56,23 @@ pub(super) struct Panel {
     directory: Option<Directory>,
     review: Option<Review>,
     confirm: Option<Confirm>,
-    origin_edit: bool,
+    pub(super) pin: String,
+    pub(super) username: String,
+    pub(super) password: Zeroizing<String>,
+    request: Option<Login>,
+    wants_sync: bool,
+    remembered: bool,
     failed: bool,
     note: String,
     task: Option<tokio::task::AbortHandle>,
     authenticating: bool,
     serial: u64,
-    user_code: Option<Zeroizing<String>>,
     reviewed: bool,
 }
 impl Default for Panel {
     fn default() -> Self {
         Self {
-            origin: DEFAULT_PORTAL.into(),
+            origin: String::new(),
             name: if cfg!(target_os = "macos") {
                 "我的 Mac"
             } else if cfg!(windows) {
@@ -67,13 +86,17 @@ impl Default for Panel {
             directory: None,
             review: None,
             confirm: None,
-            origin_edit: false,
+            pin: String::new(),
+            username: String::new(),
+            password: Zeroizing::default(),
+            request: None,
+            wants_sync: false,
+            remembered: false,
             failed: false,
             note: String::new(),
             task: None,
             authenticating: false,
             serial: 0,
-            user_code: None,
             reviewed: false,
         }
     }
@@ -82,17 +105,32 @@ impl Panel {
     pub(super) fn busy(&self) -> bool {
         self.task.is_some()
     }
-    pub(super) fn library_busy(&self) -> bool {
-        self.busy() || self.review.is_some() || self.confirm == Some(Confirm::Merge)
+    pub(super) fn leave_page(&mut self) {
+        if self.authenticating
+            || self.request.is_some()
+            || !self.code.is_empty()
+            || !self.password.is_empty()
+        {
+            self.cancel();
+        }
+        self.confirm = None;
     }
     fn cancel(&mut self) {
+        self.password.zeroize();
+        self.username.clear();
+        self.pin.clear();
+        self.code.zeroize();
+        if let Some(pending) = self.request.take()
+            && let Ok(rt) = network()
+        {
+            rt.spawn(pending.cancel());
+        }
         if self.authenticating
             && let Some(job) = self.task.take()
         {
             self.serial += 1;
             job.abort();
             self.authenticating = false;
-            self.user_code = None;
             self.note.clear();
         }
     }
@@ -114,6 +152,7 @@ enum Action {
     Logout,
 }
 enum Outcome {
+    Challenge(Login),
     Login(Arc<Account>, Option<Directory>, Option<String>),
     Devices(Directory),
     Invite(Zeroizing<String>),
@@ -128,13 +167,12 @@ impl RiftApp {
         label: &str,
         interactive: bool,
         work: impl Future<Output = anyhow::Result<Outcome>> + Send + 'static,
-        prompts: Option<mpsc::Receiver<(String, Option<Zeroizing<String>>)>>,
         cx: &mut Context<Self>,
     ) {
         if self.reign.busy() {
             return;
         }
-        let Ok(rt) = cloud::network() else {
+        let Ok(rt) = network() else {
             self.reign.note = "无法启动 Reign 客户端".into();
             self.reign.failed = true;
             cx.notify();
@@ -151,22 +189,6 @@ impl RiftApp {
         cx.notify();
         cx.spawn(async move |this, cx| {
             while !task.is_finished() {
-                if let Some(ref rx) = prompts
-                    && let Ok((url, code)) = rx.try_recv()
-                {
-                    let _ = this.update(cx, |app, cx| {
-                        if app.reign.serial != serial {
-                            return;
-                        }
-                        if let Some(code) = code {
-                            app.reign.user_code = Some(code);
-                            app.reign.note = format!("在 {url} 核对授权码");
-                        } else {
-                            cx.open_url(&url);
-                        }
-                        cx.notify();
-                    });
-                }
                 cx.background_executor()
                     .timer(Duration::from_millis(40))
                     .await;
@@ -180,7 +202,6 @@ impl RiftApp {
                 }
                 app.reign.task = None;
                 app.reign.authenticating = false;
-                app.reign.user_code = None;
                 app.reign.note.clear();
                 match result {
                     Err(err) => {
@@ -201,13 +222,47 @@ impl RiftApp {
     }
 
     fn finish_account(&mut self, result: Outcome, cx: &mut Context<Self>) {
+        let mut focus = FocusedTarget::None;
         match result {
+            Outcome::Challenge(request) => {
+                if !self.showing_reign() {
+                    if let Ok(rt) = network() {
+                        rt.spawn(request.cancel());
+                    }
+                    return;
+                }
+                focus = if matches!(request, Login::Verify(_)) {
+                    FocusedTarget::ReignPin
+                } else {
+                    FocusedTarget::ReignUser
+                };
+                if let Login::Consent(auth) = &request {
+                    let serial = self.reign.serial;
+                    let ttl = auth.remaining();
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(ttl).await;
+                        let _ = this.update(cx, |app, cx| {
+                            if app.reign.serial == serial
+                                && matches!(app.reign.request, Some(Login::Consent(_)))
+                            {
+                                app.cancel_login(cx);
+                                app.reign.failed = true;
+                                app.reign.note = "授权请求已超时，请重新连接".into();
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
+                self.reign.request = Some(request);
+            }
             Outcome::Login(account, directory, warning) => {
-                self.reign.origin = account.issuer().into();
+                self.reign.origin = account.address().to_owned();
                 self.reign.login = Some(account);
                 self.reign.directory = directory;
                 self.reign.reviewed = false;
-                self.reign.origin_edit = false;
+                self.reign.request = None;
+                self.reign.username.clear();
                 self.settings.settings_mut().reign_authorized = true;
                 self.persist_settings();
                 if let Some(note) = warning {
@@ -271,7 +326,9 @@ impl RiftApp {
             }
             Outcome::Exit(note) => {
                 let serial = self.reign.serial;
+                let origin = std::mem::take(&mut self.reign.origin);
                 self.reign = Panel::default();
+                self.reign.origin = origin;
                 self.reign.serial = serial;
                 self.settings.settings_mut().reign_authorized = false;
                 self.persist_settings();
@@ -282,7 +339,7 @@ impl RiftApp {
             }
         }
         if self.showing_reign() {
-            self.set_focused_target(FocusedTarget::None);
+            self.set_focused_target(focus);
             self.sync_text_editor();
         }
     }
@@ -311,47 +368,116 @@ impl RiftApp {
                     None => Ok(Outcome::Exit(Some("授权已过期，请重新登录".into()))),
                 }
             },
-            None,
             cx,
         );
     }
 
-    fn login_reign(&mut self, device_code: bool, cx: &mut Context<Self>) {
-        if self.reign.login.is_some() || self.reign.busy() {
+    pub(in crate::app) fn focus_reign(&mut self, cx: &mut Context<Self>) {
+        self.set_focused_target(if self.reign.login.is_none() && !self.reign.busy() {
+            FocusedTarget::ReignOrigin
+        } else {
+            FocusedTarget::None
+        });
+        if !self.reign.remembered && self.reign.login.is_none() && self.reign.origin.is_empty() {
+            self.reign.remembered = true;
+            let vault = SystemVault(self.vault.clone());
+            cx.spawn(async move |this, cx| {
+                let saved = cx
+                    .background_executor()
+                    .spawn(async move { Account::last_address(&vault) })
+                    .await;
+                if let Ok(Some(address)) = saved {
+                    let _ = this.update(cx, |app, cx| {
+                        if app.reign.origin.is_empty()
+                            && app.reign.request.is_none()
+                            && !app.reign.busy()
+                            && app.reign.login.is_none()
+                        {
+                            app.reign.origin = address;
+                            if app.focused_target == FocusedTarget::ReignOrigin {
+                                app.sync_text_editor();
+                                app.text_editor.select_all();
+                            }
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
+    }
+
+    fn cancel_login(&mut self, cx: &mut Context<Self>) {
+        self.reign.cancel();
+        self.reign.note.clear();
+        self.reign.failed = false;
+        self.text_editor.clear_secret();
+        self.focus_reign(cx);
+        self.sync_text_editor();
+        cx.notify();
+    }
+
+    fn login_reign(&mut self, recheck: bool, cx: &mut Context<Self>) {
+        if self.reign.busy() {
             return;
         }
-        let vault = Arc::new(SystemVault(self.vault.clone()));
-        let origin = self.reign.origin.trim();
-        let origin = if origin.is_empty() {
-            DEFAULT_PORTAL
-        } else {
-            origin
+        let request = self.reign.request.take();
+        let valid = match &request {
+            Some(Login::Verify(_)) => !self.reign.pin.trim().is_empty(),
+            Some(Login::Consent(_)) => {
+                !self.reign.username.trim().is_empty() && !self.reign.password.is_empty()
+            }
+            None => !self.reign.origin.trim().is_empty(),
+        };
+        if !valid {
+            self.reign.note = match &request {
+                Some(Login::Verify(_)) => "请填写管理员提供的指纹",
+                Some(Login::Consent(_)) => "请填写账号和密码",
+                None => "请填写 Reign 服务器地址",
+            }
+            .into();
+            self.reign.failed = true;
+            self.reign.request = request;
+            cx.notify();
+            return;
         }
-        .to_string();
-        let (tx, rx) = mpsc::channel();
+        let origin = self.reign.origin.trim().to_owned();
+        let vault = Arc::new(SystemVault(self.vault.clone()));
+        let sync = self.reign.wants_sync;
+        let current = self.reign.login.clone();
+        let username = self.reign.username.trim().to_owned();
+        let pin = std::mem::take(&mut self.reign.pin);
+        let password = std::mem::take(&mut self.reign.password);
+        self.text_editor.clear_secret();
         self.set_focused_target(FocusedTarget::None);
+        self.sync_text_editor();
+        let submitting = matches!(request, Some(Login::Consent(_)));
         self.account_task(
-            if device_code {
-                "正在申请授权码…"
+            if submitting {
+                "正在登录…"
             } else {
-                "等待浏览器授权…"
+                "正在连接 Reign…"
             },
-            true,
+            !submitting,
             async move {
-                let account = Account::login(
-                    "rift-desktop",
-                    &origin,
-                    vault,
-                    device_code,
-                    move |url, code| {
-                        tx.send((url.to_string(), code.map(|c| Zeroizing::new(c.to_owned()))))
-                            .map_err(|_| anyhow::anyhow!("登录已取消"))
-                    },
-                )
-                .await?;
-                Self::account_ready(account).await
+                let next = match request {
+                    Some(Login::Verify(probe)) => probe.verify(&pin).await?,
+                    Some(Login::Consent(authorization)) => {
+                        return Self::account_ready(
+                            authorization.approve(&username, password).await?,
+                        )
+                        .await;
+                    }
+                    None => {
+                        if let Some(user) = current {
+                            Login::enable_sync(user).await?
+                        } else {
+                            Login::start("rift-desktop", &origin, vault, sync, recheck).await?
+                        }
+                    }
+                };
+                Ok(Outcome::Challenge(next))
             },
-            Some(rx),
             cx,
         )
     }
@@ -363,14 +489,6 @@ impl RiftApp {
         let Some(user) = self.reign.login.clone() else {
             return;
         };
-        if matches!(action, Action::Sync(_))
-            && (self.devices.blocks_restart() || self.settings.settings().sync_connections)
-        {
-            self.reign.failed = true;
-            self.reign.note = "请先在远程设备暂停独立 RiftServer 的自动同步，再同步到 Reign".into();
-            cx.notify();
-            return;
-        }
         let source = self.store.clone();
         let name = self.reign.name.clone();
         let code = if matches!(action, Action::Join) {
@@ -409,7 +527,6 @@ impl RiftApp {
                     }
                 })
             },
-            None,
             cx,
         )
     }
@@ -422,8 +539,8 @@ impl RiftApp {
     ) -> bool {
         match event.keystroke.key.as_str() {
             "escape" => {
-                if self.reign.authenticating {
-                    self.reign.cancel();
+                if self.reign.authenticating || self.reign.request.is_some() {
+                    self.cancel_login(cx);
                 } else if self.reign.confirm.take().is_none() && self.reign.review.take().is_none()
                 {
                     self.reign.code.zeroize();
@@ -432,11 +549,29 @@ impl RiftApp {
                 }
             }
             "enter" if !self.reign.busy() => match self.focused_target {
-                FocusedTarget::ReignOrigin => self.login_reign(false, cx),
+                FocusedTarget::ReignOrigin
+                | FocusedTarget::ReignPin
+                | FocusedTarget::ReignPassword => self.login_reign(false, cx),
+                FocusedTarget::ReignUser => {
+                    self.set_focused_target(FocusedTarget::ReignPassword);
+                    self.sync_text_editor();
+                }
                 FocusedTarget::ReignCode => self.run_reign(Action::Join, cx),
                 _ => {}
             },
-            "tab" if self.reign.login.is_some() && self.reign.directory.is_none() => {
+            "tab" if matches!(self.reign.request, Some(Login::Consent(_))) => {
+                self.set_focused_target(if self.focused_target == FocusedTarget::ReignUser {
+                    FocusedTarget::ReignPassword
+                } else {
+                    FocusedTarget::ReignUser
+                });
+                self.sync_text_editor();
+            }
+            "tab"
+                if self.reign.login.as_ref().is_some_and(|a| a.sync_enabled())
+                    && self.reign.request.is_none()
+                    && self.reign.directory.is_none() =>
+            {
                 self.set_focused_target(if self.focused_target == FocusedTarget::ReignName {
                     FocusedTarget::ReignCode
                 } else {

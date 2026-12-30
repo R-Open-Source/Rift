@@ -75,6 +75,12 @@ jobs:
             online="$(cargo tree --locked -e normal,build --prefix none --features online -p "$crate")"
             grep '^reign-client ' <<<"$online"
             grep '^route-sdk ' <<<"$online"
+            if grep -E '^rift-link ' <<<"$deps" || grep -E '^rift-link ' <<<"$online"; then
+              echo "Unexpected standalone terminal sharing client"
+              exit 1
+            fi
+            features="$(cargo tree --locked -e features -p "$crate" --features online)"
+            if grep -F 'reign-client feature "browser-oauth"' <<<"$features"; then exit 1; fi
           done
 
       - name: Run Clippy

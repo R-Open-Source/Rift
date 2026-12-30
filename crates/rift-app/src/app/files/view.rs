@@ -131,9 +131,6 @@ impl RiftApp {
         p: ThemePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if tab.remote().is_some() {
-            return div().into_any_element();
-        }
         let panel = tab.files().filter(|b| b.visible);
         let open = panel.is_some();
         let toggle = icon_button(

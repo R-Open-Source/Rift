@@ -29,9 +29,6 @@ impl LoginKey {
     pub fn reign(slot: &str) -> Self {
         Self(format!("rift-reign-v1-{slot}"))
     }
-    pub fn paired_device() -> Self {
-        Self("rift-server-device-v1".into())
-    }
 
     pub fn for_profile(p: &ConnectionProfile) -> Option<Self> {
         let identity = match &p.config {

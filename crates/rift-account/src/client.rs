@@ -1,13 +1,15 @@
-//! Nothing starts until the user chooses Reign. OAuth authorizes the app,
+//! Nothing starts until the user chooses Reign. Native login authorizes the app,
 //! a device key authorizes the device, and a separate group key opens data.
 #[cfg(test)]
 mod integration;
+mod login;
 mod route;
+pub use login::{Authorization, Login, Verification};
 
 use crate::wire::*;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
-use reign_client::{ReignClient, TokenResponse, Tokens};
+use reign_client::{NativeClient, TokenResponse, Tokens};
 use rift_core::ProfileStore;
 use rift_library::crypto::{open, random_key, seal};
 pub use rift_library::{Prefer, Review, SyncResult};
@@ -19,15 +21,7 @@ use std::{
 use tokio::sync::Mutex;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-pub const DEFAULT_PORTAL: &str = "http://localhost:8780";
-const SCOPES: &[&str] = &[
-    "profile",
-    "offline_access",
-    "rift:connect",
-    "rift:sync",
-    "rift:manage",
-];
-const LOGIN: &str = "login-v1";
+const LOGIN: &str = "login-route-v3";
 const MISMATCH: &str = "账号或服务身份已变化，请退出并核对同步服务";
 const NO_DEVICE: &str = "请先将这台设备加入同步空间";
 
@@ -37,15 +31,6 @@ pub trait Vault: Send + Sync {
     fn write(&self, slot: &str, secret: Option<&str>) -> Result<()>;
 }
 
-#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
-#[serde(deny_unknown_fields)]
-struct Saved {
-    client: String,
-    issuer: String,
-    namespace: String,
-    server: Key,
-    refresh: String,
-}
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 struct Device {
@@ -82,11 +67,12 @@ struct Grant {
 pub struct Account {
     client_id: &'static str,
     issuer: String,
+    subject: String,
     name: String,
     namespace: String,
-    server: Key,
+    server: Option<Key>,
     initialized: std::sync::atomic::AtomicBool,
-    client: ReignClient,
+    client: NativeClient,
     vault: Arc<dyn Vault>,
     // One refresh and one in-flight device action. Never replay a rotated token.
     auth: Mutex<Option<Grant>>,
@@ -131,24 +117,6 @@ impl Invitation {
     }
 }
 
-fn create_client(id: &str, issuer: &str) -> Result<ReignClient> {
-    ensure!(
-        CLIENTS.contains(&id) && issuer.len() <= 512,
-        "不支持的客户端或入口"
-    );
-    ReignClient::new(issuer, id).map_err(|_| anyhow!("请输入有效的本机 Reign 入口或 HTTPS 地址"))
-}
-fn renew_at(tokens: &Tokens) -> Result<Instant> {
-    let expiry = tokens.expires_in().context("缺少 Reign 授权有效期")?;
-    ensure!(
-        expiry > Duration::from_secs(30)
-            && expiry <= Duration::from_secs(900)
-            && tokens.refresh_token().is_some(),
-        "Reign 授权不完整"
-    );
-    Ok(Instant::now() + expiry.saturating_sub(Duration::from_secs(60)))
-}
-
 impl Account {
     pub fn name(&self) -> &str {
         &self.name
@@ -156,187 +124,64 @@ impl Account {
     pub fn issuer(&self) -> &str {
         &self.issuer
     }
+    pub fn address(&self) -> &str {
+        self.client.server().address()
+    }
+    pub fn trusted_fingerprint(&self) -> &str {
+        self.client.server().fingerprint()
+    }
     pub fn fingerprint(&self) -> String {
-        fingerprint(&self.server)
+        self.server.as_ref().map(fingerprint).unwrap_or_default()
     }
     pub fn initialized(&self) -> bool {
         self.initialized.load(std::sync::atomic::Ordering::Relaxed)
     }
+    pub fn sync_enabled(&self) -> bool {
+        self.server.is_some()
+    }
+    fn service_key(&self) -> Result<Key> {
+        self.server.context("请先授权连接库同步")
+    }
     fn slot(&self) -> String {
-        format!("device-{}-{}", self.namespace, self.fingerprint())
-    }
-
-    /// The callback only receives the system-browser URL and, for the optional
-    /// device flow, the user code. No authorization tokens go to the UI.
-    pub async fn login(
-        id: &'static str,
-        origin: &str,
-        vault: Arc<dyn Vault>,
-        device_code: bool,
-        show: impl FnOnce(&str, Option<&str>) -> Result<()>,
-    ) -> Result<Self> {
-        let issuer = origin.trim().trim_end_matches('/');
-        let client = create_client(id, issuer)?;
-        client
-            .route_config()
-            .await
-            .map_err(|_| anyhow!("未连接到 Reign，请检查本机入口或服务地址"))?;
-        let tokens = if device_code {
-            let mut printed = Ok(());
-            let issued = client
-                .device_login(SCOPES, |url, code| printed = show(url, Some(code)))
-                .await?;
-            printed?;
-            issued
-        } else {
-            client.browser_login(SCOPES, |url| show(url, None)).await?
-        };
-        Self::authorized(id, issuer, vault, client, tokens, None).await
-    }
-    pub async fn restore(id: &'static str, vault: Arc<dyn Vault>) -> Result<Option<Self>> {
-        let Some(encoded) = vault.read(LOGIN)? else {
-            return Ok(None);
-        };
-        let saved: Saved =
-            serde_json::from_str(&encoded).map_err(|_| anyhow!("无法恢复授权，请重新登录"))?;
-        ensure!(saved.client == id, MISMATCH);
-        let client = create_client(id, &saved.issuer)?;
-        client
-            .route_config()
-            .await
-            .map_err(|_| anyhow!("本机 Reign 入口不可用，请稍后重新连接"))?;
-        vault.write(LOGIN, None)?;
-        let tokens = client
-            .refresh(&saved.refresh)
-            .await
-            .map_err(|_| anyhow!("授权已过期，请重新登录"))?;
-        Self::authorized(id, &saved.issuer, vault, client, tokens, Some(&saved))
-            .await
-            .map(Some)
-    }
-    async fn authorized(
-        id: &'static str,
-        issuer: &str,
-        vault: Arc<dyn Vault>,
-        client: ReignClient,
-        tokens: Tokens,
-        previous: Option<&Saved>,
-    ) -> Result<Self> {
-        let checked = async {
-            let renew = renew_at(&tokens)?;
-            let connection = route::connect(&client, &tokens).await?;
-            let (name, ns, space) = connection.discover(issuer).await?;
-            if let Some(old) = previous {
-                ensure!(old.namespace == ns && old.server == space.server, MISMATCH);
-            }
-            Self::save_grant(&*vault, &tokens, id, issuer, &ns, space.server)?;
-            Ok::<_, anyhow::Error>((name, ns, space, renew))
-        }
-        .await;
-        let (name, ns, space, renew) = match checked {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = client.revoke(&tokens).await;
-                return Err(e);
-            }
-        };
-        Ok(Self {
-            client_id: id,
-            issuer: issuer.into(),
-            name,
-            namespace: ns,
-            server: space.server,
-            initialized: space.initialized.into(),
-            client,
-            vault,
-            auth: Mutex::new(Some(Grant { tokens, renew })),
-        })
-    }
-    fn save_grant(
-        vault: &dyn Vault,
-        tokens: &Tokens,
-        id: &str,
-        issuer: &str,
-        ns: &str,
-        server: Key,
-    ) -> Result<()> {
-        let record = Saved {
-            client: id.into(),
-            issuer: issuer.into(),
-            namespace: ns.into(),
-            server,
-            refresh: tokens
-                .refresh_token()
-                .context("未授权刷新")?
-                .secret()
-                .to_owned(),
-        };
-        let encoded = Zeroizing::new(serde_json::to_string(&record)?);
-        vault.write(LOGIN, Some(&encoded))
-    }
-    pub async fn logout(&self) -> Result<()> {
-        let mut guard = self.auth.lock().await;
-        let tokens = guard.take();
-        let cleared = self.vault.write(LOGIN, None);
-        let revoked = if let Some(grant) = tokens {
-            self.client
-                .revoke(&grant.tokens)
-                .await
-                .map_err(|_| anyhow!("本机已退出，服务端撤销未确认，请到 Reign 核对"))
-        } else {
-            Ok(())
-        };
-        cleared.and(revoked)
-    }
-    async fn session(
-        &self,
-    ) -> Result<(
-        tokio::sync::MutexGuard<'_, Option<Grant>>,
-        route::Connection,
-    )> {
-        let mut guard = self.auth.lock().await;
-        if guard.as_ref().is_some_and(|v| v.renew <= Instant::now()) {
-            let old = guard.take().context("请先登录")?;
-            self.vault.write(LOGIN, None)?;
-            let token = old
-                .tokens
-                .refresh_token()
-                .context("授权已过期，请重新登录")?;
-            let fresh = self
-                .client
-                .refresh(token.secret())
-                .await
-                .map_err(|_| anyhow!("未能刷新授权，请重新登录"))?;
-            let renew = renew_at(&fresh)?;
-            let conn = route::connect(&self.client, &fresh).await?;
-            let (_, ns, space) = conn.discover(&self.issuer).await?;
-            ensure!(
-                ns == self.namespace && self.server == space.server,
-                MISMATCH
-            );
-            Self::save_grant(
-                &*self.vault,
-                &fresh,
-                self.client_id,
-                &self.issuer,
-                &ns,
-                self.server,
-            )?;
-            *guard = Some(Grant {
-                tokens: fresh,
-                renew,
-            });
-            return Ok((guard, conn));
-        }
-        let conn = route::connect(
-            &self.client,
-            &guard.as_ref().context("请重新登录 Reign")?.tokens,
+        // The namespace already covers issuer, subject and personal space.
+        format!(
+            "device-v3-{}-{}-{}-{}",
+            self.client_id,
+            self.trusted_fingerprint(),
+            self.namespace,
+            self.fingerprint()
         )
-        .await?;
-        Ok((guard, conn))
+    }
+    /// A v2 Reign installation can retain the same issuer, user, space and
+    /// service identity after import. Prove the old membership to that exact
+    /// service and decrypt its directory before binding the key to the new
+    /// trust root. Never read the independent RiftServer pairing credential.
+    async fn adopt_v2_device(&self, conn: &route::Connection) -> Result<()> {
+        if self.device()?.is_some() {
+            return Ok(());
+        }
+        let legacy = format!("device-{}-{}", self.namespace, self.fingerprint());
+        let marker = format!("adopted-{legacy}");
+        if self.vault.read(&marker)?.is_some() {
+            return Ok(());
+        }
+        let Some(raw) = self.vault.read(&legacy)? else {
+            return Ok(());
+        };
+        let mut old: Device =
+            serde_json::from_str(&raw).map_err(|_| anyhow!("无法读取原连接库设备身份"))?;
+        old.pending = true;
+        match self.directory_on(conn, old).await {
+            Ok(_) => self.vault.write(&marker, Some(self.trusted_fingerprint())),
+            Err(e) if device_rejected(&e) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     fn device(&self) -> Result<Option<Device>> {
+        if !self.sync_enabled() {
+            return Ok(None);
+        }
         self.vault
             .read(&self.slot())?
             .map(|v| serde_json::from_str(&v).map_err(|_| anyhow!("无法读取同步设备密钥")))
@@ -370,20 +215,20 @@ impl Account {
         let ticket = if let Some(code) = invite {
             let t = Invitation::decode(code)?;
             ensure!(
-                t.namespace == self.namespace && t.server == self.server,
+                t.namespace == self.namespace && t.server == self.service_key()?,
                 "配对码属于其他账号或空间"
             );
             t
         } else {
             Invitation {
                 namespace: self.namespace.clone(),
-                server: self.server,
+                server: self.service_key()?,
                 temporary: Identity::generate()?,
                 wrap: None,
             }
         };
         if let Some(existing) = self.device()? {
-            // A timeout or a revoked OAuth grant cannot prove a lost device.
+            // A timeout or a revoked Reign grant cannot prove a lost device.
             // Preserve an enrolled owner even if the service has been reset.
             ensure!(!existing.owner || existing.pending, "本机已经是主设备");
             match conn.bind(self, &existing.identity).await {
@@ -394,7 +239,7 @@ impl Account {
                             .transport("space.describe", serde_json::json!({}))
                             .await?;
                         ensure!(
-                            first && status.server == self.server && !status.initialized,
+                            first && status.server == self.service_key()? && !status.initialized,
                             MISMATCH
                         );
                     }
@@ -407,7 +252,7 @@ impl Account {
                 .transport(
                     "bootstrap.create",
                     BootstrapRequest {
-                        server: self.server,
+                        server: self.service_key()?,
                         temporary: ticket.temporary.public,
                     },
                 )
@@ -493,7 +338,7 @@ impl Account {
         let mut link = conn.bind(self, &device.identity).await?;
         let ticket = Invitation {
             namespace: self.namespace.clone(),
-            server: self.server,
+            server: self.service_key()?,
             temporary: Identity::generate()?,
             wrap: Some(random_key()?),
         };

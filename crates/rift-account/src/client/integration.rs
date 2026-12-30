@@ -24,18 +24,117 @@ impl Vault for Memory {
     }
 }
 
-async fn login(id: &'static str, vault: Arc<Memory>, person: &str, code: bool) -> Result<Account> {
-    let origin = std::env::var("RIFT_TEST_REIGN")?;
+fn password(user: &str) -> Result<Zeroizing<String>> {
     let path = PathBuf::from(std::env::var("RIFT_TEST_DATA")?);
-    Account::login(id, &origin, vault, code, |url, user_code| {
-        fs::write(
-            path.join("new"),
-            serde_json::to_vec(&(person, url, user_code))?,
-        )?;
-        fs::rename(path.join("new"), path.join("request"))?;
-        Ok(())
-    })
-    .await
+    Ok(Zeroizing::new(fs::read_to_string(
+        path.join(format!("{user}.secret")),
+    )?))
+}
+
+async fn request(id: &'static str, vault: Arc<Memory>, sync: bool) -> Result<Authorization> {
+    let origin = std::env::var("RIFT_TEST_REIGN")?;
+    let pin = std::env::var("RIFT_TEST_PIN")?;
+    let consent = match Login::start(id, &origin, vault, sync, false).await? {
+        Login::Verify(candidate) => {
+            ensure!(candidate.fingerprint() == pin);
+            candidate.verify(&pin).await?
+        }
+        existing => existing,
+    };
+    let Login::Consent(auth) = consent else {
+        bail!("missing native consent")
+    };
+    ensure!(auth.address() == origin && !auth.app_name().is_empty());
+    let scopes: Vec<_> = auth.permissions().map(|(scope, _)| scope).collect();
+    ensure!(
+        scopes.contains(&"profile")
+            && scopes.contains(&"offline_access")
+            && scopes.len() == if sync { 5 } else { 2 }
+    );
+    Ok(*auth)
+}
+async fn login(id: &'static str, vault: Arc<Memory>, person: &str) -> Result<Account> {
+    request(id, vault, true)
+        .await?
+        .approve(person, password(person)?)
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "uses tools/test_reign.py with the admin Portal stopped"]
+async fn native_without_portal() -> Result<()> {
+    let vault = Arc::new(Memory::default());
+    let origin = std::env::var("RIFT_TEST_REIGN")?;
+    let id = CLIENTS[0];
+    for invalid in [
+        "http://localhost:8780",
+        "route://user@host:8788",
+        "route://host/path",
+        "route://host?q",
+        "route://host#f",
+    ] {
+        ensure!(
+            Login::start(id, invalid, vault.clone(), false, false)
+                .await
+                .is_err()
+        );
+    }
+    let Login::Verify(candidate) = Login::start(id, &origin, vault.clone(), false, false).await?
+    else {
+        bail!("pin required")
+    };
+    ensure!(candidate.verify(&"0".repeat(64)).await.is_err());
+    ensure!(vault.0.lock().unwrap().is_empty());
+    let auth = request(id, vault.clone(), false).await?;
+    ensure!(
+        NativeClient::new(
+            serde_json::from_str(&vault.read("trust-route-v3")?.unwrap())?,
+            id
+        )?
+        .begin(&["profile", "rift:terminal"])
+        .await
+        .is_err()
+    );
+    Login::Consent(Box::new(auth)).cancel().await;
+    ensure!(vault.read(LOGIN)?.is_none());
+    let who = Arc::new(
+        request(id, vault.clone(), false)
+            .await?
+            .approve("admin", password("admin")?)
+            .await?,
+    );
+    ensure!(!who.sync_enabled() && !who.paired()? && who.directory().await.is_err());
+    ensure!(Account::restore(CLIENTS[2], vault.clone()).await.is_err());
+    let Login::Consent(consent) = Login::enable_sync(who.clone()).await? else {
+        bail!("sync consent required")
+    };
+    ensure!(consent.permissions().count() == 5);
+    let a = consent.approve("admin", password("admin")?).await?;
+    ensure!(a.sync_enabled() && !a.paired()?);
+    let auth = a.auth.lock().await;
+    let stored = vault.read(LOGIN)?.unwrap();
+    let grant = auth.as_ref().unwrap();
+    let live = a.client.connect(&grant.tokens).await?;
+    drop(auth);
+    a.auth.lock().await.as_mut().unwrap().renew = Instant::now();
+    let open = || async { a.session().await.map(drop) };
+    let (first, second) = tokio::join!(open(), open());
+    first?;
+    second?;
+    ensure!(*stored != *vault.read(LOGIN)?.unwrap());
+    a.client
+        .reauthenticate(&live, &a.auth.lock().await.as_ref().unwrap().tokens)
+        .await?;
+    live.close();
+    drop(a);
+    let restored = Account::restore(id, vault.clone())
+        .await?
+        .context("no restored grant")?;
+    ensure!(restored.sync_enabled() && restored.issuer() != origin);
+    restored.logout().await?;
+    ensure!(vault.read(LOGIN)?.is_none());
+    ensure!(restored.directory().await.is_err());
+    Ok(())
 }
 
 async fn apply(app: &Account, store: &mut ProfileStore) -> Result<u64> {
@@ -84,7 +183,7 @@ async fn cross_device() -> Result<()> {
     let root = PathBuf::from(std::env::var("RIFT_TEST_DATA")?);
     let cache = Arc::new(Memory::default());
     let empty = ProfileStore::new_in_memory();
-    let a = login(CLIENTS[0], cache.clone(), "admin", false).await?;
+    let a = login(CLIENTS[0], cache.clone(), "admin").await?;
     ensure!(!a.paired()? && !a.initialized() && a.sync(&empty, None).await.is_err());
     let initial = a.pair("owner-desk", None).await?;
     ensure!(a.initialized() && a.pair("again", None).await.is_err());
@@ -96,7 +195,7 @@ async fn cross_device() -> Result<()> {
     local.create_group("dev-group")?;
     ensure!(apply(&a, &mut local).await? == 1);
     let code = a.invite().await?;
-    let other = login(CLIENTS[2], Arc::default(), "member", false).await?;
+    let other = login(CLIENTS[2], Arc::default(), "member").await?;
     ensure!(other.fingerprint() != a.fingerprint());
     ensure!(other.pair("wrong-user", Some(&code)).await.is_err());
     other.pair("separate", None).await?;
@@ -106,7 +205,7 @@ async fn cross_device() -> Result<()> {
     p.name = "not the same machine".into();
     separate.add(p)?;
     ensure!(apply(&other, &mut separate).await? == 1);
-    let b = login(CLIENTS[1], Arc::default(), "admin", true).await?;
+    let b = login(CLIENTS[1], Arc::default(), "admin").await?;
     ensure!(b.initialized() && b.pair("unauthorised", None).await.is_err());
     let devices = b.pair("guest-phone", Some(&code)).await?;
     ensure!(devices.devices.len() == 2 && devices.revision == 1);
@@ -117,7 +216,7 @@ async fn cross_device() -> Result<()> {
         .unwrap()
         .id;
     ensure!(b.invite().await.is_err());
-    let c = login(CLIENTS[2], Arc::default(), "admin", false).await?;
+    let c = login(CLIENTS[2], Arc::default(), "admin").await?;
     ensure!(c.pair("replay", Some(&code)).await.is_err());
     let mut peer = ProfileStore::new_in_memory();
     ensure!(apply(&b, &mut peer).await? == 1 && peer.profiles().len() == 420);
@@ -144,8 +243,15 @@ async fn cross_device() -> Result<()> {
     };
     local = library;
     ensure!(local.get("ssh-2").is_none() && local.get("ssh-1").unwrap().notes == "only-on-source");
+    // Simulate a v2 keychain with an unchanged Reign service identity.
+    let previous_slot = format!("device-{}-{}", a.namespace, a.fingerprint());
+    let scoped = a.slot();
+    let member = cache.read(&scoped)?.unwrap();
+    cache.write(&previous_slot, Some(&member))?;
+    cache.write(&scoped, None)?;
     drop(a);
     let a = Account::restore(CLIENTS[0], cache.clone()).await?.unwrap();
+    ensure!(a.paired()? && cache.read(&previous_slot)?.is_some() && cache.read(&scoped)?.is_some());
     ensure!(a.directory().await?.revision == 2);
     ensure!(a.remove(guest).await?.devices.len() == 1 && b.sync(&peer, None).await.is_err());
     let err = b
@@ -178,7 +284,7 @@ async fn cross_device() -> Result<()> {
         "restoring the backup must revoke authorization"
     );
     drop(a);
-    let a = login(CLIENTS[0], cache.clone(), "admin", false).await?;
+    let a = login(CLIENTS[0], cache.clone(), "admin").await?;
     ensure!(a.directory().await?.revision == 2 && apply(&a, &mut local).await? == 2);
     ensure!(
         a.sync(&later, None).await.is_err(),
@@ -194,7 +300,7 @@ async fn cross_device() -> Result<()> {
         "old grant survived explicit revocation"
     );
     drop(a);
-    let a = login(CLIENTS[0], cache.clone(), "admin", false).await?;
+    let a = login(CLIENTS[0], cache.clone(), "admin").await?;
     ensure!(a.directory().await?.revision == 2 && apply(&a, &mut local).await? == 2);
     a.logout().await?;
     ensure!(cache.read(LOGIN)?.is_none() && Account::restore(CLIENTS[0], cache).await?.is_none());

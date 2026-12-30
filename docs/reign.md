@@ -1,75 +1,81 @@
 # Rift 与 Reign
 
-**两个版本都能直接连接 SSH。** 只有 Online 带有「账号与同步」。登录、加入设备、同步连接库是三个单独的动作。关闭登录页、授权失败或 Reign 暂时不可用时，本地工作区仍可使用。
+从 Rift 0.3.0 开始，Online 使用 [Reign 统一接入规范 v3](https://github.com/R-Open-Source/Reign/blob/v0.5.0-pre.1/docs/integration.md) 和 [Route 原生登录](https://github.com/R-Open-Source/Reign/blob/v0.5.0-pre.1/docs/native-login.md)。桌面、Android 和 iOS 共用同一套登录与同步逻辑。
 
-## 选择版本
+## 两个版本都可以免登录使用
 
 | 功能 | Offline | Online |
 | --- | --- | --- |
-| 桌面本机终端、SSH、SFTP、SMB、S3、转发 | 支持 | 支持 |
-| Android 和 iOS 上的独立 SSH | 支持 | 支持 |
+| 桌面本机终端、SSH、跳板机、SFTP、SMB、S3、端口转发 | 支持 | 支持 |
+| Android 和 iOS 直连 SSH | 支持 | 支持 |
 | 桌面手动检查 GitHub 更新 | 支持 | 支持 |
-| 启动时恢复已启用的账号、自动检查更新 | 关闭 | 支持 |
-| Reign 登录及个人空间连接库 | 未编入 | 自选，默认未登录 |
-| 桌面独立 RiftServer 共享终端 | 手动连接 | 可恢复已配对设备 |
+| 启动时自动检查更新 | 关闭 | 可选 |
+| Reign 登录和个人空间 | 未编入 | 可选 |
+| 连接库同步 | 未编入 | 默认关闭，单独授权后手动合并 |
 
-Offline 的含义是没有 Reign SDK、账号入口和后台更新检查。用户主动发起的网络连接仍然可用。两版保持相同的应用标识和本机配置位置，覆盖安装会切换版本。若需撤销之前授予 Online 的权限，请先退出账号，或在 Reign 撤销。
+桌面 Offline 的连接中心只有「连接」和「登录凭据」。Online 增加「账号与同步」。远程协助交给 [Remote](https://github.com/R-Open-Source/Remote)。两版 Rift 都不连接独立的 RiftServer、不共享终端，也不接受旧版 `rift1.` 码。原来的本地连接、登录凭据和历史配对信息保留在本机。更新应用不会关闭你另行部署的旧服务器。
 
-## 自建服务
+## 登录
 
-1. 按 [Reign 部署说明](https://github.com/R-Open-Source/Reign/blob/v0.4.0-pre.1/docs/deployment.md) 部署 Reign **v0.4.0-pre.1** 或兼容版本。已部署的实例可直接使用服务中心。
-2. 从受信任的源核对 [Rift 发布公钥](../server/reign/publisher.pub)。在部署端的 `REIGN_PUBLISHERS` 里追加这一行公钥，多把公钥用英文逗号分隔。保留其他软件的公钥。配置变更按 Reign 部署说明重新载入。部署端只需要公钥。
-3. 在 [Rift 预发布页](https://github.com/R-Open-Source/Rift/releases) 下载与 **Reign 服务器** CPU 匹配的 `rift-版本-linux-amd64.reign` 或 `rift-版本-linux-arm64.reign`。管理员在服务中心导入，核对服务 `rift`、权限、版本和三项客户端登记，批准后等待「运行中」。服务使用宿主管理的 SQLite 和内部 Route，部署端不需要额外容器、数据库地址或端口。
-4. 按 Reign 文档为每台需要登录的设备准备它自己的入口。默认使用 `http://localhost:8780`。也可以在 Rift 登录页设置受信任的 HTTPS 入口，只填写源地址。回环地址指当前设备。Rift 不内置 Reign Portal，也不会读取或传递 Portal 的设备配置。没有本机入口时，手机要使用可访问、提供 OAuth 和 Route 发现信息的 HTTPS 入口。
+1. 桌面打开「连接中心 → 账号与同步」。手机点主机页的账号图标。填写自己的 Reign 地址，如 `route://192.168.1.50:8788`、`route://home.example` 或 `route://[fd00::50]:8788`。省略端口时使用 8788。地址中不填密码、用户、路径或查询参数。
+2. 首次连接仅探测公开证书。在可信渠道向管理员索取 64 位 SHA-256 指纹并填写。核对失败立即停止，核对前不显示密码输入框。已核对的服务器信任信息保存在系统保护的存储中。更换证书根时，点击「重新核对指纹」，重新通过独立渠道确认。
+3. 核对应用名和授权项，在 Rift 中输入账号、密码，点击「登录并授权」。可以取消或暂不登录。客户端不需要本机 Portal、浏览器或回调端口。密码只用于当前登录，不写入连接配置。保持登录所需的刷新凭据由系统凭据库保护。
+4. 默认仅登录账号。需要同步时选择「同时授权连接库同步」，或者登录后点击「授权同步」并以同一账号确认。只登录时不会申请 Rift 业务权限。
+5. 首台设备设置名称，选择「设为首台设备」。其他设备登录同一账号并授权同步后，在主设备复制一次性连接库配对码，通过安全渠道交给新设备。该码以 `rift2.` 开头，有效期 10 分钟。新邀请会替换旧邀请。每个个人空间最多 24 台设备。
 
-如果使用签名发布目录，将 `catalog.rgi` 和两份原名服务包放在同一 HTTPS 目录，将 `REIGN_CATALOG_URL` 配为目录文件的完整 URL。Reign 禁止跟随跳转，GitHub Release 的跳转下载地址适合手动导入。目录有效期为签发后 90 天，过期后仍可手动导入已签名的服务包。
+## 同步范围
 
-## 登录与同步
+- 桌面点击「立即同步」并确认首次合并。同步远程连接、用户名、分组和标签。出现冲突或删除时先核对，再选择本机或云端。已打开的编辑表单不会被后台同步覆盖。
+- 手机点「取回连接」只读取云端。点击「合并连接」需要确认，仅追加直连 SSH 的名称、主机、端口和用户名。已有连接和凭据保留，跳板机连接不会被降级为直连，手机删除也不会向桌面传播。
+- 本地终端、命令、备注、私钥路径、密码、S3 访问密钥、令牌和终端输入输出都不会进入同步连接库。数据在设备上用独立组密钥加密。配对、登录和终端控制权限相互独立。
+- 退出登录保留本机连接和同步设备身份。离线退出时会提示服务端撤销是否得到确认。主设备移除其他设备后，对方不能继续读写云端，已经下载的副本仍由对方持有。请保管好主设备和同步密钥，账号密码不能恢复遗失的设备密钥。
 
-- 桌面打开「连接中心 → 账号与同步」，在浏览器授权，或用设备码登录。手机点主机页的账号图标，核对设备码。桌面浏览器使用 PKCE 和临时回环回调。Rift 不收集 Reign 密码。
-- 每个个人空间的首台设备选择「设为首台设备」。其他设备登录同一账号，核对服务指纹，在主设备复制配对码并安全传递。配对码限一次、有效期 10 分钟。新邀请会替换旧邀请。每个空间最多 24 台设备。
-- 桌面点「立即同步」并确认第一次合并。同步远程连接、登录用户名、分组和标签。本地终端、命令、备注、私钥路径、密码、S3 访问密钥、令牌和终端输入输出均留在本机。发生冲突或连接删除时，先核对后选择本机或云端。更改中的编辑表单不会被后台结果覆盖。
-- 手机上「取回连接」只读云端。「合并连接」需确认，手机只追加直连 SSH 名称、主机、端口和用户名。按目标去重，已有主机及凭据保留。手机不会把桌面跳板连接改成直连，亦不会向桌面传播手机上的删除。
-- 退出登录后保留本机连接和设备身份，便于同一账号重新登录。主设备可以移除其他设备。撤销后对方不能再从服务读取或写入，已经下载的本地副本仍由对方持有。请保管主设备和同步密钥，账号密码不能恢复遗失的设备密钥。
-- 独立 [RiftServer](rift-server.md) 继续使用自己的 `rift1.` 配对码和中继。Reign 的 `rift2.` 码只用于连接库。切换前先暂停独立服务器的自动同步。两个服务的云端数据不会自动互导。切换账号或服务后请在合并前确认本机连接适合上传给新空间。
+## 管理员部署
 
-## 接入边界
+按 [Reign 部署手册](https://github.com/R-Open-Source/Reign/blob/v0.5.0-pre.1/docs/deployment.md) 准备 Reign v0.5.0-pre.1 和 PostgreSQL 17 或 18。Rift 只用受管数据库，无需对象存储。服务器证书、数据库地址、管理权限都由 Reign 持有。Rift 不需要独立容器、业务端口或额外的数据库配置。
 
-[R Open Source 统一接入规范 v2](https://github.com/R-Open-Source/Reign/blob/v0.4.0-pre.1/docs/integration.md) 对应 [服务声明](../server/reign/service.toml) 和 [客户端声明](../server/reign/clients.toml)。Reign 验证账号、授权、空间和路由。Rift 校验设备密钥、角色、邀请、密文版本和写入条件。服务没有终端输入、输出或远程控制权限。
+1. 从可信来源核对 [Rift 发布公钥](../server/reign/publisher.pub)。在 Reign 的 `REIGN_PUBLISHERS` 中追加该公钥，保留其他软件的发布者。多把公钥用英文逗号分隔。
+2. 在 [Rift 预发布页](https://github.com/R-Open-Source/Rift/releases) 下载与 **Reign 进程** CPU 匹配的 Linux amd64 或 arm64 签名服务包，在管理后台的服务中心导入。若使用签名目录，把 `catalog.rgi` 和两个原名服务包放在同一 HTTPS 目录，按 Reign 文档配置目录地址。GitHub Release 带重定向的下载链接适合手动导入。
+3. 为客户端开放 Route 入口。首次核验需要 TCP 可达。登录终端所在局域网的示例地址是 `192.168.1.50:8788`。在管理员的可信终端运行下列命令，分发实际地址和指纹。
 
-| 权限 | 操作 |
-| --- | --- |
-| `profile`、`offline_access` | 显示登录身份，按需刷新本机授权 |
-| `rift:connect` | 服务发现、设备认证、加入或退出、目录刷新 |
-| `rift:manage` | 首台设备登记、邀请和撤销，邀请与撤销另查主设备身份 |
-| `rift:sync` | 读取连接库，按基础版本和幂等键提交更新 |
+```sh
+docker compose exec -T reign /reign route-info --address 192.168.1.50:8788
+```
 
-两个 Linux 服务程序为静态链接。SDK 初始化受管数据库，事务内完成版本迁移，启动失败由 Reign 保留可用版本。管理员可暂停连接库写入，仍可读取或撤销设备。业务审计按请求关联配对、移除、邀请和写入结果，不包含连接正文。若提交后未取得审计确认，客户端会提示刷新核对结果。
+### 从 Reign v0.4 升级
 
-同步库在客户端用独立组密钥和 AES-256-GCM 加密，绑定账号空间、服务身份和版本。设备名同样密封。服务只保存密文、设备公钥、服务端身份、版本与回执。设备使用 Noise IK 验证配对身份及服务，绑定本次 Route 会话。传输层仍可见路由、调用时机和长度。恢复旧备份后服务会撤销旧授权，客户端拒绝使用低于已确认版本的库自动覆盖本机。
+**请先备份，并在独立副本验证恢复。** 旧 SQLite 服务包不能直接装到 Reign v3，旧浏览器授权也不会传给新地址。
 
-## 验证与签发
+1. 按 [Reign 的 SQLite 离线迁移步骤](https://github.com/R-Open-Source/Reign/blob/v0.5.0-pre.1/docs/recovery.md#从-sqlite-离线迁移) 把旧实例导出并导入空的 PostgreSQL 实例。保留原 issuer、服务 ID、账号身份、空间、信任根和发布者。
+2. 在新实例安装更高版本的 Rift v3 服务包。宿主在候选库提供旧表行。Rift 从 `data_version = 1` 导入到 2，在同一事务里恢复空间身份、加密文档、设备、邀请和幂等回执。遇到不支持的格式、未知表、缺失关联或剩余行会终止切换。
+3. 在原设备重新核对服务器并登录，明确授权同步。只有个人空间和同步服务身份与旧记录一致，且设备仍被授权并能解密设备目录时，才会沿用原 Reign 设备身份。旧记录保留。独立 RiftServer 的数据不在此迁移范围内。
+4. 先检查设备列表、版本和本地连接，再手动合并。恢复备份会撤销已有授权。客户端会阻止低版本连接库自动覆盖本机。
 
-在装有 Rust 和 Python 3 的开发机上，令 `REIGN_SOURCE` 指向对应标签的干净源码。测试只在临时回环实例使用一次性测试发布者，结束后销毁。
+## 维护者验证
+
+[服务清单](../server/reign/service.toml) 和 [客户端清单](../server/reign/clients.toml) 保留产品 ID、三个客户端 ID 和原发布者。登录仅请求 `profile` 和 `offline_access`。同步授权增加 `rift:connect`、`rift:sync`、`rift:manage`。主设备操作还要验证设备身份。服务使用宿主提供的个人空间和请求上下文，不接受客户端指定的授权范围或数据库位置。刷新令牌只使用一次。写入结果未知时先重新核对状态。
+
+开发机需 Rust、Python、PostgreSQL 服务端和客户端工具。在普通用户环境下运行，令 `REIGN_SOURCE` 指向相同标签的 SDK 源码。下面的脚本使用独立的临时 PostgreSQL 实例、临时账号和测试发布者。管理后台用于安装和切换服务，原生登录测试会停掉管理 Portal。
 
 ```sh
 export REIGN_SOURCE=../Reign
+export PATH="$(pg_config --bindir):$PATH"
 cargo build --locked --manifest-path "$REIGN_SOURCE/Cargo.toml" -p reign -p reign-portal -p reign-package --bins
 "$REIGN_SOURCE/target/debug/reign-pack" check --dir server/reign
 cargo build --locked -p rift-reign-server
+python3 -B tools/test_reign_db.py
 python3 -B tools/test_reign.py
 RIFT_TEST_TCP=1 python3 -B tools/test_reign.py
 RIFT_TEST_DESKTOP=1 python3 -B tools/test_reign.py
 RIFT_TEST_MOBILE=1 python3 -B tools/test_reign.py
 ```
 
-[服务构建任务](../.github/workflows/reign.yml) 在原生 Linux amd64 和 arm64 上校验程序、安装、回滚、升级失败、读写控制、备份恢复、多设备和权限撤销。CI 仅提供未签名的服务程序。发布者核对同一提交和构建摘要后，在保管密钥的 Mac 使用已安装的 [RiftReignSigner](../server/reign/examples/publish.rs)。私钥使用独立的本机钥匙串项目，禁止提交、复制到其他设备或写入 GitHub Secrets。签名工具的 `public` 命令只打印公钥，日常发布不要执行初始化。
+[服务构建任务](../.github/workflows/reign.yml) 验证两种 Linux 架构、数据迁移、权限、更新回退、备份恢复和客户端同步。CI 只提供未签名服务程序。发行时用支持清单 v3 的本机 [RiftReignSigner](../server/reign/examples/publish.rs) 签名，先核对其 `public` 输出。沿用已有钥匙串项目，禁止重新初始化或向 CI 提供私钥。
 
 ```sh
 signer="$HOME/Library/Application Support/Rift/Signing/Reign/RiftReignSigner"
 "$signer" public
-# 输入目录含 linux-amd64/ 和 linux-arm64/，每个子目录里各一份 rift-reign-server
 "$signer" publish server/reign "$builds" "$output"
 ```
 
-在线客户端及受管服务使用官方 Route Runtime v1.0.0-pre.2。分发时同时提供 [链接许可](../ROUTE-EXCEPTION)、[对应 SDK 与二进制版本](route/UPSTREAM)、[运行库许可](route/BINARY-LICENSE) 和 [第三方声明](route/THIRD-PARTY-NOTICES)。
+在线客户端及受管服务使用官方 Route Runtime v1.0.0-pre.2。分发时附带 [链接许可](../ROUTE-EXCEPTION)、[SDK 版本](route/UPSTREAM)、[运行库许可](route/BINARY-LICENSE) 和 [第三方声明](route/THIRD-PARTY-NOTICES)。

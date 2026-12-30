@@ -1,5 +1,4 @@
 mod async_ops;
-mod cloud;
 mod connection_order;
 use connection_order::ConnectionName;
 #[cfg(unix)]
@@ -76,9 +75,10 @@ pub enum FocusedTarget {
     #[default]
     None,
     ConnectionSearch,
-    DeviceName,
-    PairCode,
     ReignOrigin,
+    ReignPin,
+    ReignUser,
+    ReignPassword,
     ReignName,
     ReignCode,
     GroupQuery,
@@ -139,7 +139,6 @@ pub struct RiftApp {
     ui: Workspace,
     panes: panes::Panes,
     pointer: pointer::Pointer,
-    devices: cloud::Devices,
     #[cfg(feature = "online")]
     reign: reign::Panel,
     #[cfg(unix)]
@@ -221,7 +220,6 @@ impl RiftApp {
 
         let mut app = Self {
             ui: Workspace::default(),
-            devices: Default::default(),
             #[cfg(feature = "online")]
             reign: Default::default(),
             #[cfg(unix)]
@@ -302,9 +300,6 @@ impl RiftApp {
         #[cfg(feature = "online")]
         if app.settings.settings().reign_authorized {
             app.restore_reign(cx);
-        }
-        if cfg!(feature = "online") && !app.settings.settings().device_paused {
-            app.restore_device(cx);
         }
         app.ui.unified_titlebar = cfg!(target_os = "macos");
         app.set_windows_caption(cfg!(windows));
@@ -923,12 +918,6 @@ impl RiftApp {
         };
         let mut removed = self.tabs.remove(idx);
         let neighbor = self.panes.closed(removed.id);
-        if let TabKind::LocalTerminal { session, .. } = &mut removed.kind {
-            session.unpublish();
-            if let Some(remote) = session.remote() {
-                let _ = remote.close();
-            }
-        }
         self.file_ui.close_tab_transfers(&mut removed);
         self.file_ui.forget(removed.id);
         let picker = if let TabKind::NewSession { previous } = removed.kind {
@@ -994,7 +983,7 @@ impl RiftApp {
             return;
         }
         let next = match self.active_tab().map(|t| &t.kind) {
-            None if self.showing_devices() || self.showing_reign() => FocusedTarget::None,
+            None if self.showing_reign() => FocusedTarget::None,
             None => FocusedTarget::ConnectionSearch,
             Some(TabKind::NewSession { .. }) => FocusedTarget::SessionSearch,
             Some(TabKind::LocalTerminal { .. }) => FocusedTarget::TerminalViewport,
@@ -1194,10 +1183,11 @@ impl RiftApp {
                 FocusedTarget::ConnectionSearch
                     | FocusedTarget::FilePath(_)
                     | FocusedTarget::SessionSearch
-                    | FocusedTarget::DeviceName
-                    | FocusedTarget::PairCode
                     | FocusedTarget::ReignName
                     | FocusedTarget::ReignOrigin
+                    | FocusedTarget::ReignPin
+                    | FocusedTarget::ReignUser
+                    | FocusedTarget::ReignPassword
                     | FocusedTarget::ReignCode
                     | FocusedTarget::FontSearch
                     | FocusedTarget::HostPickerSearch
@@ -1415,18 +1405,25 @@ impl RiftApp {
             FocusedTarget::ConnectionSearch if self.showing_credentials() => {
                 Some(&mut self.management.credential_query)
             }
-            FocusedTarget::DeviceName => Some(&mut self.devices.name),
-            FocusedTarget::PairCode => Some(&mut self.devices.code),
             #[cfg(feature = "online")]
             FocusedTarget::ReignOrigin => Some(&mut self.reign.origin),
+            #[cfg(feature = "online")]
+            FocusedTarget::ReignPin => Some(&mut self.reign.pin),
+            #[cfg(feature = "online")]
+            FocusedTarget::ReignUser => Some(&mut self.reign.username),
+            #[cfg(feature = "online")]
+            FocusedTarget::ReignPassword => Some(&mut self.reign.password),
             #[cfg(feature = "online")]
             FocusedTarget::ReignName => Some(&mut self.reign.name),
             #[cfg(feature = "online")]
             FocusedTarget::ReignCode => Some(&mut self.reign.code),
             #[cfg(not(feature = "online"))]
-            FocusedTarget::ReignOrigin | FocusedTarget::ReignName | FocusedTarget::ReignCode => {
-                None
-            }
+            FocusedTarget::ReignOrigin
+            | FocusedTarget::ReignName
+            | FocusedTarget::ReignCode
+            | FocusedTarget::ReignPin
+            | FocusedTarget::ReignUser
+            | FocusedTarget::ReignPassword => None,
             FocusedTarget::ConnectionSearch => Some(&mut self.search_query),
             FocusedTarget::GroupQuery => Some(&mut self.ui.groups.input),
             FocusedTarget::FontSearch => Some(&mut self.fonts.query),
@@ -1691,10 +1688,7 @@ impl RiftApp {
         let snapshot = std::rc::Rc::new(session.snapshot());
         let active = self.active_tab().is_some_and(|t| t.id == tab.id);
         let state = self.view_for_terminal(tab.id);
-        let tracking = snapshot.mouse_tracking
-            && snapshot.scrollback_offset == 0
-            && snapshot.alive
-            && session.remote().is_none_or(|s| s.status().writable);
+        let tracking = snapshot.mouse_tracking && snapshot.scrollback_offset == 0 && snapshot.alive;
         let focused = active
             && self.focused_target == FocusedTarget::TerminalViewport
             && !self.show_new_profile_modal;
@@ -1729,7 +1723,6 @@ impl RiftApp {
             self.settings.settings().embedded_font_size,
             self.settings.settings().terminal_cursor_style,
             focused,
-            session.remote().is_some(),
             if focused {
                 self.terminal_preedit().to_string()
             } else {
@@ -2735,6 +2728,10 @@ impl Focusable for RiftApp {
 
 impl Render for RiftApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(feature = "online")]
+        if !self.showing_reign() {
+            self.reign.leave_page();
+        }
         self.render_workspace(window, cx)
     }
 }

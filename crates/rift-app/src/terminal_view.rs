@@ -770,7 +770,6 @@ pub(crate) fn terminal_canvas(
     font_size: f32,
     cursor_style: TerminalCursorStyle,
     focused: bool,
-    fit_remote: bool,
     preedit: String,
     surface: Surface,
     state: Rc<RefCell<TerminalViewState>>,
@@ -781,27 +780,15 @@ pub(crate) fn terminal_canvas(
     canvas(
         move |bounds, window, cx| {
             let font = font(family);
-            let mut font_size = px(font_size.clamp(8.0, 36.0));
-            let (mut cell_width, mut line_height) =
-                cell_metrics(window.text_system(), &font, font_size);
-            if fit_remote {
-                // Preserve the host's grid even when the viewer is narrower.
-                let w = (f32::from(bounds.size.width) / f32::from(snapshot.cols)).max(1.);
-                let h = (f32::from(bounds.size.height) / f32::from(snapshot.rows)).max(1.);
-                let scale = (w / cell_width).min(h / line_height).min(1.);
-                font_size = px((f32::from(font_size) * scale).max(1.));
-                cell_width = (cell_width * scale).max(1.);
-                line_height = (line_height * scale).max(1.);
-            }
+            let font_size = px(font_size.clamp(8.0, 36.0));
+            let (cell_width, line_height) = cell_metrics(window.text_system(), &font, font_size);
             let target_size = grid_size(
                 f32::from(bounds.size.width),
                 f32::from(bounds.size.height),
                 cell_width,
                 line_height,
             );
-            if !fit_remote
-                && (target_size.cols != snapshot.cols || target_size.rows != snapshot.rows)
-            {
+            if target_size.cols != snapshot.cols || target_size.rows != snapshot.rows {
                 cx.defer(move |cx| resize(target_size, cx));
             }
             {

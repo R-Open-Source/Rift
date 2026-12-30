@@ -27,11 +27,11 @@ fn failure(code: route::Code) -> anyhow::Error {
 pub(super) fn forbidden(error: &anyhow::Error) -> bool {
     error.downcast_ref::<route::Code>() == Some(&route::Code::Forbidden)
 }
-pub(super) async fn connect(client: &ReignClient, tokens: &Tokens) -> Result<Connection> {
+pub(super) async fn connect(client: &NativeClient, tokens: &Tokens) -> Result<Connection> {
     let c = tokio::time::timeout(Duration::from_secs(35), client.connect(tokens))
         .await
         .map_err(|_| anyhow!("连接 Reign 超时"))?
-        .map_err(|_| anyhow!("连接 Reign 失败，请检查本机入口与授权"))?;
+        .map_err(|_| anyhow!("连接 Reign 失败，请核对地址、指纹与授权"))?;
     Ok(Connection(c))
 }
 
@@ -50,12 +50,16 @@ impl Connection {
         serde_json::from_slice(&data).map_err(|_| anyhow!("Reign 返回的账号信息无效"))
     }
 
-    pub(super) async fn discover(&self, issuer: &str) -> Result<(String, String, Space)> {
-        let profile: reign_client::Profile = self.core("identity.get", json!({})).await?;
-        ensure!(
-            profile.issuer == issuer && !profile.sub.is_empty(),
-            "Reign 账号来源与登录入口不一致"
-        );
+    pub(super) async fn profile(&self) -> Result<reign_client::Profile> {
+        let p: reign_client::Profile = self.core("identity.get", json!({})).await?;
+        ensure!(!p.issuer.is_empty() && !p.sub.is_empty(), MISMATCH);
+        Ok(p)
+    }
+
+    pub(super) async fn discover(
+        &self,
+        profile: &reign_client::Profile,
+    ) -> Result<(String, Space)> {
         let services: Value = self.core("services.list", json!({})).await?;
         ensure!(
             services["services"]
@@ -77,16 +81,10 @@ impl Connection {
             .and_then(|s| s[0]["space_id"].as_str())
             .filter(|id| !id.is_empty())
             .ok_or_else(|| anyhow!("未找到唯一的 Rift 个人空间"))?;
-        let name = if profile.display_name.is_empty() {
-            profile.username
-        } else {
-            profile.display_name
-        };
-        let name = name.chars().filter(|c| !c.is_control()).take(64).collect();
-        let ns = namespace(issuer, &profile.sub, space);
+        let ns = namespace(&profile.issuer, &profile.sub, space);
         let server: Space = self.transport("space.describe", json!({})).await?;
         ensure!(server.server != [0; 32], "同步服务身份无效");
-        Ok((name, ns, server))
+        Ok((ns, server))
     }
 
     pub(super) async fn transport<T: DeserializeOwned>(
@@ -123,7 +121,7 @@ impl Connection {
 
     async fn handshake(&self, account: &Account, id: &Identity) -> Result<Channel> {
         let prologue = prologue(&account.namespace, account.client_id, self.0.session_id());
-        let mut noise = id.initiator(&account.server, &prologue)?;
+        let mut noise = id.initiator(&account.service_key()?, &prologue)?;
         let mut stream = self
             .0
             .open_ciphertext(

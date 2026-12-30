@@ -1,7 +1,242 @@
 use super::*;
-use crate::app::cloud::view::{col, info, key, panel, row, symbol, title};
+use gpui::{FontWeight, StatefulInteractiveElement};
+
+fn key(id: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
+    let id = id.into();
+    div().id(id.clone()).debug_selector(move || id.to_string())
+}
+fn row() -> gpui::Div {
+    div().flex().items_center().gap(px(10.)).min_w(px(0.))
+}
+fn col() -> gpui::Div {
+    div().flex().flex_col().min_w(px(0.))
+}
+fn panel(p: ThemePalette) -> gpui::Div {
+    col()
+        .w_full()
+        .flex_shrink_0()
+        .px(px(15.))
+        .py(px(13.))
+        .gap(px(11.))
+        .bg(p.bg_surface.opacity(0.82))
+        .border_1()
+        .border_color(p.border.opacity(0.72))
+        .rounded(px(12.))
+}
+fn title(text: impl Into<SharedString>, p: ThemePalette) -> gpui::Div {
+    div()
+        .min_w(px(0.))
+        .truncate()
+        .text_size(px(13.))
+        .text_color(p.text_primary)
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(text.into())
+}
+fn info(text: impl Into<SharedString>, p: ThemePalette) -> gpui::Div {
+    div()
+        .min_w(px(0.))
+        .text_size(px(12.))
+        .line_height(px(18.))
+        .text_color(p.text_secondary)
+        .child(text.into())
+}
+fn symbol(icon: Icon, p: ThemePalette) -> gpui::Div {
+    div()
+        .flex_shrink_0()
+        .size(px(34.))
+        .rounded(px(10.))
+        .bg(p.accent_soft.opacity(0.67))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(icon.draw(18., p.accent))
+}
 
 impl RiftApp {
+    fn reign_login_view(
+        &self,
+        p: ThemePalette,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let state = &self.reign;
+        let mut pane = panel(p).p(px(if compact { 16. } else { 22. })).gap(px(14.));
+        let heading = match &state.request {
+            Some(Login::Verify(_)) => "核对服务器指纹",
+            Some(Login::Consent(_)) => "登录并授权",
+            None => "Reign 账号",
+        };
+        pane = pane.child(
+            row()
+                .child(symbol(Icon::Cloud, p))
+                .child(title(heading, p).text_size(px(16.))),
+        );
+        if state.busy() {
+            return pane;
+        }
+        let mut buttons = row().w_full().flex_wrap().justify_end();
+        let (id, action) = match &state.request {
+            None => {
+                pane = pane
+                    .child(self.render_col_input_box(
+                        "reign-origin",
+                        FocusedTarget::ReignOrigin,
+                        &state.origin,
+                        "route://主机:8788",
+                        p,
+                        cx,
+                    ))
+                    .child(
+                        key("reign-sync-opt-in")
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .text_color(p.text_secondary)
+                            .child(
+                                div()
+                                    .size(px(15.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(if state.wants_sync {
+                                        p.accent
+                                    } else {
+                                        p.text_muted
+                                    })
+                                    .when(state.wants_sync, |s| {
+                                        s.bg(p.accent).child(Icon::Check.draw(12., p.bg_window))
+                                    }),
+                            )
+                            .child("同时授权连接库同步")
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.reign.wants_sync = !app.reign.wants_sync;
+                                cx.notify();
+                            })),
+                    );
+                if !state.origin.trim().is_empty() {
+                    buttons = buttons.child(
+                        key("reign-recheck")
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .text_color(p.text_muted)
+                            .hover(move |s| s.text_color(p.text_primary))
+                            .child("重新核对指纹")
+                            .on_click(cx.listener(|app, _, _, cx| app.login_reign(true, cx))),
+                    );
+                }
+                buttons = buttons.child(div().flex_1()).child(action_button(
+                    "reign-skip",
+                    "暂不登录",
+                    false,
+                    p,
+                    cx.listener(|app, _, window, cx| app.show_library(window, cx)),
+                ));
+                ("reign-login", "继续")
+            }
+            Some(Login::Verify(candidate)) => {
+                let fp = candidate.fingerprint();
+                let mut lines = col()
+                    .p(px(11.))
+                    .rounded(px(7.))
+                    .bg(p.bg_window)
+                    .gap(px(5.))
+                    .child(info("SHA-256", p).text_size(px(11.)));
+                for segment in fp.as_bytes().chunks(32) {
+                    lines = lines.child(
+                        div()
+                            .font_family("JetBrains Mono")
+                            .text_size(px(12.))
+                            .text_color(p.text_primary)
+                            .child(String::from_utf8_lossy(segment).into_owned()),
+                    );
+                }
+                pane = pane
+                    .child(title(state.origin.trim().to_owned(), p))
+                    .child(lines)
+                    .child(info(
+                        "向管理员索取指纹，或在服务器上运行 reign route-info。",
+                        p,
+                    ))
+                    .child(self.render_col_input_box(
+                        "reign-pin",
+                        FocusedTarget::ReignPin,
+                        &state.pin,
+                        "粘贴独立获取的 64 位指纹",
+                        p,
+                        cx,
+                    ));
+                ("reign-verify", "核对并继续")
+            }
+            Some(Login::Consent(auth)) => {
+                pane = pane.child(
+                    col()
+                        .gap(px(4.))
+                        .child(title(auth.app_name().to_owned(), p))
+                        .child(info(auth.address().to_owned(), p).truncate()),
+                );
+                let mut scopes = col().gap(px(5.)).id("reign-permissions");
+                for (scope, label) in auth.permissions() {
+                    let label = label
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(160)
+                        .collect::<String>();
+                    scopes = scopes.child(
+                        row()
+                            .child(Icon::Check.draw(13., p.accent))
+                            .child(info(label, p).flex_1())
+                            .when(!compact, |s| {
+                                s.child(
+                                    info(scope.to_owned(), p)
+                                        .text_size(px(11.))
+                                        .text_color(p.text_muted),
+                                )
+                            }),
+                    );
+                }
+                pane = pane
+                    .child(scopes)
+                    .child(self.render_col_input_box(
+                        "reign-user",
+                        FocusedTarget::ReignUser,
+                        &state.username,
+                        "账号",
+                        p,
+                        cx,
+                    ))
+                    .child(self.render_col_input_box(
+                        "reign-password",
+                        FocusedTarget::ReignPassword,
+                        &state.password,
+                        "密码",
+                        p,
+                        cx,
+                    ));
+                ("reign-approve", "登录并授权")
+            }
+        };
+        if state.request.is_some() {
+            buttons = buttons.child(action_button(
+                "reign-cancel",
+                "取消",
+                false,
+                p,
+                cx.listener(|app, _, _, cx| app.cancel_login(cx)),
+            ));
+        }
+        pane.child(buttons.child(action_button(
+            id,
+            action,
+            true,
+            p,
+            cx.listener(|app, _, _, cx| app.login_reign(false, cx)),
+        )))
+    }
+
     pub(in crate::app) fn render_reign(
         &self,
         width: f32,
@@ -11,14 +246,18 @@ impl RiftApp {
         let compact = width < 590.;
         let state = &self.reign;
         let mut body = col().w_full().max_w(px(636.)).gap(px(14.)).flex_shrink_0();
-        if let Some(user) = &state.login {
+        if state.request.is_some() || state.login.is_none() {
+            body = body
+                .max_w(px(512.))
+                .child(self.reign_login_view(p, compact, cx));
+        } else if let Some(user) = &state.login {
             let fp = user.fingerprint();
             let mut header = row().flex_wrap().child(symbol(Icon::Identity, p)).child(
                 col()
                     .flex_1()
                     .gap(px(2.))
                     .child(title(user.name().to_string(), p).text_size(px(16.)))
-                    .child(info(user.issuer().to_string(), p).truncate()),
+                    .child(info(user.address().to_string(), p).truncate()),
             );
             if !state.busy() {
                 header = header.child(action_button(
@@ -30,7 +269,30 @@ impl RiftApp {
                 ));
             }
             body = body.child(header);
-            if let Some(directory) = &state.directory {
+            if !user.sync_enabled() {
+                body = body.child(
+                    panel(p).child(
+                        row()
+                            .flex_wrap()
+                            .child(
+                                col()
+                                    .flex_1()
+                                    .gap(px(5.))
+                                    .child(title("连接库同步", p))
+                                    .child(info("未开启，连接仅保存在本机", p)),
+                            )
+                            .when(!state.busy(), |s| {
+                                s.child(action_button(
+                                    "reign-enable-sync",
+                                    "授权同步",
+                                    true,
+                                    p,
+                                    cx.listener(|app, _, _, cx| app.login_reign(false, cx)),
+                                ))
+                            }),
+                    ),
+                );
+            } else if let Some(directory) = &state.directory {
                 let owner = directory.devices.iter().any(|d| d.this_device && d.owner);
                 let mut sync =
                     panel(p).child(
@@ -229,17 +491,17 @@ impl RiftApp {
                 }
                 body = body.child(list);
             } else if !state.busy() {
-                let mut form = panel(p)
-                    .child(title("启用连接库同步", p))
-                    .child(info("账号已登录。配对仅用于同步连接，不会共享终端。", p))
-                    .child(self.render_col_input_box(
-                        "reign-name",
-                        FocusedTarget::ReignName,
-                        &state.name,
-                        "设备名称",
-                        p,
-                        cx,
-                    ));
+                let mut form =
+                    panel(p)
+                        .child(title("加入加密连接库", p))
+                        .child(self.render_col_input_box(
+                            "reign-name",
+                            FocusedTarget::ReignName,
+                            &state.name,
+                            "设备名称",
+                            p,
+                            cx,
+                        ));
                 if user.initialized() {
                     form = form
                         .child(info("在主设备的「账号与同步」中复制配对码", p))
@@ -281,78 +543,13 @@ impl RiftApp {
                 }
                 body = body.child(form);
             }
-            body = body.child(
-                info(format!("服务指纹   {}", fp), p)
-                    .text_size(px(11.))
-                    .truncate(),
-            );
-        } else {
-            let mut pane = panel(p)
-                .p(px(if compact { 16. } else { 24. }))
-                .gap(px(15.))
-                .child(
-                    row()
-                        .child(symbol(Icon::Cloud, p))
-                        .child(title("Reign 账号", p).text_size(px(17.))),
-                )
-                .child(info(
-                    "登录后可在自己的设备间同步连接库。使用终端和文件传输无需登录。",
-                    p,
-                ));
-            if !state.busy() {
-                pane = pane.child(
-                    row()
-                        .flex_wrap()
-                        .child(action_button(
-                            "reign-login",
-                            "浏览器登录",
-                            true,
-                            p,
-                            cx.listener(|app, _, _, cx| app.login_reign(false, cx)),
-                        ))
-                        .child(action_button(
-                            "reign-device-login",
-                            "使用设备码",
-                            false,
-                            p,
-                            cx.listener(|app, _, _, cx| app.login_reign(true, cx)),
-                        ))
-                        .child(icon_button(
-                            "reign-endpoint",
-                            Icon::Settings,
-                            "设置 Reign 入口",
-                            p,
-                            cx.listener(|app, _, w, cx| {
-                                let edit = !app.reign.origin_edit;
-                                app.reign.origin_edit = edit;
-                                app.set_focused_target(if edit {
-                                    FocusedTarget::ReignOrigin
-                                } else {
-                                    FocusedTarget::None
-                                });
-                                w.focus(&app.focus_handle, cx);
-                                app.sync_text_editor();
-                                if edit {
-                                    app.text_editor.select_all();
-                                }
-                                cx.notify()
-                            }),
-                        )),
+            if !fp.is_empty() {
+                body = body.child(
+                    info(format!("连接库指纹   {fp}"), p)
+                        .text_size(px(11.))
+                        .truncate(),
                 );
-                if state.origin_edit {
-                    pane = pane.child(col().gap(px(6.)).child(info("Reign 入口", p)).child(
-                        self.render_col_input_box(
-                            "reign-origin",
-                            FocusedTarget::ReignOrigin,
-                            &state.origin,
-                            DEFAULT_PORTAL,
-                            p,
-                            cx,
-                        ),
-                    ));
-                }
             }
-            body = body.child(pane);
         }
         if !state.note.is_empty() || state.authenticating {
             let mut progress = row().flex_wrap().child(
@@ -367,19 +564,12 @@ impl RiftApp {
                     false,
                     p,
                     cx.listener(|app, _, _, cx| {
-                        app.reign.cancel();
+                        app.cancel_login(cx);
                         cx.notify()
                     }),
                 ));
             }
             body = body.child(progress);
-        }
-        if let Some(user_code) = &state.user_code {
-            body = body.child(
-                title(user_code.to_string(), p)
-                    .text_size(px(24.))
-                    .text_color(p.accent),
-            );
         }
         key("reign-page")
             .flex()
@@ -391,11 +581,13 @@ impl RiftApp {
             .items_center()
             .pl(px(if compact { 14. } else { 26. }))
             .pr(px(if compact { 14. } else { 56. }))
-            .pt(px(if compact || state.login.is_some() {
-                20.
-            } else {
-                56.
-            }))
+            .pt(px(
+                if compact || state.login.is_some() || state.request.is_some() {
+                    20.
+                } else {
+                    56.
+                },
+            ))
             .pb(px(36.))
             .child(body)
             .into_any_element()

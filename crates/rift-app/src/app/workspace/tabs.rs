@@ -174,7 +174,6 @@ impl RiftApp {
             Action::Close => self.close_tab_async(index, cx),
             // A shared terminal is a view of a peer's process. It cannot be
             // forked here, and must never silently turn into a local shell.
-            Action::Duplicate if session.remote().is_some() => {}
             Action::Duplicate => {
                 if ssh.is_none()
                     && session.is_alive()

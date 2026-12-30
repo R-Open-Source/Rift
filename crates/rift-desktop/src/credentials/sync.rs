@@ -276,7 +276,7 @@ impl CapturedCredentials {
             });
             let binding = incoming.identity_keys.get(&id);
             if self.include_keys && (old.is_none() || self.data.identity_keys.get(&id) != binding) {
-                record.key_path = binding.map(&resolve).transpose()?;
+                record.key_path = binding.map(resolve).transpose()?;
             } else if let Some(old) = old {
                 record.key_path.clone_from(&old.key_path);
             }

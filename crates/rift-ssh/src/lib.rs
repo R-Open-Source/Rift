@@ -6,7 +6,7 @@ pub use identity::{certificate_companion, check_user_certificate};
 mod forward;
 mod host;
 mod terminal;
-pub use auth::{Challenge, Interaction, SecretKind};
+pub use auth::{Challenge, Interaction, LoginChoice, LoginMethods, SecretKind};
 pub use host::KnownHosts;
 pub use terminal::Terminal;
 
@@ -43,6 +43,15 @@ pub enum Error {
     Protocol(#[from] russh::Error),
 }
 pub type Result<T> = std::result::Result<T, Error>;
+/// Inspect the envelope with the login codec, without trying passphrases.
+pub fn requires_passphrase(raw: &str) -> Result<bool> {
+    match auth::unprotected_key(raw) {
+        Ok(_) => Ok(false),
+        Err(russh::keys::Error::KeyIsEncrypted) => Ok(true),
+        Err(_) => Err(Error::Key),
+    }
+}
+
 /// Parse an unencrypted private key using the exact native login codec.
 pub fn public_key_from_identity(raw: &str) -> Result<String> {
     auth::unprotected_key(raw)

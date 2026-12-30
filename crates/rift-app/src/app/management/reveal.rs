@@ -79,10 +79,20 @@ fn read_fields(
 
 impl RiftApp {
     pub(in crate::app) fn hide_credential(&mut self) -> bool {
-        self.management.revealed.take().is_some()
+        let preview = self.management.key_preview.take().is_some();
+        self.management.revealed.take().is_some() || preview
     }
 
     pub(super) fn sync_credential_visibility(&mut self) {
+        if let Some(preview) = &self.management.key_preview
+            && (!self.showing_credentials()
+                || self.show_new_profile_modal
+                || self.ui.menu_open()
+                || self.management.remove_identity.is_some()
+                || preview.query != self.management.credential_query)
+        {
+            self.management.key_preview = None;
+        }
         let Some(r) = &self.management.revealed else {
             return;
         };
@@ -110,6 +120,7 @@ impl RiftApp {
         kind: ProtocolKind,
         cx: &mut Context<Self>,
     ) {
+        self.management.key_preview = None;
         let previous = self.management.revealed.take();
         cx.notify();
         let personal = profile.is_some();
@@ -357,6 +368,69 @@ mod tests {
             assert!(!app.status_message().contains(*expected));
             assert!(!app.management.credential_query.contains(*expected));
         }
+    }
+
+    #[gpui::test]
+    fn ssh_cards_show_details_without_filtering_and_hide_private_material(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let path = rift_desktop::generate_key(temp.path(), "demo", "").unwrap();
+        let public = rift_desktop::read_public_key(&path).unwrap();
+        let (view, cx) = cx.add_window_view(|w, cx| {
+            let mut app = fixture(cx);
+            app.settings.settings_mut().ssh_keys.insert(path.clone());
+            w.focus(&app.focus_handle, cx);
+            app
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_resize(size(px(1180.), px(735.)));
+        cx.run_until_parked();
+        click(cx, "library-credentials");
+        cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("keep".into())));
+        click(cx, "identity-key-0");
+        for control in [
+            "identity-use-id",
+            "ssh-key-details",
+            "ssh-key-fingerprint",
+            "ssh-key-public",
+            "ssh-key-eye",
+        ] {
+            assert!(cx.debug_bounds(control).is_some(), "{control}");
+        }
+        assert!(cx.debug_bounds("ssh-key-private").is_none());
+        click(cx, "ssh-key-eye");
+        assert!(cx.debug_bounds("ssh-key-private").is_some());
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap()),
+            "keep"
+        );
+        cx.executor().advance_clock(Duration::from_secs(16));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("ssh-key-private").is_none());
+        click(cx, "ssh-key-eye");
+        assert!(cx.debug_bounds("ssh-key-private").is_some());
+        cx.update(|window, _| assert!(window.is_window_active()));
+        cx.deactivate_window();
+        cx.update(|window, _| assert!(!window.is_window_active()));
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |app, _| app.management.key_preview.is_none()));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("ssh-key-details").is_none());
+        click(cx, "copy-key-0");
+        assert!(cx.debug_bounds("ssh-key-details").is_none());
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap()),
+            public
+        );
+        click(cx, "identity-key-0");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("ssh-key-details").is_none());
+        assert!(cx.debug_bounds("keychain-keys").is_some());
+        view.read_with(cx, |app, _| {
+            assert!(app.management.key_preview.is_none());
+            assert!(!app.status_message().contains("PRIVATE KEY"));
+        });
     }
 
     #[gpui::test]

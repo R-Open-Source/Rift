@@ -91,7 +91,6 @@ fn card(width: f32, p: ThemePalette) -> gpui::Div {
 impl RiftApp {
     pub fn open_keychain(&mut self, cx: &mut Context<Self>) {
         self.enter_library(true);
-        self.management.key_filter = None;
         self.management
             .credential_scroll
             .set_offset(Default::default());
@@ -101,9 +100,7 @@ impl RiftApp {
         cx.notify();
     }
     pub(in crate::app) fn cancel_credential_action(&mut self) -> bool {
-        self.hide_credential()
-            || self.management.remove_identity.take().is_some()
-            || self.management.key_filter.take().is_some()
+        self.hide_credential() || self.management.remove_identity.take().is_some()
     }
 
     pub(in crate::app) fn profile_saved(&mut self, profile: &ConnectionProfile) {
@@ -183,16 +180,7 @@ impl RiftApp {
         let mut keys = self.known_keys();
         let query = self.management.credential_query.trim().to_lowercase();
         let matches = |text: &str| text.to_lowercase().contains(&query);
-        let selected = self
-            .management
-            .key_filter
-            .as_ref()
-            .filter(|path| keys.contains_key(*path));
         let mut identities: Vec<_> = self.settings.settings().login_identities.iter().collect();
-        if let Some(path) = selected {
-            let matches = |p: &std::path::Path| self.local_key_path(p) == *path;
-            identities.retain(|r| r.key_path.as_deref().is_some_and(matches));
-        }
         // Search only visible metadata. No secret values are read to populate or filter the list.
         if !query.is_empty() {
             keys.retain(|path, kind| matches(&path.to_string_lossy()) || matches(kind));
@@ -222,8 +210,6 @@ impl RiftApp {
             list = list.child(div().text_size(px(12.)).text_color(p.text_muted).child(
                 if !query.is_empty() {
                     "没有匹配的通用凭据"
-                } else if selected.is_some() {
-                    "此密钥未关联通用凭据"
                 } else {
                     "新建一套凭据，可在多个连接中选用。"
                 },
@@ -387,20 +373,29 @@ impl RiftApp {
             ));
         } else {
             let mut cards = grid();
+            let count = keys.len();
+            let mut preview = None;
             for (index, (path, kind)) in keys.into_iter().enumerate() {
                 let name = path
                     .file_name()
                     .unwrap_or_default()
                     .to_string_lossy()
                     .into_owned();
-                let on = selected == Some(&path);
+                let on = self
+                    .management
+                    .key_preview
+                    .as_ref()
+                    .is_some_and(|d| d.path == path);
+                if on {
+                    preview = self.management.key_preview.as_ref();
+                }
                 let choice = path.clone();
                 let use_key = path.clone();
                 let copied = self.management.copied_key.as_ref() == Some(&path);
                 let public_path = path.clone();
                 let local_path = path.clone();
                 let mut row = card(item_width, p)
-                    .when(on, |s| s.bg(p.accent_soft))
+                    .when(on, |s| s.border_color(p.border_focus))
                     .child(
                         div()
                             .id(SharedString::from(format!("identity-key-{index}")))
@@ -410,15 +405,13 @@ impl RiftApp {
                             .min_w(px(0.))
                             .items_center()
                             .gap(px(10.))
-                            .button_motion()
-                            .tooltip(hint(format!("{}  ·  筛选关联凭据", path.display()), p))
+                            .subtle_button()
+                            .h_full()
+                            .tooltip(hint(if on { "收起详情" } else { "查看密钥" }, p))
                             .child(tile(Icon::Key, p))
                             .child(caption(name, kind, p))
-                            .when(on, |s| s.child(Icon::Check.draw(15., p.accent)))
                             .on_click(cx.listener(move |app, _, _, cx| {
-                                app.hide_credential();
-                                app.management.key_filter = (!on).then(|| choice.clone());
-                                cx.notify();
+                                app.toggle_key_preview(choice.clone(), cx);
                             })),
                     )
                     .child(
@@ -471,7 +464,7 @@ impl RiftApp {
                                 Ok(()) => {
                                     app.settings = next;
                                     app.management.local_keys.remove(&path);
-                                    app.management.key_filter = None;
+                                    app.hide_credential();
                                     app.refresh_local_keys(cx);
                                 }
                                 Err(e) => app.management.credential_error = Some(e.to_string()),
@@ -481,6 +474,11 @@ impl RiftApp {
                     ));
                 }
                 cards = cards.child(row);
+                if (index + 1 == count || (index + 1).is_multiple_of(cols as usize))
+                    && let Some(active) = preview.take()
+                {
+                    cards = cards.child(self.render_key_preview(active, p, cx));
+                }
             }
             list = list.child(cards);
         }

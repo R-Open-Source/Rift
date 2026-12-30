@@ -152,7 +152,8 @@ impl Names {
 }
 
 // GNU/BSD ls, including ACL markers, human-readable sizes, localized month
-// names and ISO dates. Do not make arbitrary shell text or links draggable.
+// names and ISO dates. Chinese ls can join month and day or pad a single
+// digit with a space. Older entries show a year instead of a clock.
 fn long_entry(line: &str) -> Option<(Range<usize>, FileKind, Option<u64>)> {
     static LIST: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
@@ -162,6 +163,8 @@ fn long_entry(line: &str) -> Option<(Range<usize>, FileKind, Option<u64>)> {
         (?P<size>[0-9]+(?:[.,][0-9]+)?[a-zA-Z]*)\s+
         (?:
             [0-9]{4}-[0-9]{2}-[0-9]{2}\s+[0-9]{1,2}:[0-9]{2}(?::[0-9]{2}(?:\.[0-9]+)?\s+[+-][0-9]{4})?
+          | [0-9]{4}年\s*[0-9]{1,2}月\s*[0-9]{1,2}日
+          | [0-9]{1,2}月\s*[0-9]{1,2}日\s+(?:[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?|[0-9]{4}年?)
           | \S+\s+\S+\s+(?:[0-9]{1,2}:[0-9]{2}|[0-9]{4})
         )\s+(?P<name>.+)$"
     ).expect("valid ls format")
@@ -450,6 +453,76 @@ mod detection_tests {
                 format!("{}/{}", dir.trim_end_matches('/'), item.name)
             })
             .collect()
+    }
+
+    #[test]
+    fn ssh_chinese_long_ls_keeps_directories_and_full_names_without_sftp_hints() {
+        let screen = snapshot(concat!(
+            "➜ ll /srv/work\n总计 101M\n",
+            "drwxrwxr-x+ 1 dev staff    92  8月 3日 20:33 \x1b[1;34mbackups\x1b[0m\n",
+            "drwxrwxr-x+ 1 dev staff     0  7月21日 15:57 \x1b[1;34mDesktop\x1b[0m\n",
+            "drwxrwxr-x+ 1 dev staff   336 12月28日 10:55 Documents\n",
+            "drwxrwxr-x+ 1 dev staff   14K 12月22日 14:01 Downloads/\n",
+            "drwxr-xr-x+ 1 dev staff  8.8K 2026年 6月 1日 '发布 包'/\n",
+            "drwxr-xr-x+ 1 dev staff     0 2025年11月10日 \x1b[36mgo-build-cache\x1b[0m\n",
+            "-rw-rw-r--+ 1 dev staff    68 10月23日 14:21 clash_url\n",
+            "-rw-rw-r--+ 1 dev staff    80 12月 1日 12:30 无扩展名 文件\n",
+            "-rwxr-xr-x+ 1 dev staff  101M 2026年 6月 1日 程序 x86_64.sh*\n",
+            "lrwxrwxrwx  1 dev staff     1 12月28日 10:55 linked -> /tmp\n",
+            "➜ ",
+        ));
+        let hits = detect(&screen, &Names::default());
+        let expected = [
+            "backups",
+            "Desktop",
+            "Documents",
+            "Downloads",
+            "发布 包",
+            "go-build-cache",
+            "clash_url",
+            "无扩展名 文件",
+            "程序 x86_64.sh",
+        ];
+        assert_eq!(
+            hits.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+            expected
+        );
+        for (i, item) in hits.iter().enumerate() {
+            assert_eq!(displayed(&screen, item), expected[i]);
+            assert_eq!(item.spans[0].0, i + 2);
+            assert_eq!(
+                item.kind,
+                Some(if i < 6 {
+                    FileKind::Directory
+                } else {
+                    FileKind::File
+                })
+            );
+            assert_eq!(item.source_directory(None).as_deref(), Some("/srv/work"));
+        }
+        assert!(hits[2].matches(FileKind::Directory, 4096));
+        assert!(hits[6].matches(FileKind::File, 68));
+        assert!(!hits[6].matches(FileKind::File, 69));
+    }
+
+    #[test]
+    fn chinese_long_listing_survives_missing_prompt_dates_and_a_numeric_filename() {
+        let lines = concat!(
+            "drwxr-xr-x  1 root root 1.1K 12月24日 11:25 2026 目录\n",
+            "drwxr-xr-x  1 root root   64  2月 9日  2025 历史目录\n",
+            "drwxr-xr-x  1 root root   64 2026年 7月21日 归档\n",
+            "drwxr-xr-x  1 root root   64  8月 3日 09:05 项目\n",
+        );
+        let scr = snapshot(lines);
+        let hits = detect(&scr, &Names::default());
+        assert_eq!(
+            hits.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+            ["2026 目录", "历史目录", "归档", "项目"]
+        );
+        for h in &hits {
+            assert!(h.is_directory());
+            assert_eq!(displayed(&scr, h), h.name);
+        }
     }
 
     #[test]

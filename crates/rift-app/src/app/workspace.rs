@@ -1061,10 +1061,13 @@ impl RiftApp {
     ) -> gpui::Stateful<gpui::Div> {
         let id = self.tabs[idx].id;
         let active = self.active_tab == Some(idx);
+        let animated = self.motion_enabled(cx);
         div()
             .id(SharedString::from(format!("tab-close-{id}")))
             .debug_selector(move || format!("tab-close-{id}"))
-            .button_motion()
+            .subtle_button()
+            // The tab owns drag/reorder only when the press starts on its body.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .size(px(20.))
             .flex_shrink_0()
             .flex()
@@ -1072,7 +1075,10 @@ impl RiftApp {
             .justify_center()
             .rounded(px(5.))
             .opacity(if active { 0.85 } else { 0.55 })
-            .hover(move |s| s.opacity(1.).bg(p.bg_elevated))
+            .hover(move |s| {
+                let s = s.opacity(1.);
+                if animated { s } else { s.bg(p.bg_elevated) }
+            })
             .on_click(cx.listener(move |app, _, _, cx| {
                 cx.stop_propagation();
                 if let Some(i) = app.tabs.iter().position(|t| t.id == id) {
@@ -1197,7 +1203,9 @@ impl RiftApp {
                 div()
                     .id(SharedString::from(format!("tab-select-{id}")))
                     .debug_selector(move || format!("tab-select-{id}"))
-                    .button_motion()
+                    // The navigation underlay already animates tab selection.
+                    // A second press effect here also lights up behind the ×.
+                    .cursor_pointer()
                     .when(!horizontal, |s| s.flex_shrink_0())
                     .flex()
                     .items_center()

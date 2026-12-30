@@ -975,6 +975,187 @@ fn file_only_ssh_failure_keeps_the_chooser_and_never_opens_a_terminal(cx: &mut T
 #[cfg(unix)]
 #[gpui::test]
 #[ignore = "requires loopback SSH server"]
+fn choose_a_key_or_password_for_the_current_ssh_challenge(cx: &mut TestAppContext) {
+    use gpui::Focusable;
+    use rift_core::{ConnectionConfig, ConnectionProfile, SettingsStore, SshConfig};
+    let svc = fixtures::start(false);
+    let mut settings = SettingsStore::new_in_memory();
+    let key = rift_desktop::generate_key(&svc.base, "identity-protected", "local pass").unwrap();
+    settings
+        .settings_mut()
+        .ssh_keys
+        .extend([svc.base.join("identity"), key.clone()]);
+    let mut store = ProfileStore::new_in_memory();
+    let config = |index: usize| SshConfig {
+        host: "127.0.0.1".into(),
+        port: svc.ports[index],
+        username: "fixture".into(),
+        ..Default::default()
+    };
+    store
+        .add(ConnectionProfile::new(
+            "protected",
+            "test",
+            ConnectionConfig::Ssh(config(2)),
+        ))
+        .unwrap();
+    store
+        .add(ConnectionProfile::new(
+            "only",
+            "key-only",
+            ConnectionConfig::Ssh(config(1)),
+        ))
+        .unwrap();
+    fs::write(svc.base.join("b.key-only"), "").unwrap();
+    let library = svc.base.join("profiles.toml");
+    store.save_to_path(&library).unwrap();
+    let store = ProfileStore::load_from_path(&library).unwrap();
+    let (view, cx) = cx.add_window_view(|w, cx| {
+        let mut app = RiftApp::with_dependencies(
+            store,
+            settings,
+            std::sync::Arc::new(rift_desktop::SystemTerminalLauncher),
+            cx,
+        );
+        app.set_ssh_options(rift_desktop::SshOptions {
+            isolated_hosts: Some(svc.base.join("pretrusted")),
+        });
+        w.focus(&app.focus_handle(cx), cx);
+        app
+    });
+    cx.simulate_resize(size(px(1060.), px(660.)));
+    cx.run_until_parked();
+    // File-only SSH: switching away from password must clear what was typed.
+    click(cx, "show-transfers");
+    click(cx, "files-connect-0");
+    cx.simulate_input(&format!("ssh://fixture@127.0.0.1:{}", svc.ports[0]));
+    click(cx, "file-action-confirm");
+    wait_for_control(&view, cx, "ssh-use-key");
+    assert!(cx.debug_bounds("file-auth-secret").is_some());
+    cx.simulate_input("must not be reused");
+    click(cx, "ssh-use-key");
+    wait_for_control(&view, cx, "ssh-login-key-0");
+    assert!(cx.debug_bounds("file-auth-secret").is_none());
+    assert!(cx.debug_bounds("remember-credentials").is_none());
+    click(cx, "ssh-use-password");
+    click(cx, "file-action-confirm");
+    assert!(cx.debug_bounds("ssh-use-key").is_some());
+    click(cx, "ssh-use-key");
+    click(cx, "ssh-login-key-0");
+    assert!(cx.debug_bounds("file-auth-secret").is_none());
+    click(cx, "file-action-confirm");
+    wait_for_control(&view, cx, "file-0-src");
+    assert!(!svc.base.join("a.shells").exists());
+    // An encrypted key requires its own passphrase. Wrong input never
+    // becomes a password and cannot silently select another key.
+    view.update(cx, |app, cx| app.open_saved_profile_async("protected", cx));
+    wait_for_control(&view, cx, "ssh-use-key");
+    click(cx, "ssh-use-key");
+    click(cx, "ssh-login-key-1");
+    wait_for_control(&view, cx, "file-auth-secret");
+    click(cx, "ssh-remember-key");
+    cx.simulate_input(&svc.password);
+    click(cx, "file-action-confirm");
+    wait_for_control(&view, cx, "ssh-login-key-1");
+    assert_eq!(
+        ProfileStore::load_from_path(&library)
+            .unwrap()
+            .get("protected")
+            .unwrap()
+            .config,
+        ConnectionConfig::Ssh(config(2))
+    );
+    assert!(!svc.base.join("c.logins").exists());
+    click(cx, "ssh-login-key-1");
+    wait_for_control(&view, cx, "file-auth-secret");
+    click(cx, "ssh-remember-key");
+    cx.simulate_input("local pass");
+    cx.simulate_keystrokes("enter");
+    let ready = |cx: &mut VisualTestContext, name: &str, count: usize| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(50));
+            cx.run_until_parked();
+            if view.read_with(cx, |app, _| {
+                app.active_tab().unwrap().ssh_session().is_some()
+            }) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "SSH login stalled: {name}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(
+            fs::read_to_string(svc.base.join(format!("{name}.logins"))).unwrap(),
+            "login\n".repeat(count)
+        );
+    };
+    ready(cx, "c", 1);
+    let refreshed = ProfileStore::load_from_path(&library).unwrap();
+    let ConnectionConfig::Ssh(saved) = &refreshed.get("protected").unwrap().config else {
+        unreachable!()
+    };
+    assert!(matches!(&saved.auth,rift_core::SshAuth::PrivateKey{key_path,..} if key_path==&key));
+    let content = fs::read_to_string(&library).unwrap();
+    assert!(!content.contains("local pass") && !content.contains(&svc.password));
+    // Reauthenticate using the selected file and the in-memory test vault.
+    click(cx, "tab-close-2");
+    view.update(cx, |app, cx| app.open_saved_profile_async("protected", cx));
+    ready(cx, "c", 2);
+    assert!(cx.debug_bounds("file-auth-secret").is_none());
+    view.update(cx, |app, cx| app.open_saved_profile_async("only", cx));
+    wait_for_control(&view, cx, "ssh-login-key-0");
+    assert!(cx.debug_bounds("ssh-use-password").is_none());
+    assert!(cx.debug_bounds("file-auth-secret").is_none());
+    click(cx, "ssh-login-key-0");
+    click(cx, "file-action-confirm");
+    ready(cx, "b", 1);
+    view.read_with(cx, |app, _| {
+        assert_eq!(
+            app.store().get("only").unwrap().config,
+            ConnectionConfig::Ssh(config(1))
+        );
+    });
+    // The same server can offer keyboard-interactive alongside a key
+    // without allowing password auth. A challenge must never reuse the
+    // selected key's passphrase or offer to persist server-provided prompts.
+    let reopen = |cx: &mut VisualTestContext| {
+        view.update(cx, |app, cx| {
+            app.close_tab_async(app.tabs().len() - 1, cx);
+            app.open_saved_profile_async("only", cx);
+        });
+        cx.run_until_parked();
+    };
+    fs::write(svc.base.join("b.interactive"), "").unwrap();
+    reopen(cx);
+    wait_for_control(&view, cx, "ssh-login-interactive");
+    assert!(cx.debug_bounds("ssh-use-password").is_none());
+    click(cx, "ssh-login-interactive");
+    wait_for_control(&view, cx, "file-auth-secret");
+    for hidden in ["ssh-login-key-0", "remember-credentials", "ssh-use-key"] {
+        assert!(cx.debug_bounds(hidden).is_none(), "{hidden}");
+    }
+    cx.simulate_input("fixture-code");
+    click(cx, "file-action-confirm");
+    ready(cx, "b", 2);
+    fs::remove_file(svc.base.join("b.interactive")).unwrap();
+    fs::remove_file(svc.base.join("b.key-only")).unwrap();
+    fs::write(svc.base.join("b.password-only"), "").unwrap();
+    reopen(cx);
+    wait_for_control(&view, cx, "file-auth-secret");
+    assert!(cx.debug_bounds("ssh-use-key").is_none());
+    assert!(cx.debug_bounds("remember-credentials").is_some());
+    cx.simulate_input(&svc.password);
+    click(cx, "file-action-confirm");
+    ready(cx, "b", 3);
+}
+
+#[cfg(unix)]
+#[gpui::test]
+#[ignore = "requires loopback SSH server"]
 fn file_only_ssh_quick_connect_can_cancel_retry_share_and_edit(cx: &mut TestAppContext) {
     use gpui::Focusable;
     let svc = fixtures::start(false);
@@ -2121,7 +2302,21 @@ fn terminal_listing_ssh_to_ssh_s3_and_smb_with_one_login(cx: &mut TestAppContext
         Some(&first_copy),
         "reopening must reuse the watched local file"
     );
-    open_terminal_file(cx, "terminal-file-1");
+    // Repeat from a Chinese long listing before opening an SFTP pane.
+    // Its directory has no extension, slash or exact size to use as a hint.
+    view.read_with(cx, |app, _| {
+        app.active_tab()
+            .unwrap()
+            .write_terminal_bytes(b"ll-zh\r")
+            .unwrap()
+    });
+    wait_for_control(&view, cx, "terminal-file-3");
+    click(cx, "terminal-file-2");
+    assert_eq!(
+        cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap()),
+        "release"
+    );
+    open_terminal_file(cx, "terminal-file-2");
     wait_for_control(&view, cx, "send-from");
     click(cx, "file-action-confirm");
     let directory = wait_for_system_path(cx, Some(&first_copy));
@@ -2132,11 +2327,11 @@ fn terminal_listing_ssh_to_ssh_s3_and_smb_with_one_login(cx: &mut TestAppContext
     );
     for (dest, is_s3) in [("send-saved-artifacts", true), ("send-saved-smb", false)] {
         // The selection must survive opening a new session and its auth dialog.
-        select_terminal_file(cx, "terminal-file-1");
-        modified_click(cx, "terminal-file-1-11", additive());
+        select_terminal_file(cx, "terminal-file-2");
+        modified_click(cx, "terminal-file-3", additive());
         cx.simulate_modifiers_change(Modifiers::none());
         cx.run_until_parked();
-        drag_to_flyout(cx, "terminal-file-1-11", dest);
+        drag_to_flyout(cx, "terminal-file-3", dest);
         if is_s3 {
             click(cx, "file-auth-id");
             cx.simulate_input("fixture");
@@ -2196,7 +2391,7 @@ fn terminal_listing_ssh_to_ssh_s3_and_smb_with_one_login(cx: &mut TestAppContext
     view.update(cx, |app, cx| app.open_saved_profile_async("artifacts", cx));
     cx.run_until_parked();
     click(cx, "tab-select-2");
-    shift_drag(cx, "terminal-file-1-11", "show-transfers");
+    shift_drag(cx, "terminal-file-3", "show-transfers");
     click(cx, "file-action-confirm");
     view.read_with(cx, |app, _| {
         assert_eq!(app.tabs().len(), 3);
@@ -2217,7 +2412,7 @@ fn terminal_listing_ssh_to_ssh_s3_and_smb_with_one_login(cx: &mut TestAppContext
         );
     });
     click(cx, "tab-select-2");
-    shift_drag(cx, "terminal-file-1-11", "show-transfers");
+    shift_drag(cx, "terminal-file-3", "show-transfers");
     click(cx, "send-browse-to");
     click(cx, "send-folder-release");
     click(cx, "file-action-confirm");

@@ -28,22 +28,34 @@ impl Feedback {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Surface {
+    Button,
+    Glass,
+    Subtle,
+}
+
 pub(in crate::app) trait ButtonMotion: Sized {
+    fn subtle_button(self) -> Self;
     fn button_motion(self) -> Self;
     fn glass_press(self) -> Self;
 }
 
 impl ButtonMotion for Stateful<gpui::Div> {
     fn button_motion(self) -> Self {
-        feedback(self, false)
+        feedback(self, Surface::Button)
+    }
+    fn subtle_button(self) -> Self {
+        feedback(self, Surface::Subtle)
     }
     fn glass_press(self) -> Self {
         // Glass already has pointer-tracked reflections.
-        feedback(self, true)
+        feedback(self, Surface::Glass)
     }
 }
 
-fn feedback(button: Stateful<gpui::Div>, round: bool) -> Stateful<gpui::Div> {
+fn feedback(button: Stateful<gpui::Div>, surface: Surface) -> Stateful<gpui::Div> {
+    let round = surface == Surface::Glass;
     let state = Rc::new(Cell::new(Feedback::default()));
     let hover = state.clone();
     let press = state.clone();
@@ -114,7 +126,13 @@ fn feedback(button: Stateful<gpui::Div>, round: bool) -> Stateful<gpui::Div> {
                     };
                     let now = cx.background_executor().now();
                     let hover = frame.hover.level(now, false);
-                    let press = frame.pressure(now);
+                    // Nested controls have a fixed, borderless hover target.
+                    // Cancelling a press must not start a full-strength flash.
+                    let press = if surface == Surface::Subtle && !frame.held {
+                        0.
+                    } else {
+                        frame.pressure(now)
+                    };
                     if frame.hover.animating(now) || press != f32::from(frame.held) {
                         window.request_animation_frame();
                     }
@@ -126,6 +144,13 @@ fn feedback(button: Stateful<gpui::Div>, round: bool) -> Stateful<gpui::Div> {
                     } else {
                         0x000000
                     });
+                    if surface == Surface::Subtle {
+                        window.paint_quad(
+                            fill(bounds, ink.opacity(0.09 * hover + 0.065 * press))
+                                .corner_radii(px(5.)),
+                        );
+                        return;
+                    }
                     let inset = px(0.5 + press * 1.25);
                     if bounds.size.width <= inset * 2. || bounds.size.height <= inset * 2. {
                         return;

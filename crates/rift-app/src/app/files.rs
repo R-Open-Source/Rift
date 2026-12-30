@@ -12,6 +12,7 @@ mod terminal_gestures;
 pub(super) use send::{SendTarget, TerminalPick, cwd_for_pid};
 pub(super) use terminal_gestures::TerminalIntent;
 mod ssh;
+mod ssh_auth;
 mod transfers;
 mod view;
 use clipboard::FileClipboard;
@@ -39,6 +40,7 @@ enum FileLogin {
 
 struct AuthPrompt {
     ssh: Option<rift_desktop::SshPrompt>,
+    key_picker: Option<ssh_auth::KeyPicker>,
     side: Option<Side>,
     profile: ConnectionProfile,
     auth: SessionAuth,
@@ -106,6 +108,7 @@ pub(super) struct FileUi {
     mounting: BTreeMap<(u64, Side), (u64, ConnectionProfile)>,
     pub(super) ssh_warning: BTreeMap<u64, String>,
     auth: BTreeMap<u64, AuthPrompt>,
+    pending_keys: Vec<ssh_auth::PendingKey>,
     scroll: BTreeMap<(u64, Side), UniformListScrollHandle>,
     popup: Option<Popup>,
     pub(super) input: String,
@@ -149,6 +152,7 @@ impl FileUi {
             || !self.mounting.is_empty()
             || !self.waiting.is_empty()
             || !self.auth.is_empty()
+            || !self.pending_keys.is_empty()
             || matches!(self.popup, Some(Popup::Dialog(..) | Popup::Paths(_)))
     }
 
@@ -171,6 +175,7 @@ impl FileUi {
 
     pub(super) fn reset_auth(&mut self, id: u64) {
         self.auth.remove(&id);
+        self.pending_keys.retain(|k| k.tab != id);
         if self
             .pending_send
             .as_ref()
@@ -356,7 +361,7 @@ impl RiftApp {
         let Some(prompt) = self.active_tab().and_then(|t| self.file_ui.auth.get(&t.id)) else {
             return;
         };
-        self.focused_target = if prompt.confirm_key {
+        self.focused_target = if !prompt.needs_secret() {
             FocusedTarget::None
         } else if prompt.profile.kind() == ProtocolKind::S3 && prompt.auth.username.is_empty() {
             FocusedTarget::AuthId
@@ -625,6 +630,7 @@ impl RiftApp {
                                 id,
                                 AuthPrompt {
                                     ssh: None,
+                    key_picker: None,
                                     side,
                                     profile,
                                     auth: next,
@@ -862,6 +868,7 @@ mod tests {
                 id,
                 AuthPrompt {
                     ssh: None,
+                    key_picker: None,
                     side: None,
                     profile,
                     auth: SessionAuth::default(),

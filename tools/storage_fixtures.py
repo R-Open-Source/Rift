@@ -64,13 +64,24 @@ class Server(asyncssh.SSHServer):
         return listen_host == LOCAL and listen_port == self.remote_port
 
     def password_auth_supported(self):
-        return True
+        return not (self.root.parent / f"{self.root.name}.key-only").exists()
 
     def validate_password(self, username, password):
         return username == LOGIN and password == PASSWORD
 
     def public_key_auth_supported(self):
-        return True
+        return not (self.root.parent / f"{self.root.name}.password-only").exists()
+
+    def kbdint_auth_supported(self):
+        if (self.root.parent / f"{self.root.name}.interactive").exists():
+            return True
+        return super().kbdint_auth_supported()
+
+    def get_kbdint_challenge(self, username, lang, submethods):
+        return ("Fixture", "", "", [("Verification code", False)])
+
+    def validate_kbdint_response(self, username, responses):
+        return username == LOGIN and list(responses) == ["fixture-code"]
 
     def validate_ca_key(self, username, key):
         return username == "certuser" and key == USER_CA.convert_to_public()
@@ -284,12 +295,18 @@ async def run(base):
                                 process.stdout.write(f"\x1b[36m{mode}\x1b[0m  1  fixture  staff  {path.stat().st_size:>5}  "
                                     f"\x1b[90mDec 16 18:14\x1b[0m  \x1b[1;{color}m{path.name}\x1b[0m\n")
                             process.stdout.write("\x1b[36mfixture@build\x1b[0m  \x1b[35m/src\x1b[0m  $ ")
-                        if line.strip() == "ls":
+                        if line.strip() in {"ls", "ll-zh"}:
                             (root / "src/release").mkdir(exist_ok=True)
                             (root / "src/release/build.txt").write_bytes(b"nested SSH file\n")
-                            process.stdout.write("\x1b[2J\x1b[H\x1b]7;file://fixture/src\x07"
-                                "fixture@build:/src$ ls\n"
-                                "\x1b[36mrelease\x1b[0m   'hello 中文.txt'\nfixture@build:/src$ ")
+                            process.stdout.write("\x1b[2J\x1b[H\x1b]7;file://fixture/src\x07")
+                            if line.strip() == "ll-zh":
+                                process.stdout.write("\x1b[35m\uf432\x1b[0m ll\n总计 12K\n"
+                                    "drwxrwxr-x+ 1 fixture staff 4.0K 12月28日 10:55 \x1b[34mrelease\x1b[0m\n"
+                                    "-rw-rw-r--+ 1 fixture staff 12 2026年 6月 1日 \x1b[32mhello 中文.txt\x1b[0m\n"
+                                    "\x1b[35m◈\x1b[0m \x1b[?2004h")
+                            else:
+                                process.stdout.write("fixture@build:/src$ ls\n"
+                                    "\x1b[36mrelease\x1b[0m   'hello 中文.txt'\nfixture@build:/src$ ")
                         if line.strip() in {"ll", "ll-no-osc"}:
                             cwd = "\x1b]7;file://fixture/src\x07" if line.strip() == "ll" else ""
                             process.stdout.write("\x1b[2J\x1b[H" + cwd +

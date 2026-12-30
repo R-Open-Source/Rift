@@ -327,7 +327,14 @@ impl RiftApp {
                 && let Some(tab) = self.active_tab()
                 && let crate::TabKind::LocalTerminal { session, .. } = &tab.kind
             {
-                view.selection_edit_keys(tab.id, &session.snapshot(), bytes)
+                let keys = view.selection_edit_keys(tab.id, &session.snapshot(), bytes);
+                // An edit that raced a shell redraw must not turn into an
+                // ordinary insertion at the shell's previous cursor position.
+                if keys.is_none() && view.command_selected(tab.id) {
+                    self.status_message = "命令已变化，请重新选择后输入".into();
+                    return false;
+                }
+                keys
             } else {
                 None
             }

@@ -11,10 +11,18 @@ use gpui::{
     AnyElement, App, Bounds, ContentMask, IntoElement, Pixels, Point, Rgba, Styled, TextAlign,
     TextRun, UnderlineStyle, canvas, fill, font, point, px, rgb, size,
 };
-use rift_core::{TerminalColor, TerminalCursorStyle, TerminalSize, TerminalSnapshot};
+use rift_core::{TerminalCell, TerminalColor, TerminalCursorStyle, TerminalSize, TerminalSnapshot};
 
 type GridPoint = (usize, usize);
 type TextRange = (GridPoint, GridPoint);
+
+// Recoloring a command must not cancel a drag or change where input lands.
+fn same_text(a: &[TerminalCell], b: &[TerminalCell]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| {
+            a.text == b.text && a.width == b.width && a.continuation == b.continuation
+        })
+}
 
 #[derive(Default)]
 pub(crate) struct TerminalViewState {
@@ -207,7 +215,10 @@ impl TerminalViewState {
                     };
                     let prev = row - old.first_row;
                     let next = row - new.first_row;
-                    old.cells[prev].get(from..to) != new.cells[next].get(from..to)
+                    !old.cells[prev]
+                        .get(from..to)
+                        .zip(new.cells[next].get(from..to))
+                        .is_some_and(|(a, b)| same_text(a, b))
                         || (row < end.0 && old.wrapped_rows.get(prev) != new.wrapped_rows.get(next))
                 })
             })

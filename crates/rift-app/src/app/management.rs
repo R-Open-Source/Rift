@@ -1,6 +1,7 @@
 //! SSH tools use an existing authenticated session. Only the rule definition
 //! is persisted. A login_ref or an "active" status never survives an app restart.
 mod forward_view;
+mod key_preview;
 mod keychain;
 mod personal;
 mod reveal;
@@ -25,7 +26,7 @@ pub(super) struct Management {
     credential_scroll: gpui::ScrollHandle,
     revealed: Option<reveal::Revealed>,
     forgetting: Option<LoginKey>,
-    pub(super) key_filter: Option<PathBuf>,
+    key_preview: Option<key_preview::KeyPreview>,
     pub(super) credential_error: Option<String>,
     pub(super) remove_identity: Option<String>,
     pub(super) removing_identities: BTreeSet<String>,

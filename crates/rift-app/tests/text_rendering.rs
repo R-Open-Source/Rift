@@ -1561,7 +1561,7 @@ fn capture_host_library(cx: &mut HeadlessAppContext) {
                     16,
                     1,
                     "AMD Radeon RX 7900 XTX",
-                    "64 GB · DDR5",
+                    "64 GiB · DDR5",
                 )
             } else {
                 (
@@ -1569,7 +1569,7 @@ fn capture_host_library(cx: &mut HeadlessAppContext) {
                     64,
                     2,
                     "NVIDIA A30",
-                    "1.1 TB · DDR4",
+                    "1.96 TiB · DDR4",
                 )
             };
             settings.settings_mut().ssh_hardware.insert(

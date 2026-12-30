@@ -837,7 +837,7 @@ fn ssh_system_icon_is_learned_once_per_login_and_cached_for_the_library(cx: &mut
     for id in [
         "host-cpu-machine-EPYC 7763 64C 128T",
         "host-gpu-machine-GeForce RTX 4090 ×2",
-        "host-memory-machine-128 GB DDR4",
+        "host-memory-machine-1.1 TB DDR4",
         "host-disk-machine-2 TB",
         "host-latency-machine",
     ] {
@@ -899,6 +899,9 @@ fn ssh_system_icon_is_learned_once_per_login_and_cached_for_the_library(cx: &mut
         .last_rtt_ms;
     click(cx, "profile-more-machine");
     click(cx, "details-machine");
+    // Replace a legacy DIMM-based estimate with the kernel total over the
+    // existing SSH transport, even though no other hardware changed.
+    std::fs::write(svc.base.join("a.mem-total-kib"), "2104533975").unwrap();
     click(cx, "details-refresh");
     let deadline = Instant::now() + Duration::from_secs(10);
     while count("a.hardware-checks") < 3 || cx.debug_bounds("details-refresh").is_none() {
@@ -912,6 +915,11 @@ fn ssh_system_icon_is_learned_once_per_login_and_cached_for_the_library(cx: &mut
     assert_eq!(count("a.shells"), 2);
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("host-memory-machine-1.96 TiB DDR4")
+            .is_some()
+    );
+    assert!(cx.debug_bounds("host-memory-machine-1.1 TB DDR4").is_none());
     click(cx, "library-grid");
     click(cx, "tab-select-2");
     view.read_with(cx, |app, _| {
@@ -947,6 +955,7 @@ fn ssh_system_icon_is_learned_once_per_login_and_cached_for_the_library(cx: &mut
     let details = saved.settings().ssh_hardware.values().next().unwrap();
     assert_eq!(details.cpu, "AMD EPYC 7763 64-Core Processor");
     assert_eq!(details.gpu, "NVIDIA GeForce RTX 4090 ×2");
+    assert_eq!(details.memory, "1.96 TiB · DDR4");
     assert!(
         cx.debug_bounds("host-cpu-machine-EPYC 7763 64C 128T")
             .is_some()

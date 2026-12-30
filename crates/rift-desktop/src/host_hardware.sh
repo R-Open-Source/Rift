@@ -46,14 +46,19 @@ case "$os" in
                      if(sockets) print "cpu-sockets",sockets
                      if(cores) print "cpu-cores",cores}' /proc/cpuinfo
         fi
-        awk '/^MemTotal:/ {printf "ram %.0f\n", $2*1024}' /proc/meminfo
-        # systemd may expose DIMM metadata without requiring root.
+        # Report the kernel-visible total. Firmware slot lists may be partial,
+        # duplicated or include memory reserved by the platform.
+        total_kib=$(awk '$1=="MemTotal:" && $2~/^[0-9]+$/ && $2+0>0 && $3=="kB" {print $2;exit}' /proc/meminfo)
+        if [ -z "$total_kib" ] && command -v getconf >/dev/null; then
+            total_kib=$({ getconf _PHYS_PAGES && getconf PAGE_SIZE; } | awk '
+                NR==1 && /^[0-9]+$/ {pages=$1}
+                NR==2 && /^[0-9]+$/ && pages>0 && $1>0 {printf "%.0f",pages*($1/1024)}')
+        fi
+        if [ -n "$total_kib" ]; then printf 'ram-total-kib %s\n' "$total_kib"; fi
+        # Use DMI only for the generation, never for capacity.
         if command -v udevadm >/dev/null; then
             udevadm info -q property -p /sys/devices/virtual/dmi/id | awk -F= '
-              /^MEMORY_DEVICE_[0-9]+_SIZE=/ {size+=$2}
-              /^MEMORY_DEVICE_[0-9]+_TYPE=/ && $2~/^(LP)?DDR[1-9]/ {kind=$2}
-              END {if(size>0)printf "ram %.0f\n",size
-                   if(kind)print "ram-type "kind}'
+                /^MEMORY_DEVICE_[0-9]+_TYPE=/ && $2~/^(LP)?DDR[1-9]/ {print "ram-type " $2;exit}'
         fi
         if [ -d /proc/driver/nvidia/gpus ]; then
             awk -F ': *' '/^Model:/ {print "gpu " $2}' /proc/driver/nvidia/gpus/*/information | head -n 16

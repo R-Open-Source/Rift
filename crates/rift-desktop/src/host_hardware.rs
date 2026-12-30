@@ -55,6 +55,26 @@ fn capacity(n: u64) -> String {
     format!("{} {suffix}", digits.trim_end_matches(".0"))
 }
 
+// Linux reports the system-visible total in KiB. Keep enough precision for
+// large servers and distinguish binary memory units from decimal disk sizes.
+fn linux_memory(kib: u64) -> String {
+    let mut value = kib as f64;
+    let mut unit = "KiB";
+    for next in ["MiB", "GiB", "TiB", "PiB", "EiB"] {
+        // Promote a value that would otherwise round up to 1024.00.
+        if value < 1024.0 - 0.005 {
+            break;
+        }
+        value /= 1024.0;
+        unit = next;
+    }
+    let number = format!("{value:.2}");
+    format!(
+        "{} {unit}",
+        number.trim_end_matches('0').trim_end_matches('.')
+    )
+}
+
 // lspci also lists the emulated framebuffers of virtual machines. A PCI ID
 // or a software adapter is not a useful GPU model, even in a mixed system.
 fn usable_gpu(model: &str) -> bool {
@@ -207,8 +227,20 @@ pub fn normalize_cache(data: &mut HostHardware) {
     let size = first
         .split_once(' ')
         .filter(|(n, unit)| {
-            matches!(*unit, "B" | "KB" | "MB" | "GB" | "TB" | "PB")
-                && n.parse::<f32>().is_ok_and(|v| v.is_finite() && v > 0.)
+            matches!(
+                *unit,
+                "B" | "KB"
+                    | "MB"
+                    | "GB"
+                    | "TB"
+                    | "PB"
+                    | "KiB"
+                    | "MiB"
+                    | "GiB"
+                    | "TiB"
+                    | "PiB"
+                    | "EiB"
+            ) && n.parse::<f32>().is_ok_and(|v| v.is_finite() && v > 0.)
         })
         .map(|_| first);
     let kind = generation(first).or_else(|| parts.find_map(generation));
@@ -287,6 +319,7 @@ fn parse(text: &str) -> HostHardware {
     let mut data = HostHardware::default();
     let mut gpu_models: Vec<(String, usize)> = vec![];
     let mut ram = 0;
+    let mut total_kib = None;
     let mut ram_type = String::new();
     let mut cores = None;
     for (key, raw) in text.lines().take(256).filter_map(|s| s.split_once(' ')) {
@@ -329,7 +362,12 @@ fn parse(text: &str) -> HostHardware {
                 }
             }
             "gpu-cores" => cores = count().filter(|v| *v < 4096),
-            "ram" => ram = count().unwrap_or(ram),
+            "ram-total-kib" if total_kib.is_none() => {
+                total_kib = count().filter(|n| n.checked_mul(1024).is_some());
+            }
+            // macOS and Windows use bytes. Older Linux probes emitted this
+            // key twice, first for MemTotal and then for the DIMM inventory.
+            "ram" if ram == 0 => ram = count().unwrap_or_default(),
             "ram-type" => ram_type = generation(&value).unwrap_or_default(),
             "drives" => {
                 let mut counts = value.split_whitespace().map(str::parse::<u16>);
@@ -391,7 +429,8 @@ fn parse(text: &str) -> HostHardware {
         })
         .collect::<Vec<_>>()
         .join(" / ");
-    data.memory = [capacity(ram), ram_type]
+    let size = total_kib.map(linux_memory).unwrap_or_else(|| capacity(ram));
+    data.memory = [size, ram_type]
         .into_iter()
         .filter(|v| !v.is_empty())
         .collect::<Vec<_>>()
@@ -625,6 +664,95 @@ mod tests {
         for raw in ["0", "-1", "4294967296", "NaN"] {
             assert_eq!(parse(&format!("drives {raw} 0 0")).drives.count(), 0);
         }
+    }
+
+    #[test]
+    fn linux_uses_the_kernel_total_with_binary_units_and_keeps_it_on_reload() {
+        // Model an incomplete DIMM inventory and a larger alternative. Neither
+        // order nor taking the larger of two values establishes MemTotal.
+        for extra in ["ram 1236950581248", "ram 2199023255552", "ram 0", ""] {
+            for input in [
+                format!("ram-total-kib 2104533975\n{extra}\nram-type DDR4\n"),
+                format!("{extra}\nram-type DDR4\nram-total-kib 2104533975\n"),
+            ] {
+                let mut data = parse(&input);
+                assert_eq!(data.memory, "1.96 TiB · DDR4");
+                normalize_cache(&mut data);
+                assert_eq!(data.memory, "1.96 TiB · DDR4");
+            }
+        }
+        for (kib, label) in [
+            (131_584u64, "128.5 MiB"),
+            (16_777_216, "16 GiB"),
+            (134_217_728, "128 GiB"),
+            (1_073_741_823, "1 TiB"),
+            (2_147_483_648, "2 TiB"),
+        ] {
+            let mut data = parse(&format!("ram-total-kib {kib}"));
+            assert_eq!(data.memory, label);
+            normalize_cache(&mut data);
+            assert_eq!(data.memory, label);
+        }
+        for bad in ["0", "NaN", "-1", "2.5", "18446744073709551615"] {
+            assert!(parse(&format!("ram-total-kib {bad}")).memory.is_empty());
+        }
+        // Old replies used the same key for the kernel total and then the DIMMs.
+        assert_eq!(parse("ram 68719476736\nram 34359738368\n").memory, "64 GB");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn linux_ssh_ignores_partial_duplicate_and_overreported_firmware_memory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let meminfo = tmp.path().join("meminfo");
+        let script = SCRIPT
+            .replace("/proc/meminfo", "\"$meminfo_fixture\"")
+            .replace("/sys/", "\"$fixture\"/sys/")
+            .replace("/proc/", "\"$fixture\"/proc/");
+        let read = |input: &str, slots: u32, pages: &str, expected: &str| {
+            std::fs::write(&meminfo, input).unwrap();
+            let fixture = r#"
+uname() { echo Linux; }
+lscpu() { echo '0,0'; }
+findmnt() { echo /dev/root; }
+lsblk() { :; }
+lspci() { :; }
+getconf() {
+    case "$1" in
+        _PHYS_PAGES) printf '%s\n' "$pages";;
+        PAGE_SIZE) echo 65536;;
+        *) return 1;;
+    esac
+}
+udevadm() {
+    i=0
+    while [ "$i" -lt "$slots" ]; do
+        printf 'MEMORY_DEVICE_%s_SIZE=68719476736\nMEMORY_DEVICE_%s_TYPE=DDR4\n' "$i" "$i"
+        i=$((i+1))
+    done
+}
+"#;
+            let mut command = Command::new("/bin/sh");
+            command
+                .env("meminfo_fixture", &meminfo)
+                .env("fixture", tmp.path())
+                .env("slots", slots.to_string())
+                .env("pages", pages)
+                .args(["-c", &format!("{fixture}\n{script}"), "rift", "login"]);
+            let result = identify(command, true).expect("complete SSH inventory");
+            assert!(result.initial_rtt.is_some());
+            assert_eq!(result.hardware.memory, expected);
+        };
+        let input = "MemFree: 9000000 kB\nMemTotal:   2104533975 kB\nMemAvailable: 2000000000 kB\nSwapTotal: 8000000 kB\n";
+        for slots in [18, 32, 64] {
+            read(input, slots, "131072", "1.96 TiB · DDR4");
+        }
+        read(input, 0, "", "1.96 TiB");
+        read("MemTotal: 0 kB\n", 18, "undefined", "DDR4");
+        read("MemTotal: 1024 MB\n", 18, "", "DDR4");
+        read("MemAvailable: 1234 kB\n", 0, "", "");
+        // No mounted procfs. 131072 physical pages of 64 KiB each.
+        read("", 18, "131072", "8 GiB · DDR4");
     }
 
     #[test]

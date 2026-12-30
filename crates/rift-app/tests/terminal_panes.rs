@@ -207,6 +207,43 @@ fn dragging_tabs_reorders_both_bars_and_shortcuts_without_switching_shells(
 }
 
 #[gpui::test]
+fn close_button_press_never_starts_a_tab_drag_or_selects_its_parent(cx: &mut TestAppContext) {
+    let (_root, view, cx) = open(cx, &[FIRST, SECOND]);
+    let active = view.read_with(cx, |app, _| app.active_tab().unwrap().id);
+    assert_eq!(active, 2);
+    let original = view.read_with(cx, |app, _| pids(app));
+    for _ in 0..2 {
+        let tab = rect(cx, "tab-select-1");
+        let close = rect(cx, "tab-close-1");
+        let other = rect(cx, "tab-select-2");
+        for target in [other.center(), rect(cx, "terminal-viewport").center()] {
+            start_tab_drag(cx, "tab-close-1", target);
+            assert!(cx.debug_bounds("pane-preview-2").is_none());
+            assert!(cx.debug_bounds("tab-insert-2").is_none());
+            cx.simulate_mouse_up(target, Left, Modifiers::none());
+            settle(&view, cx);
+            assert_eq!(
+                view.read_with(cx, |app, _| app.active_tab().unwrap().id),
+                active
+            );
+            assert_eq!(view.read_with(cx, |app, _| pids(app)), original);
+            assert_eq!(rect(cx, "tab-select-1"), tab);
+            assert_eq!(rect(cx, "tab-close-1"), close);
+            assert!(cx.debug_bounds("pane-divider-1").is_none());
+        }
+        toggle_navigation(&view, cx);
+    }
+    click(cx, "tab-close-1");
+    settle(&view, cx);
+    assert!(cx.debug_bounds("tab-close-1").is_none());
+    assert_eq!(
+        view.read_with(cx, |app, _| app.active_tab().unwrap().id),
+        active
+    );
+    assert_eq!(view.read_with(cx, |app, _| app.tabs().len()), 1);
+}
+
+#[gpui::test]
 fn split_tabs_stay_joined_move_as_one_and_reorder_their_panes(cx: &mut TestAppContext) {
     let (_root, view, cx) = open(cx, &[FIRST, SECOND, THIRD]);
     let original = view.read_with(cx, |app, _| pids(app));

@@ -2121,7 +2121,21 @@ fn terminal_listing_ssh_to_ssh_s3_and_smb_with_one_login(cx: &mut TestAppContext
         Some(&first_copy),
         "reopening must reuse the watched local file"
     );
-    open_terminal_file(cx, "terminal-file-1");
+    // Repeat from a Chinese long listing before opening an SFTP pane.
+    // Its directory has no extension, slash or exact size to use as a hint.
+    view.read_with(cx, |app, _| {
+        app.active_tab()
+            .unwrap()
+            .write_terminal_bytes(b"ll-zh\r")
+            .unwrap()
+    });
+    wait_for_control(&view, cx, "terminal-file-3");
+    click(cx, "terminal-file-2");
+    assert_eq!(
+        cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap()),
+        "release"
+    );
+    open_terminal_file(cx, "terminal-file-2");
     wait_for_control(&view, cx, "send-from");
     click(cx, "file-action-confirm");
     let directory = wait_for_system_path(cx, Some(&first_copy));
@@ -2132,11 +2146,11 @@ fn terminal_listing_ssh_to_ssh_s3_and_smb_with_one_login(cx: &mut TestAppContext
     );
     for (dest, is_s3) in [("send-saved-artifacts", true), ("send-saved-smb", false)] {
         // The selection must survive opening a new session and its auth dialog.
-        select_terminal_file(cx, "terminal-file-1");
-        modified_click(cx, "terminal-file-1-11", additive());
+        select_terminal_file(cx, "terminal-file-2");
+        modified_click(cx, "terminal-file-3", additive());
         cx.simulate_modifiers_change(Modifiers::none());
         cx.run_until_parked();
-        drag_to_flyout(cx, "terminal-file-1-11", dest);
+        drag_to_flyout(cx, "terminal-file-3", dest);
         if is_s3 {
             click(cx, "file-auth-id");
             cx.simulate_input("fixture");
@@ -2196,7 +2210,7 @@ fn terminal_listing_ssh_to_ssh_s3_and_smb_with_one_login(cx: &mut TestAppContext
     view.update(cx, |app, cx| app.open_saved_profile_async("artifacts", cx));
     cx.run_until_parked();
     click(cx, "tab-select-2");
-    shift_drag(cx, "terminal-file-1-11", "show-transfers");
+    shift_drag(cx, "terminal-file-3", "show-transfers");
     click(cx, "file-action-confirm");
     view.read_with(cx, |app, _| {
         assert_eq!(app.tabs().len(), 3);
@@ -2217,7 +2231,7 @@ fn terminal_listing_ssh_to_ssh_s3_and_smb_with_one_login(cx: &mut TestAppContext
         );
     });
     click(cx, "tab-select-2");
-    shift_drag(cx, "terminal-file-1-11", "show-transfers");
+    shift_drag(cx, "terminal-file-3", "show-transfers");
     click(cx, "send-browse-to");
     click(cx, "send-folder-release");
     click(cx, "file-action-confirm");

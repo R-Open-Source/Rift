@@ -49,17 +49,18 @@ impl TerminalViewState {
         })
     }
 
+    pub(crate) fn command_selected(&self, tab_id: u64) -> bool {
+        self.snapshot
+            .as_deref()
+            .is_some_and(|screen| self.selection_edit(tab_id, screen).is_some())
+    }
+
     /// Both delete and replacement must use the same live prompt boundaries.
-    pub(crate) fn selection_edit(
-        &self,
-        tab_id: u64,
-        live: &TerminalSnapshot,
-    ) -> Option<(isize, usize)> {
+    fn selection_edit(&self, tab_id: u64, live: &TerminalSnapshot) -> Option<(isize, usize)> {
         if self.tab_id != tab_id
             || self.selecting
             || self.selection_from_listing
             || !self.additional.is_empty()
-            || self.snapshot.as_deref()? != live
         {
             return None;
         }
@@ -76,6 +77,12 @@ impl TerminalViewState {
             Some((row, col))
         };
         let input = ShellInput::new(live, self.last_input_row, true)?;
+        let displayed = self.snapshot.as_deref()?;
+        if !std::ptr::eq(displayed, live)
+            && !input.same_command(&ShellInput::new(displayed, self.last_input_row, true)?)
+        {
+            return None;
+        }
         let start = input.offset(edge(start, false)?)?;
         let end = input.offset(edge(end, true)?)?;
         let erase = end.checked_sub(start)?;
@@ -145,10 +152,10 @@ impl<'a> ShellInput<'a> {
             .filter(|&pos| pos <= cursor);
         let mut last_row = cursor.0;
         let start = if let Some((row, col)) = marker
-            && let Some(prefix) = prompt_column(screen, row)
+            && let Some(start) = marked_input_column(screen, row, col)
         {
             last_row = last_row.max(last_input_row.saturating_sub(screen.first_row));
-            (row, prefix.max(col))
+            (row, start)
         } else if let Some(col) = prompt_column(screen, first) {
             (first, col)
         } else if screen.bracketed_paste && !deleting {
@@ -166,6 +173,26 @@ impl<'a> ShellInput<'a> {
             cursor,
             last_row,
         })
+    }
+
+    // Compare just the live command, not unrelated redraws elsewhere in
+    // the terminal. A different prompt, reflow or changed suffix is stale.
+    fn same_command(&self, other: &Self) -> bool {
+        let (a, b) = (self.screen, other.screen);
+        self.start == other.start
+            && self.last_row == other.last_row
+            && self.cursor == other.cursor
+            && a.first_row == b.first_row
+            && a.cols == b.cols
+            && a.bracketed_paste == b.bracketed_paste
+            && a.bracketed_paste_start == b.bracketed_paste_start
+            && (self.start.0..=self.last_row).all(|row| {
+                a.wrapped_rows.get(row) == b.wrapped_rows.get(row)
+                    && a.cells
+                        .get(row)
+                        .zip(b.cells.get(row))
+                        .is_some_and(|(x, y)| super::same_text(x, y))
+            })
     }
 
     fn movement(&self, target: GridPoint) -> Option<isize> {
@@ -187,20 +214,28 @@ impl<'a> ShellInput<'a> {
             let left = if row == self.start.0 { self.start.1 } else { 0 };
             let right = if row == point.0 { point.1 } else { cells.len() };
             let wrapped = *self.screen.wrapped_rows.get(row)?;
-            // Stop before unwritten padding (wide-glyph wraps and right prompts).
+            // Shells can skip spaces with cursor motion. Gaps before the
+            // caret still count, but unwritten padding before a right prompt
+            // or at a wide-glyph wrap is not part of the command.
             let row_cells = cells.get(left..)?;
-            let mut len = row_cells
-                .iter()
-                .position(|c| c.text.is_empty() && !c.continuation)
-                .unwrap_or(row_cells.len());
-            // ZLE overwrites removed text with plain spaces. Never step over
-            // those on a subsequent edit. Keep typed spaces up to the caret,
-            // highlighted paste contents and spaces inside soft wraps.
             let caret = if row == self.cursor.0 {
                 self.cursor.1
             } else {
                 0
             };
+            let mut len = if row < self.cursor.0 {
+                row_cells
+                    .iter()
+                    .rposition(|c| !c.text.is_empty() || c.continuation)
+                    .map_or(0, |i| i + 1)
+            } else {
+                row_cells
+                    .iter()
+                    .enumerate()
+                    .position(|(i, c)| left + i >= caret && c.text.is_empty() && !c.continuation)
+                    .unwrap_or(row_cells.len())
+            };
+            // Ignore spaces ZLE uses to clear deleted text beyond the caret.
             while !wrapped
                 && len > 0
                 && left + len > caret
@@ -220,6 +255,22 @@ impl<'a> ShellInput<'a> {
         }
         Some(count)
     }
+}
+
+fn marked_input_column(screen: &TerminalSnapshot, row: usize, col: usize) -> Option<usize> {
+    // ZLE marks the start of editing after the prompt. Use that column even
+    // with an unfamiliar prompt glyph. A marker before PS1 (Readline), blank
+    // padding or a colon-terminated question still needs a known shell prompt.
+    let prefix = screen.cells.get(row)?.get(..col)?;
+    if let Some(last) = prefix
+        .iter()
+        .rev()
+        .find(|cell| !cell.text.trim().is_empty())
+        && !last.text.ends_with([':', '：'])
+    {
+        return Some(col);
+    }
+    prompt_column(screen, row).map(|start| start.max(col))
 }
 
 fn prompt_column(screen: &TerminalSnapshot, row: usize) -> Option<usize> {
@@ -331,6 +382,75 @@ mod tests {
         view.selecting = false;
         view.selection_from_listing = true;
         assert!(view.selection_edit_keys(3, &s, &[]).is_none());
+    }
+
+    #[test]
+    fn selection_replaces_middle_of_cd_on_custom_prompts_and_cursor_skipped_spaces() {
+        for prefix in [
+            "\u{f432} \x1b[?2004h",
+            "➜ \x1b[?2004h",
+            "◈ \x1b[?2004h",
+            "\x1b[?2004h\u{f432} ",
+            "\u{f432} ",
+        ] {
+            for separator in [" ", "\x1b[C"] {
+                let s = snapshot(&format!("{prefix}\x1b[32mcd\x1b[0m{separator}abc123xyz"));
+                let mut view = TerminalViewState::default();
+                view.update_snapshot(2, s.clone());
+                view.selection = Some(((0, 8), (0, 11)));
+                assert_eq!(
+                    view.selection_edit_keys(2, &s, b"NEW").as_deref(),
+                    Some(b"\x1b[D\x1b[D\x1b[D\x7f\x7f\x7fNEW".as_slice()),
+                    "{prefix:?} {separator:?}"
+                );
+                assert_eq!(view.selection_edit(2, &s), Some((-3, 3)));
+                assert_eq!(movement(&s, (0, 8)), Some(-6));
+            }
+        }
+    }
+
+    #[test]
+    fn redraw_keeps_the_same_command_but_not_replaced_text_or_a_different_prompt() {
+        let initial = snapshot("clock 12:34\r\n◈ \x1b[?2004hcd a123z");
+        let mut view = TerminalViewState::default();
+        view.update_snapshot(3, initial.clone());
+        view.selection = Some(((1, 6), (1, 9)));
+        let recolored = snapshot("clock 12:35\r\n◈ \x1b[?2004hcd \x1b[32ma123z\x1b[m");
+        let expected = Some(b"\x1b[D\x7f\x7f\x7fX".as_slice());
+        assert_eq!(
+            view.selection_edit_keys(3, &recolored, b"X").as_deref(),
+            expected
+        );
+        view.update_snapshot(3, recolored);
+        assert_eq!(
+            view.selection_edit_keys(3, &initial, b"X").as_deref(),
+            expected
+        );
+        for changed in [
+            "clock 12:35\r\n◈ \x1b[?2004hcd a456z",
+            "clock 12:35\r\n◈ \x1b[?2004hcd a123q",
+            "clock 12:35\r\n◈ cd a123z",
+            "clock 12:35\r\n◈ \x1b[?2004hcd a123z\x1b[?1000h",
+        ] {
+            assert!(
+                view.selection_edit_keys(3, &snapshot(changed), b"X")
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn paste_mode_does_not_turn_non_command_output_into_input() {
+        for text in [
+            "Password: \x1b[?2004hsecret",
+            "   \x1b[?2004h1234567890",
+            "\x1b[?2004htext with spaces",
+        ] {
+            assert!(
+                erase(&snapshot(text), (0, 10), (0, 12)).is_none(),
+                "{text:?}"
+            );
+        }
     }
 
     #[test]

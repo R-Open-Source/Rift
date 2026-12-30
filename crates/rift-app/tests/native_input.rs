@@ -345,6 +345,20 @@ fn editing_shell<'a>(
     gpui::Entity<RiftApp>,
     &'a mut gpui::VisualTestContext,
 ) {
+    shell_with_prompt(cx, shell, args, "❯ ")
+}
+
+#[cfg(target_os = "macos")]
+fn shell_with_prompt<'a>(
+    cx: &'a mut TestAppContext,
+    shell: &str,
+    args: &[&str],
+    prompt: &str,
+) -> (
+    tempfile::TempDir,
+    gpui::Entity<RiftApp>,
+    &'a mut gpui::VisualTestContext,
+) {
     use gpui::{px, size};
     let root = tempfile::tempdir().unwrap();
     let (view, cx) = cx.add_window_view(|_, cx| RiftApp::new(ProfileStore::new_in_memory(), cx));
@@ -357,7 +371,7 @@ fn editing_shell<'a>(
                 args: args.iter().map(|arg| arg.to_string()).collect(),
                 working_dir: Some(root.path().to_owned()),
                 env: [
-                    ("PS1".into(), "❯ ".into()),
+                    ("PS1".into(), prompt.into()),
                     ("BASH_SILENCE_DEPRECATION_WARNING".into(), "1".into()),
                     ("HOME".into(), root.path().display().to_string()),
                     ("LC_ALL".into(), "en_US.UTF-8".into()),
@@ -370,7 +384,7 @@ fn editing_shell<'a>(
         window.focus(&app.focus_handle(cx), cx);
         cx.notify();
     });
-    wait_for_terminal(&view, cx, "❯");
+    wait_for_terminal(&view, cx, prompt.trim_end());
     (root, view, cx)
 }
 
@@ -618,6 +632,99 @@ fn terminal_mouse_copy_and_right_paste_use_the_native_pty(cx: &mut TestAppContex
     );
     assert!(cx.debug_bounds("term-copy-output").is_some());
     assert_eq!(read(), expected);
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn selected_cd_argument_is_replaced_at_the_selection_not_the_shell_cursor(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, MouseButton};
+    // Use a two-line theme's input glyph, with the caret after the entire argument.
+    let (_root, view, cx) = shell_with_prompt(cx, "/bin/zsh", &["-dfi"], "\u{f432} ");
+    wait_for_command(&view, cx, "\u{f432} ", 0, 2);
+    let before = "cd 12312312312asd321123123dasdas";
+    cx.simulate_input(before);
+    let screen = wait_for_command(
+        &view,
+        cx,
+        &format!("\u{f432} {before}"),
+        0,
+        before.len() as u16 + 2,
+    );
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(350));
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("paste".into())));
+    let left = 2 + "cd 123123".len();
+    let right = left + "12312asd3".len();
+    assert_eq!(drag_text(cx, &screen, (0, left), (0, right)), "paste");
+    cx.simulate_keystrokes("n e w");
+    let edited = wait_for_command(
+        &view,
+        cx,
+        "\u{f432} cd 123123new21123123dasdas",
+        0,
+        (left + 3) as u16,
+    );
+    assert_eq!(drag_text(cx, &edited, (0, left + 3), (0, left)), "paste");
+    view.update_in(cx, |app, w, cx| {
+        app.replace_and_mark_text_in_range(None, "zhong", Some(5..5), w, cx);
+    });
+    wait_for_command(
+        &view,
+        cx,
+        "\u{f432} cd 123123new21123123dasdas",
+        0,
+        (left + 3) as u16,
+    );
+    view.update_in(cx, |app, w, cx| {
+        app.replace_text_in_range(None, "中文", w, cx);
+        app.unmark_text(w, cx);
+    });
+    let edited = wait_for_command(
+        &view,
+        cx,
+        "\u{f432} cd 123123中文21123123dasdas",
+        0,
+        (left + 4) as u16,
+    );
+    assert_eq!(drag_text(cx, &edited, (0, left), (0, left + 4)), "paste");
+    let pos = cx.debug_bounds("terminal-viewport").unwrap().center();
+    cx.simulate_mouse_down(pos, MouseButton::Right, Modifiers::none());
+    cx.simulate_mouse_up(pos, MouseButton::Right, Modifiers::none());
+    let edited = wait_for_command(
+        &view,
+        cx,
+        "\u{f432} cd 123123paste21123123dasdas",
+        0,
+        (left + 5) as u16,
+    );
+    // Let the PTY advance without painting another frame. A replacement
+    // meant for the old text must not become an insertion at the new caret.
+    assert_eq!(drag_text(cx, &edited, (0, left), (0, left + 5)), "paste");
+    view.update_in(cx, |app, w, cx| {
+        use rift_core::ShellSession;
+        use std::time::{Duration, Instant};
+        let tab = app.active_tab().unwrap();
+        let rift_app::TabKind::LocalTerminal { session, .. } = &tab.kind else {
+            unreachable!()
+        };
+        tab.write_terminal_bytes(b"!").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !session.snapshot().lines[0].contains("paste!") {
+            assert!(Instant::now() < deadline, "PTY did not update");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app.replace_text_in_range(None, "stale", w, cx);
+        assert!(app.status_message().contains("重新选择"));
+    });
+    wait_for_command(
+        &view,
+        cx,
+        "\u{f432} cd 123123paste!21123123dasdas",
+        0,
+        (left + 6) as u16,
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -1026,41 +1133,46 @@ fn ssh_receives_the_edited_command_only_on_enter(cx: &mut TestAppContext) {
         std::thread::sleep(Duration::from_millis(20));
     }
     wait_for_terminal(&view, cx, "SSH 测试会话已就绪");
-    view.read_with(cx, |app, _| {
-        app.active_tab()
-            .unwrap()
-            .write_terminal_bytes(b"ls\r")
-            .unwrap()
-    });
-    let prompt = "fixture@build:/src$ ";
-    wait_for_terminal(&view, cx, prompt.trim_end());
-    cx.simulate_input("rift-extra-pture");
-    wait_for_terminal(&view, cx, &format!("{prompt}rift-extra-pture"));
-    cx.executor().advance_clock(Duration::from_millis(400));
-    view.update(cx, |_, cx| cx.notify());
-    cx.run_until_parked();
-    let snapshot = |cx: &mut gpui::VisualTestContext| {
+    for (request, prompt) in [
+        (b"ls\r".as_slice(), "fixture@build:/src$ "),
+        (b"ll-zh\r".as_slice(), "◈ "),
+    ] {
         view.read_with(cx, |app, _| {
-            let rift_app::TabKind::LocalTerminal { session, .. } = &app.active_tab().unwrap().kind
-            else {
-                unreachable!()
-            };
-            session.snapshot()
-        })
-    };
-    let screen = snapshot(cx);
-    let row = usize::from(screen.cursor_row);
-    let col = prompt.len() + "rift-".len();
-    cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("keep".into())));
-    assert_eq!(drag_text(cx, &screen, (row, col), (row, col + 6)), "keep");
-    cx.simulate_input("ca");
-    wait_for_terminal(&view, cx, &format!("{prompt}rift-capture"));
-    let pending = snapshot(cx);
-    assert_eq!(usize::from(pending.cursor_row), row);
-    assert_eq!(usize::from(pending.cursor_col), col + 2);
-    assert!(!pending.lines.iter().any(|s| s.contains("SSH_IO_OK")));
-    assert!(dispatch_native_key(cx, "enter", "\r"));
-    wait_for_terminal(&view, cx, "SSH_IO_OK");
+            app.active_tab()
+                .unwrap()
+                .write_terminal_bytes(request)
+                .unwrap()
+        });
+        wait_for_terminal(&view, cx, prompt.trim_end());
+        cx.simulate_input("rift-extra-pture");
+        wait_for_terminal(&view, cx, &format!("{prompt}rift-extra-pture"));
+        cx.executor().advance_clock(Duration::from_millis(400));
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        let snapshot = |cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |app, _| {
+                let rift_app::TabKind::LocalTerminal { session, .. } =
+                    &app.active_tab().unwrap().kind
+                else {
+                    unreachable!()
+                };
+                session.snapshot()
+            })
+        };
+        let screen = snapshot(cx);
+        let row = usize::from(screen.cursor_row);
+        let col = prompt.chars().count() + "rift-".len();
+        cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("keep".into())));
+        assert_eq!(drag_text(cx, &screen, (row, col), (row, col + 6)), "keep");
+        cx.simulate_input("ca");
+        wait_for_terminal(&view, cx, &format!("{prompt}rift-capture"));
+        let pending = snapshot(cx);
+        assert_eq!(usize::from(pending.cursor_row), row);
+        assert_eq!(usize::from(pending.cursor_col), col + 2);
+        assert!(!pending.lines.iter().any(|s| s.contains("SSH_IO_OK")));
+        assert!(dispatch_native_key(cx, "enter", "\r"));
+        wait_for_terminal(&view, cx, "SSH_IO_OK");
+    }
 }
 
 #[cfg(unix)]

@@ -98,10 +98,10 @@ pub(super) fn path(raw: &str, kind: Option<FileKind>, base: &str, cd: bool) -> O
 // actual prompt separators, not an arbitrary "ls" token in a log message.
 fn prompt_ends(line: &str) -> impl Iterator<Item = usize> + '_ {
     line.char_indices().filter_map(|(i, c)| {
-        if matches!(
-            c,
-            '$' | '#' | '%' | '>' | '❯' | '➜' | '➤' | '›' | '»' | 'λ' | '❱' | '➝' | '➞' | '→'
-        ) {
+        let shell = matches!(c, '$' | '#' | '%' | '>' | '›' | '»' | 'λ' | '❯' | '❱');
+        let arrow = matches!(c, '➜' | '➤' | '➝' | '➞' | '→' | '➔' | '➙' | '➟' | '➢');
+        let nerd_font = matches!(c, '\u{f432}' | '\u{f105}' | '\u{f101}' | '\u{f061}');
+        if shell || arrow || nerd_font {
             let end = i + c.len_utf8();
             if (end == line.len() || line[end..].starts_with(' '))
                 && !line[..i].ends_with(['-', '='])

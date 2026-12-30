@@ -457,7 +457,7 @@ impl RiftApp {
                     && let TabKind::LocalTerminal { session, .. } = &tab.kind
                     && (!selected
                         || session.remote().is_some_and(|s| !s.status().writable)
-                        || view.selection_edit(tab.id, &session.snapshot()).is_none())
+                        || !view.command_selected(tab.id))
                     && let Some(text) = view.clipboard_text(session).filter(|s| !s.is_empty())
                 {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));

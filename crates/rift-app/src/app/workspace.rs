@@ -1061,6 +1061,7 @@ impl RiftApp {
     ) -> gpui::Stateful<gpui::Div> {
         let id = self.tabs[idx].id;
         let active = self.active_tab == Some(idx);
+        let animated = self.motion_enabled(cx);
         div()
             .id(SharedString::from(format!("tab-close-{id}")))
             .debug_selector(move || format!("tab-close-{id}"))
@@ -1074,9 +1075,9 @@ impl RiftApp {
             .justify_center()
             .rounded(px(5.))
             .opacity(if active { 0.85 } else { 0.55 })
-            .hover(|s| s.opacity(1.))
-            .when(!self.motion_enabled(cx), |s| {
-                s.hover(move |s| s.bg(p.bg_elevated))
+            .hover(move |s| {
+                let s = s.opacity(1.);
+                if animated { s } else { s.bg(p.bg_elevated) }
             })
             .on_click(cx.listener(move |app, _, _, cx| {
                 cx.stop_propagation();

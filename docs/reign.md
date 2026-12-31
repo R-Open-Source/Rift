@@ -35,9 +35,14 @@
 2. 默认仅登录账号。需要同步时选择「同时授权连接库同步」，或者登录后点击「授权同步」并以同一账号确认。只登录时不会申请 Rift 业务权限。
 3. 首台设备设置名称，选择「设为首台设备」。其他设备登录同一账号并授权同步后，在主设备复制一次性连接库配对码，通过安全渠道交给新设备。该码以 `rift2.` 开头，有效期 10 分钟。新邀请会替换旧邀请。每个个人空间最多 24 台设备。
 
+### 常见问题
+
+- 使用专属码时，先在接收设备上生成公钥。管理员更换目标或轮换叶证书后，请为原设备重新签发。同一设备身份已绑定的入口 ID 或签发身份变化时，原配对不会被新链接静默覆盖。
+- 在 Windows 终端执行 `docker compose` 时若出现 `no configuration file provided: not found`，请检查命令在哪台机器、哪个目录执行。在实际部署 Reign 的主机上进入含 `compose.yaml` 的目录。使用离线包时也可以从解压目录运行 `docker compose -f ./deploy/compose.yaml ps`，确认服务后再执行管理命令。首次初始化管理端的 `setup-code` 不能用作客户端连接码。
+
 ## 同步哪些内容
 
-Rift 0.4.0 在连接库里加入了登录凭据。先将同一空间下的客户端都更新到 0.4.0 或更新版本。旧连接库可直接读取。第一次写入凭据后，0.3.0 会拒绝含有新字段的文档，避免把新凭据覆盖掉。已经部署 Reign v3 的管理员只需要更新 Rift 服务包，数据库结构和发布公钥保持不变。
+Rift 0.4.0 在连接库里加入了登录凭据。先将同一空间下的客户端都更新到 0.4.0 或更新版本。旧连接库可直接读取。第一次写入凭据后，0.3.0 会拒绝含有新字段的文档，避免把新凭据覆盖掉。已有 Reign v3 实例的管理员请先将宿主更新到 v0.5.1-pre.1 或支持本包的兼容版本，再导入 Rift 0.5.0 服务包。数据库结构和发布公钥保持不变。
 
 1. 先在主设备核对「同步设备」。只把信任的设备加入个人空间。
 2. 在保存了密码的设备上点「立即同步」。首次合并会提示同步范围。如果系统凭据库锁定，解锁后再试。
@@ -115,4 +120,4 @@ signer="$HOME/Library/Application Support/Rift/Signing/Reign/RiftReignSigner"
 "$signer" publish server/reign "$builds" "$output"
 ```
 
-在线客户端及受管服务使用官方 Route Runtime v1.0.0-pre.2。分发时附带 [链接许可](../ROUTE-EXCEPTION)、[SDK 版本](route/UPSTREAM)、[运行库许可](route/BINARY-LICENSE) 和 [第三方声明](route/THIRD-PARTY-NOTICES)。
+在线客户端及受管服务使用官方 Route Runtime v1.0.0-pre.3。分发时附带 [链接许可](../ROUTE-EXCEPTION)、[SDK 版本](route/UPSTREAM)、[运行库许可](route/BINARY-LICENSE) 和 [第三方声明](route/THIRD-PARTY-NOTICES)。

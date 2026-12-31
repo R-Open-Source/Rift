@@ -20,7 +20,16 @@ fn config_dir() -> Option<PathBuf> {
 }
 
 fn select_config_dir(previous: PathBuf, current: PathBuf) -> PathBuf {
-    if previous.is_dir() && !current.exists() {
+    // The first Route release could create a lock in an otherwise unused
+    // current directory without moving a legacy Mac installation.
+    let has_settings =
+        |dir: &Path| dir.join("connections.toml").is_file() || dir.join("settings.toml").is_file();
+    if previous.is_dir()
+        && (!current.exists()
+            || (current.join("reign/route.lock").is_file()
+                && !has_settings(&current)
+                && has_settings(&previous)))
+    {
         previous
     } else {
         current
@@ -685,6 +694,10 @@ pub struct AppSettings {
     /// A login was explicitly authorized. No token, issuer or user id is stored here.
     #[serde(default)]
     pub reign_authorized: bool,
+    /// A device preference, never a grant. A paired Reign account must
+    /// separately authorize sync and match the existing library.
+    #[serde(default = "default_reign_auto_sync")]
+    pub reign_auto_sync: bool,
     /// Background checks only fetch public release metadata. Installation is manual.
     #[serde(default = "default_auto_check_updates")]
     pub auto_check_updates: bool,
@@ -719,6 +732,10 @@ pub struct AppSettings {
 }
 
 const fn default_sidebar_collapsed() -> bool {
+    true
+}
+
+const fn default_reign_auto_sync() -> bool {
     true
 }
 
@@ -772,6 +789,7 @@ impl Default for AppSettings {
             device_paused: false,
             sync_connections: false,
             reign_authorized: false,
+            reign_auto_sync: default_reign_auto_sync(),
             auto_check_updates: default_auto_check_updates(),
             update_channel: UpdateChannel::default(),
             terminal_animations: default_terminal_animations(),
@@ -1056,6 +1074,11 @@ mod tests {
         assert_eq!(select(), old);
         assert!(!new.exists());
         fs::create_dir(&new).unwrap();
+        assert_eq!(select(), new);
+        fs::create_dir(new.join("reign")).unwrap();
+        fs::write(new.join("reign/route.lock"), "").unwrap();
+        assert_eq!(select(), old);
+        fs::write(new.join("connections.toml"), "").unwrap();
         assert_eq!(select(), new);
         fs::remove_dir_all(root).unwrap();
     }
@@ -1459,6 +1482,9 @@ has_password = true
             toml::from_str("version = 1\ndark_mode = false\nembedded_font_size = 15.0\n").unwrap();
         assert_eq!(settings.window_material, WindowMaterial::default());
         assert!(!settings.dark_mode);
+        assert!(settings.reign_auto_sync);
+        assert!(!settings.reign_authorized);
+        settings.reign_auto_sync = false;
         assert!(settings.sidebar_collapsed);
         assert!(settings.auto_check_updates);
         assert_eq!(settings.update_channel, UpdateChannel::Preview);

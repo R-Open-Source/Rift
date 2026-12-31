@@ -303,7 +303,7 @@ impl RiftApp {
         app.restore_control();
         #[cfg(feature = "online")]
         if app.settings.settings().reign_authorized {
-            app.restore_reign(cx);
+            app.restore_reign(false, cx);
         }
         app.ui.unified_titlebar = cfg!(target_os = "macos");
         app.set_windows_caption(cfg!(windows));

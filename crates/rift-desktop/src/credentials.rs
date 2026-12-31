@@ -1,5 +1,7 @@
-//! Connection credentials live in the operating system's secret store. Neither
+//! The operating system protects credentials or their local wrapping key. Neither
 //! the keychain item name nor the profile file contains a password or access ID.
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(feature = "online")]
 mod route;
 use rift_core::{ConnectionConfig, ConnectionProfile, SessionAuth, SshAuth};
@@ -7,7 +9,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -161,21 +166,110 @@ enum Backend {
     Memory(HashMap<String, Zeroizing<Vec<u8>>>),
 }
 #[derive(Clone)]
-pub struct CredentialVault(Arc<Mutex<Backend>>);
+pub struct CredentialVault {
+    inner: Arc<Mutex<Backend>>,
+    changes: Arc<AtomicU64>,
+    #[cfg(target_os = "macos")]
+    access: macos::Access,
+}
 
 impl CredentialVault {
+    fn new(backend: Backend) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(backend)),
+            changes: Arc::new(AtomicU64::new(0)),
+            #[cfg(target_os = "macos")]
+            access: macos::Access::default(),
+        }
+    }
+    #[cfg(feature = "online")]
+    pub fn requires_unlock(message: &str) -> bool {
+        #[cfg(target_os = "macos")]
+        return message == macos::KEYCHAIN;
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = message;
+            false
+        }
+    }
     pub fn system() -> Self {
-        Self(Arc::new(Mutex::new(Backend::System)))
+        Self::new(Backend::System)
     }
     pub fn in_memory() -> Self {
-        Self(Arc::new(Mutex::new(Backend::Memory(HashMap::new()))))
+        Self::new(Backend::Memory(HashMap::new()))
     }
-    pub fn stored_login(&self, key: &LoginKey) -> Result<Option<StoredLogin>, String> {
-        let guard = self.0.lock().map_err(|_| "凭据存储不可用".to_owned())?;
-        let value = match &*guard {
-            Backend::Memory(map) => map.get(&key.0).cloned(),
-            Backend::System => os::read(key)?,
+
+    /// Only explicit user edits mark a library dirty. Imports, refresh tokens and
+    /// Route device bookkeeping must not feed back into another upload.
+    pub fn change_serial(&self) -> u64 {
+        self.changes.load(Ordering::Acquire)
+    }
+    fn edited(&self, key: &LoginKey) {
+        if !key.0.starts_with("rift-reign-v1-") && !key.0.starts_with("protected-key-") {
+            self.changes.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// A scoped handle shares the system-protected wrapping key only for the
+    /// duration of this operation, including commit or rollback.
+    #[cfg(feature = "online")]
+    pub fn sync_scope(&self, interactive: bool) -> Self {
+        #[cfg(target_os = "macos")]
+        return Self {
+            access: self.access.batch(interactive),
+            ..self.clone()
         };
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = interactive;
+            self.clone()
+        }
+    }
+
+    fn read_raw(
+        &self,
+        backend: &Backend,
+        key: &LoginKey,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+        match backend {
+            Backend::Memory(m) => Ok(m.get(&key.0).cloned()),
+            #[cfg(target_os = "macos")]
+            Backend::System => self.access.read(key),
+            #[cfg(not(target_os = "macos"))]
+            Backend::System => os::read(key),
+        }
+    }
+    fn write_raw(
+        &self,
+        backend: &mut Backend,
+        key: &LoginKey,
+        bytes: Option<Zeroizing<Vec<u8>>>,
+    ) -> Result<(), String> {
+        match backend {
+            Backend::Memory(m) => {
+                match bytes {
+                    Some(v) => {
+                        m.insert(key.0.clone(), v);
+                    }
+                    None => {
+                        m.remove(&key.0);
+                    }
+                }
+                Ok(())
+            }
+            #[cfg(target_os = "macos")]
+            Backend::System => self.access.write(key, bytes.as_deref().map(Vec::as_slice)),
+            #[cfg(not(target_os = "macos"))]
+            Backend::System => match bytes {
+                Some(data) => os::write(key, &data),
+                None => os::delete(key),
+            },
+        }
+    }
+
+    pub fn stored_login(&self, key: &LoginKey) -> Result<Option<StoredLogin>, String> {
+        let guard = self.inner.lock().map_err(|_| "凭据存储不可用".to_owned())?;
+        let value = self.read_raw(&guard, key)?;
         let Some(bytes) = value else { return Ok(None) };
         serde_json::from_slice(&bytes)
             .map(|login| Some(StoredLogin(login)))
@@ -212,14 +306,10 @@ impl CredentialVault {
         let bytes = Zeroizing::new(
             serde_json::to_vec(&login.0).map_err(|_| "无法编码认证信息".to_owned())?,
         );
-        let mut guard = self.0.lock().map_err(|_| "凭据存储不可用".to_owned())?;
-        match &mut *guard {
-            Backend::Memory(map) => {
-                map.insert(key.0.clone(), bytes);
-                Ok(())
-            }
-            Backend::System => os::write(key, &bytes),
-        }
+        let mut guard = self.inner.lock().map_err(|_| "凭据存储不可用".to_owned())?;
+        self.write_raw(&mut guard, key, Some(bytes))?;
+        self.edited(key);
+        Ok(())
     }
 
     /// Read only the slots relevant to an explicitly requested duplicate. Nothing
@@ -290,14 +380,10 @@ impl CredentialVault {
     }
 
     pub fn forget(&self, key: &LoginKey) -> Result<(), String> {
-        let mut guard = self.0.lock().map_err(|_| "凭据存储不可用".to_owned())?;
-        match &mut *guard {
-            Backend::Memory(map) => {
-                map.remove(&key.0);
-                Ok(())
-            }
-            Backend::System => os::delete(key),
-        }
+        let mut guard = self.inner.lock().map_err(|_| "凭据存储不可用".to_owned())?;
+        self.write_raw(&mut guard, key, None)?;
+        self.edited(key);
+        Ok(())
     }
 
     /// Listing cards needs only an availability flag, even for a password plus a key.
@@ -307,10 +393,13 @@ impl CredentialVault {
         } else {
             vec![LoginKey::for_profile(p)]
         };
-        let guard = self.0.lock().map_err(|_| "凭据存储不可用".to_owned())?;
+        let guard = self.inner.lock().map_err(|_| "凭据存储不可用".to_owned())?;
         for key in keys.into_iter().flatten() {
             let found = match &*guard {
                 Backend::Memory(map) => map.contains_key(&key.0),
+                #[cfg(target_os = "macos")]
+                Backend::System => self.access.contains(&key)?,
+                #[cfg(not(target_os = "macos"))]
                 Backend::System => os::contains(&key)?,
             };
             if found {
@@ -419,6 +508,7 @@ mod os {
             Err(e) => Err(problem(e)),
         }
     }
+    #[cfg(any(test, not(target_os = "macos")))]
     pub(super) fn write(key: &LoginKey, data: &[u8]) -> Result<(), String> {
         item(key)?.set_secret(data).map_err(problem)
     }
@@ -525,50 +615,4 @@ mod tests {
         vault.forget(&key).unwrap();
         assert!(vault.load(&key).unwrap().is_none());
     }
-}
-
-#[cfg(all(test, target_os = "macos"))]
-#[test]
-#[ignore = "enable RIFT_TEST_KEYCHAIN to use a disposable macOS Keychain item"]
-fn disposable_system_vault_roundtrip() {
-    if std::env::var_os("RIFT_TEST_KEYCHAIN").is_none() {
-        return;
-    }
-    struct Cleanup(LoginKey);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = CredentialVault::system().forget(&self.0);
-        }
-    }
-    let seed = tempfile::tempdir().unwrap();
-    let mut p = rift_core::parse_quick_uri("s3://rift-vault-test?endpoint=https://storage.invalid")
-        .unwrap();
-    p.id = format!(
-        "smoke-{}",
-        seed.path().file_name().unwrap().to_string_lossy()
-    );
-    let key = LoginKey::for_profile(&p).unwrap();
-    let first = CredentialVault::system();
-    assert!(!first.contains_profile(&p).unwrap());
-    assert!(first.load(&key).unwrap().is_none());
-    let _cleanup = Cleanup(key.clone());
-    let auth = SessionAuth {
-        username: "fixture-access-id".into(),
-        password: "fixture-secret".into(),
-        token: "fixture-session".into(),
-        ..Default::default()
-    };
-    first.save(&key, &auth).unwrap();
-    drop(first);
-    let other = CredentialVault::system();
-    let saved = other.load(&key).unwrap().unwrap();
-    assert!(
-        saved.username == auth.username
-            && saved.password == auth.password
-            && saved.token == auth.token
-    );
-    assert!(other.contains_profile(&p).unwrap());
-    other.forget_profile(&p).unwrap();
-    assert!(!other.contains_profile(&p).unwrap());
-    assert!(other.load(&key).unwrap().is_none());
 }

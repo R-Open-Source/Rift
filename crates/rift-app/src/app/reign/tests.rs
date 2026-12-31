@@ -218,11 +218,18 @@ fn desktop_login_pair_and_sign_out(cx: &mut TestAppContext) {
     assert!(view.read_with(cx, |app, _| app.reign.password.is_empty()));
     assert!(view.read_with(cx, |app, _| app.reign.directory.is_none()
         && app.store.sync_index().is_none()));
+    assert!(cx.debug_bounds("reign-auto-sync").is_some());
     click(cx, "reign-create");
     wait(cx);
-    click(cx, "reign-sync");
-    click(cx, "reign-confirm");
-    wait(cx);
+    let advance = |cx: &mut VisualTestContext, seconds: u32| {
+        for _ in 0..seconds {
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+            wait(cx);
+        }
+    };
+    // First merge starts after explicit pairing, without a Sync button press.
+    advance(cx, 4);
     assert_eq!(
         view.read_with(cx, |app, _| app.store.sync_index().unwrap().revision),
         1
@@ -280,6 +287,104 @@ fn desktop_login_pair_and_sign_out(cx: &mut TestAppContext) {
     wait(cx);
     let invited = cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap());
     assert!(invited.starts_with("rift2."));
+    let rt = network().unwrap();
+    let other = rt.block_on(async {
+        let vault = Arc::new(SystemVault(CredentialVault::in_memory()));
+        let url = std::env::var("RIFT_TEST_REIGN").unwrap();
+        let Login::Verify(probe) = Login::start("rift-android", &url, vault, true, false)
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        let Login::Consent(c) = probe
+            .verify(&std::env::var("RIFT_TEST_PIN").unwrap())
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        let other = c.approve("admin", password.clone()).await.unwrap();
+        other.pair("second", Some(&invited)).await.unwrap();
+        other
+    });
+    click(cx, "reign-auto-sync");
+    assert!(!view.read_with(cx, |app, _| app.settings.settings().reign_auto_sync));
+    click(cx, "library-connections");
+    let id = view.read_with(cx, |app, _| {
+        app.store
+            .profiles()
+            .iter()
+            .find(|p| p.kind() == rift_core::ProtocolKind::Ssh)
+            .unwrap()
+            .id
+            .clone()
+    });
+    let rename = |cx: &mut VisualTestContext, label: &str| {
+        view.update(cx, |app, cx| {
+            let mut p = app.store.get(&id).unwrap().clone();
+            p.name = label.into();
+            app.store.upsert(p).unwrap();
+            cx.notify();
+        });
+    };
+    rename(cx, "local-while-disabled");
+    advance(cx, 5);
+    assert_eq!(rt.block_on(account.directory()).unwrap().revision, 2);
+    click(cx, "library-reign");
+    click(cx, "reign-auto-sync");
+    click(cx, "library-connections");
+    advance(cx, 4);
+    let (remote, _, rev) = rt.block_on(other.pull_saved(false)).unwrap();
+    assert_eq!(rev, 3);
+    assert_eq!(remote.get(&id).unwrap().name, "local-while-disabled");
+    // A password-only change must be visible even when no profile changed.
+    view.update(cx, |app, _| {
+        let key = LoginKey::ssh_password(app.store.get(&id).unwrap()).unwrap();
+        app.vault
+            .set_password(&key, "fixture-changed-password")
+            .unwrap();
+    });
+    advance(cx, 4);
+    let (mut remote, logins, rev) = rt.block_on(other.pull_saved(false)).unwrap();
+    assert_eq!(rev, 4);
+    assert_eq!(logins.logins[&id].password, "fixture-changed-password");
+    let mut p = remote.get(&id).unwrap().clone();
+    p.name = "incoming".into();
+    remote.upsert(p.clone()).unwrap();
+    rt.block_on(other.sync_saved(SyncInput::saved(&remote, &logins, false), None))
+        .unwrap();
+    advance(cx, 62);
+    assert_eq!(
+        view.read_with(cx, |app, _| app.store.get(&id).unwrap().name.clone()),
+        "incoming"
+    );
+    assert!(!view.read_with(cx, |app, _| app.showing_reign()));
+    let (mut remote, logins, rev) = rt.block_on(other.pull_saved(false)).unwrap();
+    assert_eq!(rev, 5);
+    p.name = "concurrent-remote".into();
+    remote.upsert(p).unwrap();
+    rt.block_on(other.sync_saved(SyncInput::saved(&remote, &logins, false), None))
+        .unwrap();
+    rename(cx, "concurrent-local");
+    advance(cx, 5);
+    assert!(view.read_with(cx, |app, _| app.reign.review.is_some()
+        && app.reign.auto.paused));
+    assert_eq!(
+        view.read_with(cx, |app, _| app.store.get(&id).unwrap().name.clone()),
+        "concurrent-local"
+    );
+    click(cx, "library-reign");
+    click(cx, "reign-sync-cloud");
+    wait(cx);
+    assert_eq!(
+        view.read_with(cx, |app, _| app.store.get(&id).unwrap().name.clone()),
+        "concurrent-remote"
+    );
+    let (_, data, rev) = rt.block_on(other.pull_saved(true)).unwrap();
+    assert_eq!(rev, 6);
+    assert_eq!(data.keys.len(), 1);
+    rt.block_on(other.logout()).unwrap();
     click(cx, "reign-logout");
     wait(cx);
     assert!(view.read_with(cx, |app, _| app.reign.login.is_none()
@@ -287,4 +392,23 @@ fn desktop_login_pair_and_sign_out(cx: &mut TestAppContext) {
         && app.store.profiles().len() == 2));
     click(cx, "library-connections");
     assert!(cx.debug_bounds("connection-search").is_some());
+}
+
+#[gpui::test]
+fn locked_restore_offers_unlock_without_asking_for_the_server_again(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(|w, cx| {
+        let mut app = RiftApp::new(ProfileStore::with_starter_profiles(), cx);
+        w.focus(&app.focus_handle, cx);
+        app.reign.restore_pending = true;
+        app
+    });
+    cx.simulate_resize(gpui::size(px(610.), px(510.)));
+    click(cx, "library-reign");
+    assert!(view.read_with(cx, |app, _| app.reign.attention() && !app.reign.busy()));
+    assert!(cx.debug_bounds("reign-unlock").is_some());
+    assert!(cx.debug_bounds("reign-origin").is_none());
+    assert!(cx.debug_bounds("reign-password").is_none());
+    click(cx, "reign-use-other");
+    assert!(cx.debug_bounds("reign-origin").is_some());
+    assert!(!view.read_with(cx, |app, _| app.reign.attention() || app.reign.busy()));
 }

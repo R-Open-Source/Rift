@@ -11,6 +11,9 @@ private extension Color {
 @main
 struct RiftApp: App {
     @StateObject private var model = SessionModel()
+    #if RIFT_ONLINE
+    @StateObject private var account = ReignModel()
+    #endif
     @Environment(\.scenePhase) private var scene
     var body: some Scene {
         WindowGroup {
@@ -26,6 +29,18 @@ struct RiftApp: App {
                 }
                 if scene == .background { Color.canvas.ignoresSafeArea() }
             }
+            #if RIFT_ONLINE
+            .environmentObject(account)
+            .task(id: scene) {
+                guard scene == .active else { return }
+                account.foreground()
+                while !Task.isCancelled {
+                    do { try await Task.sleep(nanoseconds: 1_000_000_000) }
+                    catch { return }
+                    account.tick(model)
+                }
+            }
+            #endif
             .preferredColorScheme(.dark)
             .tint(.ink)
             .alert("Rift", isPresented: Binding(get: { !model.error.isEmpty },
@@ -40,6 +55,7 @@ private struct Connections: View {
     @ObservedObject var model: SessionModel
     @State private var removing: Host?
     #if RIFT_ONLINE
+    @EnvironmentObject private var account: ReignModel
     @State private var showingAccount = false
     #endif
     @State private var pickingKey = false
@@ -66,10 +82,11 @@ private struct Connections: View {
                     #if RIFT_ONLINE
                     Button { showingAccount = true } label: {
                         Image(systemName: "person.crop.circle").font(.system(size: 20))
-                            .foregroundStyle(Color.subtle).frame(width: 40, height: 40)
+                            .foregroundStyle(account.autoConflict ? Color.orange : Color.subtle)
+                            .frame(width: 40, height: 40)
                     }
                     .accessibilityLabel("账号与同步").accessibilityIdentifier("reign.open")
-                    .sheet(isPresented: $showingAccount) { AccountSheet(model: model) }
+                    .sheet(isPresented: $showingAccount) { AccountSheet(model: model, state: account) }
                     #endif
                     if model.editing {
                         Text("SSH").font(.system(size: 12, weight: .medium)).foregroundStyle(Color.ink)

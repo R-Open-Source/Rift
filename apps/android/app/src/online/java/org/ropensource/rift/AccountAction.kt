@@ -24,6 +24,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.*
@@ -56,6 +58,49 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
     var name by mutableStateOf("我的 Android 设备")
     var code by mutableStateOf("")
     private var generation = 0
+    var autoOnPair by mutableStateOf(true)
+    var autoConflict by mutableStateOf(false)
+        private set
+    private var needsRestore = true
+    private var observed = -1L
+    private var delayTicks = 0
+
+    fun foreground() {
+        needsRestore = info == null
+        delayTicks = 0
+    }
+
+    fun tick(model: SessionModel) {
+        if (!model.syncReady || busy || challenge != null || review != null || includeKeys || autoConflict) return
+        if (needsRestore && info == null && !show) {
+            if (delayTicks > 0) { delayTicks--; return }
+            delayTicks = 60
+            runTask({ client.resumeAutomatic() }) { account ->
+                needsRestore = false
+                if (account != null) update(account)
+            }
+            return
+        }
+        val account = info ?: return
+        if (!account.paired || !account.autoSync) return
+        if (model.saveSerial != observed) {
+            observed = model.saveSerial
+            delayTicks = 2
+            forcePass = true
+        }
+        if (delayTicks > 0) { delayTicks--; return }
+        delayTicks = 60
+        sync(model, true, automatic = true)
+    }
+    private var forcePass = true
+
+    fun toggleSync(enabled: Boolean) {
+        runTask({ client.setAutoSync(enabled) }) {
+            info = info?.copy(autoSync = enabled)
+            autoConflict = false
+            observed = -1L
+        }
+    }
 
     private fun <T> runTask(action: () -> T, done: suspend (T) -> Unit) {
         if (busy) return
@@ -70,6 +115,11 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
         }
     }
     private fun update(state: AccountInfo?) {
+        if (info?.autoSync != state?.autoSync || info?.paired != state?.paired) {
+            observed = -1L
+            autoConflict = false
+        }
+        needsRestore = false
         info = state
         challenge = null
         if (state != null) origin = state.origin
@@ -147,7 +197,15 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
         val label = name
         val token = if (info?.initialized == true) code else null
         code = ""
-        runTask({ client.join(label, token) }) { update(it) }
+        val automatic = autoOnPair
+        runTask({ client.join(label, token) }) { joined ->
+            update(joined)
+            if (automatic && joined.paired) {
+                withContext(Dispatchers.IO) { client.setAutoSync(true) }
+                info = joined.copy(autoSync = true)
+                observed = -1L
+            }
+        }
     }
     fun cancel() {
         includeKeys = false
@@ -174,12 +232,18 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
     fun remove(peer: AccountPeer) =
         runTask({ if (peer.local) client.leave() else client.removeDevice(peer.id) }) { update(it) }
 
-    fun sync(model: SessionModel, publish: Boolean, decision: Boolean? = null) {
+    fun sync(model: SessionModel, publish: Boolean, decision: Boolean? = null, automatic: Boolean = false) {
         if (busy) return
+        if (!model.syncReady) {
+            message = "请先确认本机连接已安全保存"
+            return
+        }
+        val serial = model.saveSerial
+        val force = forcePass
         val before = model.saved
         val pending = review
         review = null
-        val selected = pending?.keys ?: includeKeys
+        val selected = !automatic && (pending?.keys ?: includeKeys)
         val current = generation
         if (pending != null && (before != pending.hosts || publish != pending.upload)) {
             message = "本机连接已变更，请重新同步"
@@ -193,12 +257,17 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
         }
         includeKeys = false
         runTask({
-            try { client.syncAddresses(local, publish, selected, resolution) }
-            finally { local.forEach { it.login?.close() } }
-        }) { book ->
             try {
-                if (generation != current) return@runTask
+                if (automatic) client.automaticAddresses(local, force)
+                else client.syncAddresses(local, publish, selected, resolution)
+            } finally { local.forEach { it.login?.close() } }
+        }) { book ->
+            if (book == null) return@runTask
+            try {
+                if (!automatic && generation != current) return@runTask
                 if (book.conflicts > 0u) {
+                    autoConflict = true
+                    if (automatic) return@runTask
                     review = Review(before, publish, selected, book.revision, book.conflicts)
                     return@runTask
                 }
@@ -208,7 +277,12 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
                         password = login?.password().orEmpty(), privateKey = login?.privateKey().orEmpty(),
                         passphrase = login?.passphrase().orEmpty(), certificate = login?.certificate().orEmpty())
                 })
+                withContext(Dispatchers.IO) { client.acknowledgeAddresses(book.revision) }
                 info = info?.copy(revision = book.revision)
+                observed = serial
+                forcePass = false
+                autoConflict = false
+                delayTicks = 60
                 message = "本机更新 $n 项 · 云端更新 ${book.uploaded} 项" +
                     if (book.skipped > 0u) " · 同址重复，跳过 ${book.skipped} 项" else ""
             } finally { book.hosts.forEach { it.login?.close() } }
@@ -242,12 +316,30 @@ private fun AccountPanel(dismiss: () -> Unit, content: @Composable ColumnScope.(
     }
 }
 
+// Run while the app is in the foreground, including terminal tabs. No
+// scheduled background service is installed and Offline has no account SDK.
+@Composable
+internal fun ForegroundSync(model: SessionModel) {
+    val activity = LocalContext.current as? ComponentActivity ?: return
+    val state = remember(activity) { ViewModelProvider(activity)[AccountModel::class.java] }
+    LaunchedEffect(activity, model) {
+        activity.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            state.foreground()
+            while (isActive) {
+                delay(1000)
+                state.tick(model)
+            }
+        }
+    }
+}
+
 @Composable
 internal fun AccountAction(model: SessionModel) {
     val activity = LocalContext.current as? ComponentActivity ?: return
     val state = remember(activity) { ViewModelProvider(activity)[AccountModel::class.java] }
     IconButton(onClick = { state.show = true; state.refresh() }) {
-        Icon(Icons.Default.AccountCircle, "账号与同步", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        Icon(Icons.Default.AccountCircle, "账号与同步",
+            tint = if (state.autoConflict) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
     }
     if (!state.show) return
     val info = state.info
@@ -368,6 +460,11 @@ internal fun AccountAction(model: SessionModel) {
                 Button(onClick = { state.start() }, enabled = can) { Text("授权同步") }
             } else if (!info.paired) {
                 Text("加入加密连接库")
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("配对后自动同步", Modifier.weight(1f))
+                    Switch(checked = state.autoOnPair, enabled = can, onCheckedChange = { state.autoOnPair = it })
+                }
+                Text("自动合并直连 SSH 和已保存的密码。私钥仅手动同步。", style = MaterialTheme.typography.bodySmall)
                 OutlinedTextField(state.name, { state.name = it }, label = { Text("设备名称") },
                     enabled = can, singleLine = true, modifier = Modifier.fillMaxWidth())
                 if (info.initialized) OutlinedTextField(state.code, { state.code = it }, label = { Text("主设备配对码") },
@@ -377,9 +474,14 @@ internal fun AccountAction(model: SessionModel) {
                     (!info.initialized || state.code.isNotBlank())) { Text(if (info.initialized) "加入同步" else "设为首台设备") }
             } else {
                 Text("连接库 · 版本 ${info.revision}", style = MaterialTheme.typography.titleMedium)
-                Text("直连 SSH 和已保存的密码端到端加密同步。")
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("本次同步 SSH 私钥和口令", modifier = Modifier.weight(1f))
+                    Text("自动同步", Modifier.weight(1f))
+                    Switch(checked = info.autoSync, enabled = can, onCheckedChange = state::toggleSync)
+                }
+                Text("在前台自动合并直连 SSH 和已保存的密码。", style = MaterialTheme.typography.bodySmall)
+                if (state.autoConflict && info.autoSync) Text("凭据冲突，自动同步已暂停。请手动取回或合并核对。", color = MaterialTheme.colorScheme.error)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("仅本次手动同步包含 SSH 私钥和口令", modifier = Modifier.weight(1f))
                     Switch(checked = state.includeKeys, enabled = can, onCheckedChange = { state.includeKeys = it })
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {

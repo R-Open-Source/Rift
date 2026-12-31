@@ -261,6 +261,17 @@ impl Authorization {
     }
 }
 
+// The pinned SDK returns ConnectError while establishing the channel. Once
+// login.refresh could have reached the server, errors are operation Codes
+// instead. Never reuse a grant for those ambiguous post-send failures.
+pub fn channel_unavailable(error: &anyhow::Error) -> bool {
+    use reign_client::route::ConnectError;
+    matches!(
+        error.downcast_ref::<ConnectError>(),
+        Some(ConnectError::Network | ConnectError::Timeout)
+    )
+}
+
 impl Saved {
     fn store(&self, vault: &dyn Vault) -> Result<()> {
         let encoded = Zeroizing::new(serde_json::to_string(self)?);
@@ -277,14 +288,42 @@ impl Saved {
                 .as_deref()
                 .is_none_or(|address| address == client.server().address())
     }
-    async fn rotate(&mut self, client: &NativeClient, vault: &dyn Vault) -> Result<Grant> {
+    // A locked device record must not turn a recoverable storage error
+    // into a logout after rotation. Check the same slots as adopt_v2_device.
+    fn check_access(&self, vault: &dyn Vault) -> Result<()> {
+        if let Some(key) = &self.server {
+            let server = fingerprint(key);
+            let slot = Account::device_slot(&self.client, &self.root, &self.namespace, &server);
+            if vault.read(&slot)?.is_none() {
+                let legacy = Account::legacy_slot(&self.namespace, &server);
+                if vault.read(&format!("adopted-{legacy}"))?.is_none() {
+                    vault.read(&legacy)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    async fn rotate(
+        &mut self,
+        client: &NativeClient,
+        vault: &dyn Vault,
+        grant: &mut Option<Grant>,
+    ) -> Result<Grant> {
+        // A local refusal to clear the token must leave the session usable.
         // Consume once before going on the wire. If the response is lost
         // neither a restart nor a second action can replay the old secret.
         vault.write(LOGIN, None)?;
-        let tokens = client
-            .refresh(&self.refresh)
-            .await
-            .map_err(|_| anyhow!("无法确认刷新结果，请重新登录"))?;
+        let old = grant.take();
+        let tokens = match client.refresh(&self.refresh).await {
+            Ok(tokens) => tokens,
+            Err(e) if channel_unavailable(&e) => {
+                ensure!(vault.read(LOGIN)?.is_none(), MISMATCH);
+                self.store(vault)?;
+                *grant = old;
+                return Err(e.context("暂时无法连接 Reign，已保留登录状态"));
+            }
+            Err(_) => bail!("无法确认刷新结果，请重新登录"),
+        };
         self.refresh.zeroize();
         let renew = renew_at(&tokens)?;
         self.refresh = tokens
@@ -309,7 +348,8 @@ impl Account {
         let mut previous = Saved::decode(&raw)?;
         let client = links::restore(id, &*vault, previous.address.as_deref()).await?;
         ensure!(previous.matches(&client, id), MISMATCH);
-        let fresh = previous.rotate(&client, &*vault).await?;
+        previous.check_access(&*vault)?;
+        let fresh = previous.rotate(&client, &*vault, &mut None).await?;
         let result = Self::authorized(
             id,
             client,
@@ -439,7 +479,7 @@ impl Account {
         self.service_key()?;
         let mut guard = self.auth.lock().await;
         if guard.as_ref().is_some_and(|v| v.renew <= Instant::now()) {
-            let old = guard.take().context("请重新登录")?;
+            let old = guard.as_ref().context("请重新登录")?;
             let raw = self.vault.read(LOGIN)?.context("请重新登录")?;
             let mut saved = Saved::decode(&raw)?;
             ensure!(
@@ -454,7 +494,7 @@ impl Account {
                         .is_some_and(|t| t.secret() == &saved.refresh),
                 MISMATCH
             );
-            *guard = Some(saved.rotate(&self.client, &*self.vault).await?);
+            *guard = Some(saved.rotate(&self.client, &*self.vault, &mut guard).await?);
         }
         // Connections are per operation. Rotation has committed before we
         // open a new channel. No in-flight write is ever replayed.

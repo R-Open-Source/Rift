@@ -1,6 +1,8 @@
 //! The optional account never owns the workspace or opens a terminal.
+mod automatic;
 #[cfg(test)]
 mod tests;
+use automatic::{Automatic, Pass};
 mod view;
 use super::*;
 use rift_account::{Account, Directory, Login, Prefer, Review, SyncInput, SyncResult, Vault};
@@ -24,23 +26,34 @@ fn network() -> Result<&'static Runtime, String> {
         .map_err(|_| "无法启动同步服务".into())
 }
 
+// The account outlives individual jobs. Scope its Keychain access to the
+// current job; a silent restore must not make later explicit unlocks silent.
+tokio::task_local! { static ACCESS: CredentialVault; }
 struct SystemVault(CredentialVault);
+impl SystemVault {
+    fn current(&self) -> CredentialVault {
+        ACCESS
+            .try_with(Clone::clone)
+            .unwrap_or_else(|_| self.0.sync_scope(false))
+    }
+}
 impl Vault for SystemVault {
     fn lock_route(&self) -> anyhow::Result<Option<std::fs::File>> {
-        self.0.lock_route().map_err(anyhow::Error::msg)
+        self.current().lock_route().map_err(anyhow::Error::msg)
     }
     fn read(&self, slot: &str) -> anyhow::Result<Option<Zeroizing<String>>> {
+        let vault = self.current();
         if slot == rift_account::ROUTE_DEVICE_SLOT {
-            return self.0.read_route_device(slot).map_err(anyhow::Error::msg);
+            return vault.read_route_device(slot).map_err(anyhow::Error::msg);
         }
-        self.0
+        vault
             .read_password(&LoginKey::reign(slot))
             .map_err(anyhow::Error::msg)
     }
     fn write(&self, slot: &str, secret: Option<&str>) -> anyhow::Result<()> {
+        let vault = self.current();
         if slot == rift_account::ROUTE_DEVICE_SLOT {
-            return self
-                .0
+            return vault
                 .save_route_device(
                     slot,
                     secret.ok_or_else(|| anyhow::anyhow!("不能移除设备密钥"))?,
@@ -49,11 +62,19 @@ impl Vault for SystemVault {
         }
         let key = LoginKey::reign(slot);
         match secret {
-            Some(value) => self.0.set_password(&key, value),
-            None => self.0.forget(&key),
+            Some(value) => vault.set_password(&key, value),
+            None => vault.forget(&key),
         }
         .map_err(anyhow::Error::msg)
     }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Job {
+    Interactive,
+    Explicit,
+    Restore,
+    Automatic,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -85,6 +106,9 @@ pub(super) struct Panel {
     authenticating: bool,
     serial: u64,
     reviewed: bool,
+    auto: Automatic,
+    restore_pending: bool,
+    directory_pending: bool,
 }
 impl Default for Panel {
     fn default() -> Self {
@@ -117,10 +141,16 @@ impl Default for Panel {
             authenticating: false,
             serial: 0,
             reviewed: false,
+            auto: Automatic::default(),
+            restore_pending: false,
+            directory_pending: false,
         }
     }
 }
 impl Panel {
+    pub(super) fn attention(&self) -> bool {
+        self.restore_pending || self.review.is_some() || self.auto.paused
+    }
     pub(super) fn busy(&self) -> bool {
         self.task.is_some()
     }
@@ -129,8 +159,10 @@ impl Panel {
         if self.origin.contains('#') {
             self.origin.zeroize();
         }
-        self.include_keys = false;
-        self.review = None;
+        if self.include_keys {
+            self.review = None;
+            self.include_keys = false;
+        }
         if self.authenticating
             || self.request.is_some()
             || !self.code.is_empty()
@@ -174,6 +206,7 @@ enum Action {
     Leave,
     Remove([u8; 32]),
     Sync(Option<Prefer>),
+    Auto(Pass),
     Logout,
 }
 struct MergedLibrary {
@@ -184,15 +217,18 @@ struct MergedLibrary {
     changed: usize,
     uploaded: bool,
     with_keys: bool,
+    changes: u64,
 }
 
 enum Outcome {
     Challenge(Login),
     RoutePublic(String),
-    Login(Arc<Account>, Option<Directory>, Option<String>),
+    Login(Arc<Account>, anyhow::Result<Option<Directory>>),
     Devices(Directory),
+    Paired(Directory),
+    Checked(Directory),
     Invite(Zeroizing<String>),
-    Review(Review),
+    Review(Review, bool),
     Library(Box<MergedLibrary>),
     Exit(Option<String>),
     Left,
@@ -202,7 +238,7 @@ impl RiftApp {
     fn account_task(
         &mut self,
         label: &str,
-        interactive: bool,
+        job: Job,
         work: impl Future<Output = anyhow::Result<Outcome>> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
@@ -215,13 +251,20 @@ impl RiftApp {
             cx.notify();
             return;
         };
-        let task = rt.spawn(work);
+        let background = job == Job::Automatic;
+        let access = self
+            .vault
+            .sync_scope(matches!(job, Job::Explicit | Job::Interactive));
+        let task = rt.spawn(ACCESS.scope(access, work));
         self.reign.serial += 1;
-        self.reign.confirm = None;
-        self.reign.failed = false;
-        self.reign.authenticating = interactive;
+        self.reign.auto.running = background;
+        self.reign.authenticating = job == Job::Interactive;
         self.reign.task = Some(task.abort_handle());
-        self.reign.note = label.into();
+        if !background {
+            self.reign.confirm = None;
+            self.reign.failed = false;
+            self.reign.note = label.to_owned();
+        }
         let serial = self.reign.serial;
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -239,19 +282,43 @@ impl RiftApp {
                 }
                 app.reign.task = None;
                 app.reign.authenticating = false;
-                app.reign.note.clear();
+                app.reign.auto.running = false;
+                if !background {
+                    app.reign.note.clear();
+                }
                 match result {
                     Err(err) => {
-                        if rift_account::device_rejected(&err) {
+                        let message = err.to_string();
+                        let denied = rift_account::device_rejected(&err);
+                        let locked = CredentialVault::requires_unlock(&message);
+                        if job == Job::Restore && locked {
+                            app.reign.restore_pending = true;
+                        } else if job == Job::Restore
+                            && rift_account::channel_unavailable(&err)
+                            && app.settings.settings().reign_auto_sync
+                        {
+                            app.retry_restore(cx);
+                        }
+                        if denied {
+                            app.reign.auto.stop();
+                            app.reign.directory_pending = false;
                             app.reign.directory = None;
                             app.reign.reviewed = false;
                             app.reign.review = None;
+                        } else if background || locked {
+                            app.reign
+                                .auto
+                                .failed(locked || message.contains("重新登录"));
                         }
                         app.reign.include_keys = false;
-                        app.reign.note = err.to_string();
+                        app.reign.note = if background && !denied && !app.reign.auto.paused {
+                            format!("同步暂未完成，稍后重试 · {message}")
+                        } else {
+                            message
+                        };
                         app.reign.failed = true;
                     }
-                    Ok(value) => app.finish_account(value, cx),
+                    Ok(value) => app.finish_account(value, background, cx),
                 }
                 cx.notify();
             });
@@ -259,7 +326,7 @@ impl RiftApp {
         .detach();
     }
 
-    fn finish_account(&mut self, result: Outcome, cx: &mut Context<Self>) {
+    fn finish_account(&mut self, result: Outcome, background: bool, cx: &mut Context<Self>) {
         let mut focus = FocusedTarget::None;
         match result {
             Outcome::RoutePublic(public) => {
@@ -307,24 +374,79 @@ impl RiftApp {
                 }
                 self.reign.request = Some(request);
             }
-            Outcome::Login(account, directory, warning) => {
+            Outcome::Login(account, result) => {
+                self.reign.directory_pending = result
+                    .as_ref()
+                    .is_err_and(|e| !rift_account::device_rejected(e));
+                let (directory, warning) = match result {
+                    Ok(d) => (d, None),
+                    Err(e) => (None, Some(e.to_string())),
+                };
                 self.reign.origin = account.address().to_owned();
                 self.reign.login = Some(account);
                 self.reign.directory = directory;
-                self.reign.reviewed = false;
+                self.reign.restore_pending = false;
+                self.reign.review = None;
+                self.reign.reviewed = self
+                    .reign
+                    .directory
+                    .as_ref()
+                    .zip(self.reign.login.as_ref())
+                    .is_some_and(|(dir, user)| user.owns_index(&self.store, dir));
+                self.arm_sync(cx);
                 self.reign.request = None;
                 self.reign.username.clear();
                 self.settings.settings_mut().reign_authorized = true;
                 self.persist_settings();
                 if let Some(note) = warning {
+                    if self.reign.directory_pending {
+                        self.reign
+                            .auto
+                            .failed(CredentialVault::requires_unlock(&note));
+                    }
                     self.reign.failed = true;
                     self.reign.note = note;
                 }
             }
-            Outcome::Devices(directory) => {
+            Outcome::Paired(directory) => {
+                self.reign.directory_pending = false;
+                // Pairing carries an explicit auto-sync choice. Never silently
+                // switch an existing sync baseline to an unrelated account.
+                self.reign.reviewed = self.settings.settings().reign_auto_sync
+                    && (self.store.sync_index().is_none()
+                        || self
+                            .reign
+                            .login
+                            .as_ref()
+                            .is_some_and(|user| user.owns_index(&self.store, &directory)));
                 self.reign.directory = Some(directory);
+                self.arm_sync(cx);
+            }
+            Outcome::Devices(directory) | Outcome::Checked(directory) => {
+                let initial = self.reign.directory.is_none();
+                let changed = self
+                    .store
+                    .sync_index()
+                    .is_none_or(|idx| idx.revision != directory.revision);
+                if initial {
+                    self.reign.directory_pending = false;
+                    self.reign.failed = false;
+                    self.reign.note.clear();
+                    self.reign.reviewed = self
+                        .reign
+                        .login
+                        .as_ref()
+                        .is_some_and(|user| user.owns_index(&self.store, &directory));
+                }
+                self.reign.directory = Some(directory);
+                if initial {
+                    self.arm_sync(cx)
+                }
+                self.reign.auto.checked(changed);
             }
             Outcome::Left => {
+                self.reign.directory_pending = false;
+                self.reign.auto.stop();
                 self.reign.include_keys = false;
                 self.reign.directory = None;
                 self.reign.review = None;
@@ -335,8 +457,11 @@ impl RiftApp {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(code.to_string()));
                 self.reign.note = "配对码已复制，有效期 10 分钟，只可使用一次".into();
             }
-            Outcome::Review(review) => {
-                if self.showing_reign() {
+            Outcome::Review(review, with_keys) => {
+                self.reign.auto.paused = true;
+                self.reign.note = "有变更需要确认，自动合并已暂停".into();
+                self.reign.failed = false;
+                if !with_keys || (self.showing_reign() && self.reign.include_keys) {
                     self.reign.review = Some(review);
                 }
             }
@@ -349,32 +474,50 @@ impl RiftApp {
                     changed,
                     uploaded,
                     with_keys,
+                    changes,
                 } = *result;
                 self.reign.include_keys = false;
                 if self.store.profiles() != source.profiles()
                     || self.store.groups() != source.groups()
                     || self.store.sync_index() != source.sync_index()
+                    || self.vault.change_serial() != changes
                     || self.show_new_profile_modal
                 {
-                    self.reign.note = "本机连接有新改动，已保留。请重新同步。".into();
+                    self.reign.auto.failed(false);
+                    self.reign.note = if self.settings.settings().reign_auto_sync {
+                        "本机连接有新改动，稍后重新合并"
+                    } else {
+                        "本机连接有新改动，已保留。请重新同步。"
+                    }
+                    .into();
                     self.reign.failed = true;
                     return;
                 }
-                if let Err(e) = pending.commit(&mut self.settings, &library) {
+                let unchanged = pending.unchanged(&self.settings)
+                    && source.profiles() == library.profiles()
+                    && source.groups() == library.groups()
+                    && source.sync_index() == library.sync_index();
+                if !unchanged && let Err(e) = pending.commit(&mut self.settings, &library) {
+                    self.reign.auto.failed(CredentialVault::requires_unlock(&e));
                     self.reign.failed = true;
                     self.reign.note = e;
                     return;
                 }
                 self.store = library;
-                self.hide_credential();
+                self.reign.failed = false;
+                if !background || changed > 0 {
+                    self.hide_credential();
+                }
                 if with_keys {
                     self.refresh_local_keys(cx);
                 }
                 if self.prune_system_hints() {
                     self.persist_settings();
                 }
-                self.reset_library_cursor();
-                self.reign.reviewed = true;
+                if !background {
+                    self.reset_library_cursor();
+                }
+                self.sync_committed(cx);
                 if let Some(d) = &mut self.reign.directory {
                     d.revision = revision;
                 }
@@ -400,30 +543,30 @@ impl RiftApp {
                 }
             }
         }
-        if self.showing_reign() {
+        if !background && self.showing_reign() {
             self.set_focused_target(focus);
             self.sync_text_editor();
         }
     }
 
     async fn account_ready(account: Account) -> anyhow::Result<Outcome> {
-        let result = if account.paired()? {
-            account.directory().await.map(Some)
-        } else {
-            Ok(None)
+        let result = match account.paired() {
+            Ok(true) => account.directory().await.map(Some),
+            Ok(false) => Ok(None),
+            Err(e) => Err(e),
         };
-        let (devices, warning) = match result {
-            Ok(d) => (d, None),
-            Err(e) => (None, Some(e.to_string())),
-        };
-        Ok(Outcome::Login(Arc::new(account), devices, warning))
+        Ok(Outcome::Login(Arc::new(account), result))
     }
 
-    pub(super) fn restore_reign(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn restore_reign(&mut self, interactive: bool, cx: &mut Context<Self>) {
         let vault = Arc::new(SystemVault(self.vault.clone()));
         self.account_task(
             "正在恢复账号…",
-            false,
+            if interactive {
+                Job::Explicit
+            } else {
+                Job::Restore
+            },
             async move {
                 match Account::restore("rift-desktop", vault).await? {
                     Some(a) => Self::account_ready(a).await,
@@ -435,12 +578,18 @@ impl RiftApp {
     }
 
     pub(in crate::app) fn focus_reign(&mut self, cx: &mut Context<Self>) {
-        self.set_focused_target(if self.reign.login.is_none() && !self.reign.busy() {
-            FocusedTarget::ReignOrigin
-        } else {
-            FocusedTarget::None
-        });
-        if !self.reign.remembered && self.reign.login.is_none() && self.reign.origin.is_empty() {
+        self.set_focused_target(
+            if self.reign.login.is_none() && !self.reign.busy() && !self.reign.restore_pending {
+                FocusedTarget::ReignOrigin
+            } else {
+                FocusedTarget::None
+            },
+        );
+        if !self.reign.restore_pending
+            && !self.reign.remembered
+            && self.reign.login.is_none()
+            && self.reign.origin.is_empty()
+        {
             self.reign.remembered = true;
             let vault = SystemVault(self.vault.clone());
             cx.spawn(async move |this, cx| {
@@ -477,7 +626,7 @@ impl RiftApp {
         let vault = SystemVault(self.vault.clone());
         self.account_task(
             "正在读取设备公钥…",
-            true,
+            Job::Interactive,
             async move {
                 Ok(Outcome::RoutePublic(
                     Account::route_public_key(&vault).await?,
@@ -572,7 +721,11 @@ impl RiftApp {
             } else {
                 "正在连接 Reign…"
             },
-            !submitting,
+            if submitting {
+                Job::Explicit
+            } else {
+                Job::Interactive
+            },
             async move {
                 let next = match request {
                     Some(Login::Link(link)) => link.confirm().await?,
@@ -604,9 +757,19 @@ impl RiftApp {
         let Some(user) = self.reign.login.clone() else {
             return;
         };
+        let background = matches!(action, Action::Auto(_));
+        if matches!(action, Action::Auto(Pass::Check)) {
+            self.account_task(
+                "",
+                Job::Automatic,
+                async move { Ok(Outcome::Checked(user.directory().await?)) },
+                cx,
+            );
+            return;
+        }
         let source = self.store.clone();
-        let with_keys = self.reign.include_keys;
-        let vault = self.vault.clone();
+        let with_keys = !background && self.reign.include_keys;
+        let changes = self.vault.change_serial();
         let identities = self.settings.settings().login_identities.clone();
         let directory = self
             .settings
@@ -619,9 +782,20 @@ impl RiftApp {
         } else {
             Zeroizing::default()
         };
-        let pending = self.reign.review.take();
-        self.set_focused_target(FocusedTarget::None);
-        self.sync_text_editor();
+        let pending = if matches!(action, Action::Sync(_)) {
+            self.reign.review.take()
+        } else {
+            None
+        };
+        if !background {
+            self.set_focused_target(FocusedTarget::None);
+            self.sync_text_editor();
+        }
+        let action = if background {
+            Action::Sync(None)
+        } else {
+            action
+        };
         let msg = match action {
             Action::Logout => "正在退出…",
             Action::Sync(_) => "正在同步连接库…",
@@ -629,14 +803,19 @@ impl RiftApp {
         };
         self.account_task(
             msg,
-            false,
+            if background {
+                Job::Automatic
+            } else {
+                Job::Explicit
+            },
             async move {
                 Ok(match action {
                     Action::Logout => {
                         Outcome::Exit(user.logout().await.err().map(|e| e.to_string()))
                     }
-                    Action::Create => Outcome::Devices(user.pair(&name, None).await?),
-                    Action::Join => Outcome::Devices(user.pair(&name, Some(&code)).await?),
+                    Action::Auto(_) => unreachable!(),
+                    Action::Create => Outcome::Paired(user.pair(&name, None).await?),
+                    Action::Join => Outcome::Paired(user.pair(&name, Some(&code)).await?),
                     Action::Invite => Outcome::Invite(user.invite().await?),
                     Action::Refresh => Outcome::Devices(user.directory().await?),
                     Action::Remove(id) => Outcome::Devices(user.remove(id).await?),
@@ -645,6 +824,8 @@ impl RiftApp {
                         Outcome::Left
                     }
                     Action::Sync(choice) => {
+                        let vault = ACCESS.with(Clone::clone);
+                        let guard = vault.clone();
                         let (source, captured) = tokio::task::spawn_blocking(move || {
                             let data = CapturedCredentials::capture(
                                 vault, &source, identities, with_keys,
@@ -653,9 +834,13 @@ impl RiftApp {
                         })
                         .await?
                         .map_err(anyhow::Error::msg)?;
+                        anyhow::ensure!(
+                            guard.change_serial() == changes,
+                            "本机凭据有新改动，请稍后同步"
+                        );
                         let input = SyncInput::saved(&source, &captured.data, with_keys);
                         match user.sync_saved(input, pending.zip(choice)).await? {
-                            SyncResult::Review(review) => Outcome::Review(review),
+                            SyncResult::Review(review) => Outcome::Review(review, with_keys),
                             SyncResult::Applied {
                                 mut library,
                                 credentials,
@@ -681,6 +866,7 @@ impl RiftApp {
                                     uploaded,
                                     changed,
                                     with_keys,
+                                    changes,
                                 }))
                             }
                         }
@@ -710,6 +896,9 @@ impl RiftApp {
                     self.enter_library(false);
                     window.focus(&self.focus_handle, cx)
                 }
+            }
+            "enter" if self.reign.restore_pending && !self.reign.busy() => {
+                self.restore_reign(true, cx)
             }
             "enter" if !self.reign.busy() => match self.focused_target {
                 FocusedTarget::ReignOrigin

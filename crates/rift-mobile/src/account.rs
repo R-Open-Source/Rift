@@ -1,6 +1,7 @@
 //! Optional mobile sync. Only a direct SSH destination can enter the phone's
 //! protected store. Secrets are transported inside the encrypted library.
 mod address;
+mod automatic;
 use super::{MobileError, fail};
 use address::{Address, AddressBook, CredentialChoice};
 use anyhow::{Context, Result, ensure};
@@ -49,6 +50,7 @@ pub struct AccountInfo {
     pub origin: String,
     pub fingerprint: String,
     pub sync_enabled: bool,
+    pub auto_sync: bool,
     pub initialized: bool,
     pub paired: bool,
     pub owner: bool,
@@ -81,6 +83,7 @@ pub struct MobileAccount {
     client: &'static str,
     storage: Arc<Protected>,
     account: Mutex<Option<Arc<Account>>>,
+    staged: Mutex<Option<automatic::Checkpoint>>,
     prompt: Mutex<Option<Login>>,
     cancel: Mutex<Option<oneshot::Sender<()>>>,
 }
@@ -154,12 +157,13 @@ impl MobileAccount {
         *self.prompt.lock().unwrap() = Some(next);
         Ok(prompt)
     }
-    async fn info(a: &Account) -> Result<AccountInfo> {
+    async fn info(&self, a: &Account) -> Result<AccountInfo> {
         let mut info = AccountInfo {
             peers: Vec::new(),
             display_name: a.name().into(),
             origin: a.address().into(),
             sync_enabled: a.sync_enabled(),
+            auto_sync: false,
             fingerprint: a.fingerprint(),
             initialized: a.initialized(),
             paired: false,
@@ -172,6 +176,9 @@ impl MobileAccount {
                 Ok(d) => {
                     info.initialized = true;
                     info.paired = true;
+                    info.auto_sync = automatic::Checkpoint::load(self)?.is_some_and(|c| {
+                        c.enabled && a.sync_binding().is_ok_and(|binding| c.binding == binding)
+                    });
                     info.owner = d.devices.iter().any(|p| p.owner && p.this_device);
                     info.revision = d.revision;
                     info.peers = d
@@ -204,11 +211,12 @@ impl MobileAccount {
             },
             storage: Arc::new(Protected(storage)),
             account: Mutex::default(),
+            staged: Mutex::default(),
             cancel: Mutex::default(),
             prompt: Mutex::default(),
         })
     }
-    /// Called on demand from the account sheet, never from terminal startup.
+    /// Explicit refresh. Foreground refresh additionally checks the saved authorization.
     pub fn resume(&self) -> Result<Option<AccountInfo>, MobileError> {
         let mut current = self.lock()?;
         self.execute(async {
@@ -218,7 +226,7 @@ impl MobileAccount {
                     .map(Arc::new);
             }
             match &*current {
-                Some(a) => Ok(Some(Self::info(a).await?)),
+                Some(a) => Ok(Some(self.info(a).await?)),
                 None => Ok(None),
             }
         })
@@ -316,7 +324,7 @@ impl MobileAccount {
         self.execute(async {
             let account = Arc::new(auth.approve(&username, password).await?);
             *current = Some(account.clone());
-            Self::info(&account).await
+            self.info(&account).await
         })
     }
     pub fn cancel_login(&self) {
@@ -331,7 +339,9 @@ impl MobileAccount {
     }
     pub fn sign_out(&self) -> Result<(), MobileError> {
         self.cancel_login();
-        let Some(a) = self.lock()?.take() else {
+        let mut current = self.lock()?;
+        self.stop_automatic()?;
+        let Some(a) = current.take() else {
             return Ok(());
         };
         self.execute(a.logout())
@@ -346,7 +356,7 @@ impl MobileAccount {
                 ensure!(!input.trim().is_empty(), "请输入配对码");
             }
             a.pair(&name, code.as_ref().map(|s| s.as_str())).await?;
-            Self::info(a).await
+            self.info(a).await
         })
     }
     pub fn invite(&self) -> Result<String, MobileError> {
@@ -365,7 +375,7 @@ impl MobileAccount {
         self.execute(async {
             let a = current.as_ref().context("请先登录")?;
             a.remove(id.as_slice().try_into()?).await?;
-            Self::info(a).await
+            self.info(a).await
         })
     }
     pub fn leave(&self) -> Result<AccountInfo, MobileError> {
@@ -373,7 +383,9 @@ impl MobileAccount {
         self.execute(async {
             let a = current.as_ref().context("请先登录")?;
             a.leave().await?;
-            Self::info(a).await
+            self.stop_automatic()
+                .map_err(|_| anyhow::anyhow!("本机同步标记清除失败"))?;
+            self.info(a).await
         })
     }
     /// A pull never publishes local data. Uploads require a separate action.
@@ -387,7 +399,8 @@ impl MobileAccount {
         let current = self.lock()?;
         self.execute(async {
             let a = current.as_ref().context("请先登录")?;
-            address::sync(a, local, upload, include_keys, choice).await
+            self.sync_inner(a, local, upload, include_keys, choice, false)
+                .await
         })
     }
 }

@@ -9,12 +9,23 @@ use std::{
 };
 
 #[derive(Default)]
-struct Memory(std::sync::Mutex<HashMap<String, Zeroizing<String>>>);
+struct Memory(
+    std::sync::Mutex<HashMap<String, Zeroizing<String>>>,
+    std::sync::Mutex<Option<String>>,
+);
 impl Vault for Memory {
     fn read(&self, k: &str) -> Result<Option<Zeroizing<String>>> {
+        ensure!(
+            self.1.lock().unwrap().as_deref() != Some(k),
+            "fixture vault locked"
+        );
         Ok(self.0.lock().unwrap().get(k).cloned())
     }
     fn write(&self, k: &str, value: Option<&str>) -> Result<()> {
+        ensure!(
+            self.1.lock().unwrap().as_deref() != Some(&format!("write:{k}")),
+            "fixture vault locked"
+        );
         let mut map = self.0.lock().unwrap();
         if let Some(v) = value {
             map.insert(k.to_owned(), Zeroizing::new(v.to_owned()));
@@ -109,7 +120,7 @@ async fn native_without_portal() -> Result<()> {
         bail!("sync consent required")
     };
     ensure!(consent.permissions().count() == 5);
-    let a = consent.approve("admin", password("admin")?).await?;
+    let mut a = consent.approve("admin", password("admin")?).await?;
     ensure!(a.sync_enabled() && !a.paired()?);
     let auth = a.auth.lock().await;
     let stored = vault.read(LOGIN)?.unwrap();
@@ -117,7 +128,40 @@ async fn native_without_portal() -> Result<()> {
     let live = a.client.connect(&grant.tokens).await?;
     drop(auth);
     a.auth.lock().await.as_mut().unwrap().renew = Instant::now();
+    // No listener is ever opened at this address. A refused connection
+    // before login.refresh is safe to retry with the same saved token.
+    let offline = std::net::UdpSocket::bind(("127.0.0.1", 0))?;
+    let pinned = a
+        .client
+        .server()
+        .with_address(&format!("route://{}", offline.local_addr()?))?;
+    let previous = std::mem::replace(&mut a.client, NativeClient::new(pinned, id)?.tcp_only(true));
+    let mut stub: serde_json::Value = serde_json::from_str(&stored)?;
+    stub["address"] = serde_json::json!(a.client.server().address());
+    vault.write(LOGIN, Some(&stub.to_string()))?;
+    let err = a.session().await.err().context("expected offline")?;
+    ensure!(
+        channel_unavailable(&err),
+        "expected pre-channel failure, got {err}"
+    );
+    ensure!(
+        a.auth.lock().await.is_some()
+            && stub == serde_json::from_str::<serde_json::Value>(&vault.read(LOGIN)?.unwrap())?
+    );
+    ensure!(!channel_unavailable(&anyhow::Error::new(
+        reign_client::route::Code::Unavailable
+    )));
+    a.client = previous;
+    vault.write(LOGIN, Some(&stored))?;
     let open = || async { a.session().await.map(drop) };
+    // A refusal before a refresh goes on the wire must be retryable without
+    // making the user sign in or generating a second login grant.
+    for denied in [LOGIN.into(), format!("write:{LOGIN}")] {
+        *vault.1.lock().unwrap() = Some(denied);
+        ensure!(open().await.is_err());
+        *vault.1.lock().unwrap() = None;
+        ensure!(a.auth.lock().await.is_some() && *stored == *vault.read(LOGIN)?.unwrap());
+    }
     let (first, second) = tokio::join!(open(), open());
     first?;
     second?;
@@ -126,6 +170,11 @@ async fn native_without_portal() -> Result<()> {
         .reauthenticate(&live, &a.auth.lock().await.as_ref().unwrap().tokens)
         .await?;
     live.close();
+    let fresh = vault.read(LOGIN)?.unwrap();
+    *vault.1.lock().unwrap() = Some(a.slot());
+    ensure!(Account::restore(id, vault.clone()).await.is_err());
+    *vault.1.lock().unwrap() = None;
+    ensure!(*fresh == *vault.read(LOGIN)?.unwrap());
     drop(a);
     let restored = Account::restore(id, vault.clone())
         .await?

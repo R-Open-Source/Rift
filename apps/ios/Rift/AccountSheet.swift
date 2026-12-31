@@ -39,7 +39,7 @@ private final class AccountSlots: AccountStorage, @unchecked Sendable {
 }
 
 @MainActor
-private final class ReignModel: ObservableObject {
+final class ReignModel: ObservableObject {
     @Published var info: AccountInfo?
     @Published var prompt: LoginPrompt?
     @Published var wantsSync = false
@@ -59,6 +59,46 @@ private final class ReignModel: ObservableObject {
     @Published var publicKey = ""
     @Published var code = ""
     private var generation = 0
+    @Published var autoOnPair = true
+    @Published private(set) var autoConflict = false
+    var presented = false
+    private var needsRestore = true
+    private var observed = -1
+    private var delayTicks = 0
+    private var forcePass = true
+
+    func foreground() {
+        needsRestore = info == nil
+        delayTicks = 0
+    }
+    func tick(_ model: SessionModel) {
+        guard model.syncReady, !busy, prompt == nil, review == nil, !includeKeys, !autoConflict else { return }
+        if needsRestore, info == nil, !presented {
+            if delayTicks > 0 { delayTicks -= 1; return }
+            delayTicks = 60
+            perform({ try $0.resumeAutomatic() }) { status in
+                self.needsRestore = false
+                if let status { self.update(status) }
+            }
+            return
+        }
+        guard let active = info, active.paired, active.autoSync else { return }
+        if observed != model.saveSerial {
+            observed = model.saveSerial
+            delayTicks = 2
+            forcePass = true
+        }
+        if delayTicks > 0 { delayTicks -= 1; return }
+        delayTicks = 60
+        sync(model, upload: true, automatic: true)
+    }
+    func toggleSync(_ enabled: Bool) {
+        perform({ try $0.setAutoSync(enabled: enabled) }) {
+            self.info?.autoSync = enabled
+            self.autoConflict = false
+            self.observed = -1
+        }
+    }
     private let client: MobileAccount
     init() {
         let slots = AccountSlots()
@@ -84,6 +124,11 @@ private final class ReignModel: ObservableObject {
         }
     }
     private func update(_ state: AccountInfo?) {
+        if info?.autoSync != state?.autoSync || info?.paired != state?.paired {
+            observed = -1
+            autoConflict = false
+        }
+        needsRestore = false
         info = state
         prompt = nil
         if let state { origin = state.origin }
@@ -171,7 +216,15 @@ private final class ReignModel: ObservableObject {
         let label = name
         let token: String? = info?.initialized == true ? code : nil
         code = ""
-        perform({ try $0.join(name: label, code: token) }) { self.update($0) }
+        let automatic = autoOnPair
+        perform({ try $0.join(name: label, code: token) }) { joined in
+            self.update(joined)
+            if automatic && joined.paired {
+                try self.client.setAutoSync(enabled: true)
+                self.info?.autoSync = true
+                self.observed = -1
+            }
+        }
     }
     func invite() {
         perform({ try $0.invite() }) { token in
@@ -187,10 +240,14 @@ private final class ReignModel: ObservableObject {
             return try api.removeDevice(id: peer.id)
         }) { self.update($0) }
     }
-    func sync(_ model: SessionModel, upload: Bool, review pending: Review? = nil, preferLocal: Bool = false) {
+    func sync(_ model: SessionModel, upload: Bool, review pending: Review? = nil,
+              preferLocal: Bool = false, automatic: Bool = false) {
         guard !busy else { return }
+        guard model.syncReady else { message = "请先确认本机连接已安全保存"; return }
         let before = model.hosts
-        let selected = pending?.keys ?? includeKeys
+        let serial = model.saveSerial
+        let force = forcePass
+        let selected = !automatic && (pending?.keys ?? includeKeys)
         if let pending, pending.hosts != before || pending.upload != upload {
             message = "本机连接已变更，请重新同步"
             return
@@ -205,15 +262,25 @@ private final class ReignModel: ObservableObject {
         }
         includeKeys = false
         review = nil
-        perform({ try $0.syncAddresses(local: local, upload: upload, includeKeys: selected, choice: decision) }) { book in
-            guard token == self.generation else { return }
+        perform({ api -> AddressBook? in
+            if automatic { return try api.automaticAddresses(local: local, force: force) }
+            return try api.syncAddresses(local: local, upload: upload, includeKeys: selected, choice: decision)
+        }) { result in
+            guard let book = result, automatic || token == self.generation else { return }
             if book.conflicts > 0 {
+                self.autoConflict = true
+                if automatic { return }
                 self.review = Review(hosts: before, upload: upload, keys: selected,
                                      revision: book.revision, count: book.conflicts)
                 return
             }
             let n = try model.importAddresses(before: before, book.hosts)
+            try self.client.acknowledgeAddresses(revision: book.revision)
             self.info?.revision = book.revision
+            self.observed = serial
+            self.forcePass = false
+            self.autoConflict = false
+            self.delayTicks = 60
             self.message = "本机更新 \(n) 项 · 云端更新 \(book.uploaded) 项" +
                 (book.skipped == 0 ? "" : " · 同址重复，跳过 \(book.skipped) 项")
         }
@@ -222,7 +289,7 @@ private final class ReignModel: ObservableObject {
 
 struct AccountSheet: View {
     @ObservedObject var model: SessionModel
-    @StateObject private var state = ReignModel()
+    @ObservedObject var state: ReignModel
     @State private var username = ""
     @State private var password = ""
     @State private var pin = ""
@@ -286,14 +353,14 @@ struct AccountSheet: View {
             }
             .navigationTitle("账号与同步").navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("完成") { dismiss() }.accessibilityIdentifier("reign.done") }
-            .onAppear { state.refresh() }
+            .onAppear { state.presented = true; state.refresh() }
             .sheet(isPresented: $scanning) {
                 ServerScanner { code in
                     scanning = false
                     state.scan(code)
                 }
             }
-            .onDisappear { clearFields(); state.cancel() }
+            .onDisappear { state.presented = false; clearFields(); state.cancel() }
             .confirmationDialog("登录凭据不同", isPresented: Binding(get: { state.review != nil },
                 set: { if !$0 { state.review = nil } }), titleVisibility: .visible, presenting: state.review) { pending in
                 Button("使用云端") { state.sync(model, upload: pending.upload, review: pending) }
@@ -391,6 +458,7 @@ struct AccountSheet: View {
               footer: { Text("未开启，连接仅保存在本机。") }
         } else if !info.paired {
             Section {
+                Toggle("配对后自动同步", isOn: $state.autoOnPair)
                 TextField("设备名称", text: $state.name)
                 if info.initialized {
                     SecureField("主设备配对码", text: $state.code)
@@ -399,14 +467,20 @@ struct AccountSheet: View {
                 Button(info.initialized ? "加入同步" : "设为首台设备", action: state.join)
                     .disabled(state.name.isEmpty || (info.initialized && state.code.isEmpty))
             } header: { Text("加入加密连接库") }
+              footer: { Text("自动合并直连 SSH 和已保存的密码。私钥仅手动同步。") }
         } else {
             Section {
-                Toggle("本次同步 SSH 私钥和口令", isOn: $state.includeKeys)
+                Toggle("自动同步", isOn: Binding(get: { info.autoSync }, set: state.toggleSync))
+                    .accessibilityIdentifier("reign.autoSync")
+                if state.autoConflict && info.autoSync {
+                    Text("凭据冲突，自动同步已暂停。请手动取回或合并核对。").foregroundStyle(.orange)
+                }
+                Toggle("仅本次手动同步包含 SSH 私钥和口令", isOn: $state.includeKeys)
                     .accessibilityIdentifier("reign.includeKeys")
                 Button("取回连接") { state.sync(model, upload: false) }
                 Button("合并连接") { merge = true }.disabled(model.hosts.isEmpty)
             } header: { Text("连接库 · 版本 \(info.revision)") }
-              footer: { Text("直连 SSH 和已保存的密码端到端加密同步。") }
+              footer: { Text("在前台自动合并直连 SSH 和已保存的密码。") }
             Section("同步设备") {
                 ForEach(info.peers, id: \.id) { peer in
                     HStack {

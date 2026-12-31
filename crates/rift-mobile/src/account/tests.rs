@@ -102,10 +102,13 @@ fn mobile_sync() -> Result<(), MobileError> {
     let link = format!("{url}#sha256={}", std::env::var("RIFT_TEST_PIN").unwrap());
     let initial = authorize(&a, link, false)?;
     assert!(!initial.sync_enabled && !initial.paired);
+    assert!(a.resume_automatic()?.is_none() && a.set_auto_sync(true).is_err());
     assert!(a.join("Not allowed".into(), None).is_err());
     let granted = authorize(&a, url.clone(), true)?;
     assert!(granted.sync_enabled && !granted.paired);
     assert!(a.join("owner-desk".into(), None)?.owner);
+    assert!(a.automatic_addresses(vec![], true).is_err());
+    a.set_auto_sync(true)?;
     let item = Address {
         label: "synthetic-host".into(),
         host: "server-1.invalid".into(),
@@ -118,21 +121,34 @@ fn mobile_sync() -> Result<(), MobileError> {
             String::new(),
         )),
     };
-    assert_eq!(
-        a.sync_addresses(vec![item.clone()], true, false, None)?
-            .uploaded,
-        1
-    );
+    let first = a.automatic_addresses(vec![item.clone()], true)?.unwrap();
+    assert_eq!(first.uploaded, 1);
+    a.acknowledge_addresses(first.revision)?;
+    assert!(a.automatic_addresses(vec![item.clone()], false)?.is_none());
+    assert!(!secrets.lock().unwrap()[automatic::SLOT].contains("fixture-mobile-login"));
     let invite = a.invite()?;
     drop(a);
     let a = MobileAccount::new(Box::new(Device(secrets)));
-    assert!(a.resume()?.unwrap().owner);
+    let restored = a.resume_automatic()?.unwrap();
+    assert!(restored.owner && restored.auto_sync);
     let mut b = MobileAccount::new(Box::new(Device(Secrets::default())));
     Arc::get_mut(&mut b).unwrap().client = "rift-ios";
     assert!(authorize(&b, url, true)?.initialized);
     let d = b.join("guest-phone".into(), Some(invite))?;
     assert!(d.paired && !d.owner);
-    let book = b.sync_addresses(vec![], false, false, None)?;
+    b.set_auto_sync(true)?;
+    let book = b.automatic_addresses(vec![], false)?.unwrap();
+    // A lost local save is retried until a successful native import.
+    assert_eq!(
+        b.automatic_addresses(vec![], false)?.unwrap().hosts.len(),
+        1
+    );
+    b.acknowledge_addresses(book.revision)?;
+    let deleted = b.automatic_addresses(vec![], true)?.unwrap();
+    assert!(deleted.hosts.is_empty() && deleted.uploaded == 0);
+    b.set_auto_sync(false)?;
+    assert!(b.automatic_addresses(vec![], true).is_err());
+    b.set_auto_sync(true)?;
     assert_eq!(book.uploaded, 0);
     assert_eq!(book.hosts[0].port, 2222);
     assert_eq!(
@@ -171,7 +187,8 @@ fn mobile_sync() -> Result<(), MobileError> {
         a.sync_addresses(vec![with_key], true, true, None)?.uploaded,
         1
     );
-    let opted_out = b.sync_addresses(vec![], false, false, None)?;
+    let opted_out = b.automatic_addresses(vec![item.clone()], false)?.unwrap();
+    b.acknowledge_addresses(opted_out.revision)?;
     assert!(
         opted_out.hosts[0]
             .login
@@ -192,6 +209,8 @@ fn mobile_sync() -> Result<(), MobileError> {
         String::new(),
         String::new(),
     ));
+    let pending = b.automatic_addresses(vec![changed.clone()], true)?.unwrap();
+    assert_eq!((pending.conflicts, pending.uploaded), (1, 0));
     let review = b.sync_addresses(vec![changed.clone()], true, false, None)?;
     assert!(review.hosts.is_empty() && review.conflicts == 1 && review.uploaded == 0);
     assert!(
@@ -239,8 +258,10 @@ fn mobile_sync() -> Result<(), MobileError> {
     assert!(b.remove_device(phone.id.clone()).is_err());
     assert_eq!(a.remove_device(phone.id)?.peers.len(), 1);
     assert!(b.sync_addresses(vec![], false, false, None).is_err());
+    assert!(b.automatic_addresses(vec![], false).is_err());
     b.sign_out()?;
     a.sign_out()?;
+    assert!(a.resume_automatic()?.is_none());
     assert!(a.resume()?.is_none());
     Ok(())
 }

@@ -143,6 +143,11 @@ internal class SessionModel(app: Application) : AndroidViewModel(app) {
     var session by mutableStateOf<MobileTerminal?>(null)
         private set
     private var canStore = false
+    private var saving = 0
+    private var saveFailed = false
+    var saveSerial = 0L
+        private set
+    val syncReady get() = loaded && canStore && saving == 0 && !saveFailed
     private var reader: Job? = null
 
     init {
@@ -163,11 +168,20 @@ internal class SessionModel(app: Application) : AndroidViewModel(app) {
     private fun persist(next: List<Host>) {
         if (!canStore) return
         saved = next
+        saving++
         viewModelScope.launch {
             vaultLock.lock()
-            try { withContext(Dispatchers.IO) { vault.write(next) } }
-            catch (_: Exception) { message = "设备加密存储不可用，连接未保存" }
-            finally { vaultLock.unlock() }
+            try {
+                withContext(Dispatchers.IO) { vault.write(next) }
+                saveFailed = false
+                saveSerial++
+            } catch (_: Exception) {
+                saveFailed = true
+                message = "设备加密存储不可用，连接未保存"
+            } finally {
+                saving--
+                vaultLock.unlock()
+            }
         }
     }
     suspend fun importAddresses(before: List<Host>, incoming: List<Host>): Int = vaultLock.withLock {

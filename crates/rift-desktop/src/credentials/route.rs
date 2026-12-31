@@ -9,13 +9,18 @@ use std::{
 
 impl CredentialVault {
     fn route_directory(&self) -> Result<Option<PathBuf>, String> {
-        let backend = self.0.lock().map_err(|_| "凭据存储不可用")?;
+        let backend = self.inner.lock().map_err(|_| "凭据存储不可用")?;
         if matches!(&*backend, Backend::Memory(_)) {
             return Ok(None);
         }
-        let dir =
-            directories::ProjectDirs::from("io", "AyasukaRan", "rift").ok_or("无法定位设备目录")?;
-        Ok(Some(dir.data_local_dir().join("reign")))
+        #[cfg(target_os = "macos")]
+        let base = macos::data_directory()?;
+        #[cfg(not(target_os = "macos"))]
+        let base = directories::ProjectDirs::from("io", "AyasukaRan", "rift")
+            .ok_or("无法定位设备目录")?
+            .data_local_dir()
+            .to_owned();
+        Ok(Some(base.join("reign")))
     }
 
     pub fn lock_route(&self) -> Result<Option<File>, String> {

@@ -53,7 +53,7 @@ fn expanded(path: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// Captured only in response to a confirmed, foreground sync. Locked or
+/// Automatic jobs receive a non-interactive scope. Locked or
 /// malformed keychain items are errors, never empty passwords or deletions.
 pub struct CapturedCredentials {
     pub data: Credentials,
@@ -355,6 +355,16 @@ impl CredentialImport {
         Ok(created)
     }
 
+    /// A probe or a reopened, already-current library must not rewrite
+    /// connections.toml or the login identities. Check the captured identities
+    /// even when nothing was staged, to catch edits made during the request.
+    pub fn unchanged(&self, settings: &SettingsStore) -> bool {
+        self.before == self.after
+            && self.written.is_empty()
+            && self.created.is_empty()
+            && settings.settings().login_identities == self.before
+    }
+
     pub fn commit(
         mut self,
         settings: &mut SettingsStore,
@@ -410,11 +420,8 @@ impl CredentialVault {
         old: Option<&StoredLogin>,
         new: Option<&StoredLogin>,
     ) -> Result<(), String> {
-        let mut guard = self.0.lock().map_err(|_| "凭据存储不可用")?;
-        let current = match &*guard {
-            Backend::Memory(m) => m.get(&key.0).cloned(),
-            Backend::System => os::read(key)?,
-        };
+        let mut guard = self.inner.lock().map_err(|_| "凭据存储不可用")?;
+        let current = self.read_raw(&guard, key)?;
         let parsed = current
             .as_deref()
             .map(|s| serde_json::from_slice(s).map(StoredLogin))
@@ -428,21 +435,9 @@ impl CredentialVault {
         }
         if let Some(value) = new {
             let raw = Zeroizing::new(serde_json::to_vec(&value.0).map_err(|_| "无法编码登录信息")?);
-            match &mut *guard {
-                Backend::Memory(m) => {
-                    m.insert(key.0.clone(), raw);
-                    Ok(())
-                }
-                Backend::System => os::write(key, &raw),
-            }
+            self.write_raw(&mut guard, key, Some(raw))
         } else {
-            match &mut *guard {
-                Backend::Memory(m) => {
-                    m.remove(&key.0);
-                    Ok(())
-                }
-                Backend::System => os::delete(key),
-            }
+            self.write_raw(&mut guard, key, None)
         }
     }
 }

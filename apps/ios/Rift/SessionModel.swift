@@ -90,6 +90,8 @@ final class SessionModel: ObservableObject {
     @Published var session: MobileTerminal?
     private var reader: Task<Void, Never>?
     private var canStore = true
+    var syncReady: Bool { canStore }
+    private(set) var saveSerial = 0
     private var recorded = false
 
     init() {
@@ -107,6 +109,7 @@ final class SessionModel: ObservableObject {
         do {
             try HostVault.save(list)
             hosts = list
+            saveSerial += 1
         } catch { self.error = "设备钥匙串不可用，连接未保存" }
     }
     #if RIFT_ONLINE

@@ -13,6 +13,11 @@ pub struct MobileLogin {
     phrase: Zeroizing<String>,
     certificate: String,
 }
+impl MobileLogin {
+    pub(super) fn has_password(&self) -> bool {
+        !self.password.is_empty()
+    }
+}
 #[uniffi::export]
 impl MobileLogin {
     #[uniffi::constructor]
@@ -67,9 +72,9 @@ pub struct CredentialChoice {
     pub prefer_local: bool,
 }
 
-type Endpoint = (String, String, u16);
+pub(super) type Endpoint = (String, String, u16);
 impl Address {
-    fn endpoint(&self) -> Endpoint {
+    pub(super) fn endpoint(&self) -> Endpoint {
         (self.host.to_ascii_lowercase(), self.user.clone(), self.port)
     }
 }
@@ -312,12 +317,31 @@ impl Plan {
 
 pub(super) async fn sync(
     a: &Account,
-    local: Vec<Address>,
+    local: &[Address],
     upload: bool,
     keys: bool,
     choice: Option<CredentialChoice>,
+    checkpoint: Option<&automatic::Checkpoint>,
 ) -> Result<AddressBook> {
     let (mut records, mut creds, mut revision) = a.pull_saved(keys).await?;
+    let filtered;
+    let local = if let Some(base) = checkpoint {
+        ensure!(
+            base.revision.is_none_or(|v| revision >= v),
+            "云端连接库版本已回退，已暂停自动同步"
+        );
+        // A missing remote host or password is not permission to republish
+        // a stale phone copy. Explicit merges retain their original behavior.
+        let present = records
+            .profiles()
+            .iter()
+            .filter_map(|p| address(p).map(|h| (h.endpoint(), creds.logins.contains_key(&p.id))))
+            .collect::<BTreeMap<_, _>>();
+        filtered = base.publishable(local, &present);
+        &filtered
+    } else {
+        local
+    };
     if let Some(c) = &choice {
         ensure!(
             c.revision == revision && (upload || !c.prefer_local),
@@ -327,7 +351,7 @@ pub(super) async fn sync(
     let plan = Plan::make(
         &mut records,
         &mut creds,
-        &local,
+        local,
         upload,
         keys,
         choice.map(|v| v.prefer_local),

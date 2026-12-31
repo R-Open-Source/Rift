@@ -492,6 +492,10 @@ impl RiftApp {
             (Section::Reign, "library-reign", "账号与同步", Icon::Cloud),
         ] {
             let selected = self.ui.library.section == section;
+            #[cfg(feature = "online")]
+            let needs_attention = section == Section::Reign && self.reign.attention();
+            #[cfg(not(feature = "online"))]
+            let needs_attention = false;
             let color = if selected { p.accent } else { p.text_secondary };
             tabs = tabs.child(
                 element(id)
@@ -517,7 +521,7 @@ impl RiftApp {
                         s.child(self.ui.motion.section.marker(section as u64))
                     })
                     .when(!selected, |s| s.hover(move |s| s.bg(p.bg_surface_alt)))
-                    .child(icon.draw(15., color))
+                    .child(icon.draw(15., if needs_attention { p.warning } else { color }))
                     .when(labels, |s| s.child(name))
                     .on_click(cx.listener(move |app, _, window, cx| {
                         match section {

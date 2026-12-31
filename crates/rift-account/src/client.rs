@@ -6,7 +6,7 @@ mod links;
 mod login;
 mod route;
 pub use links::{LinkPreview, ROUTE_DEVICE_SLOT};
-pub use login::{Authorization, Login, Verification};
+pub use login::{Authorization, Login, Verification, channel_unavailable};
 
 use crate::wire::*;
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -152,15 +152,20 @@ impl Account {
     fn service_key(&self) -> Result<Key> {
         self.server.context("请先授权连接库同步")
     }
-    fn slot(&self) -> String {
+    fn device_slot(client: &str, root: &str, namespace: &str, server: &str) -> String {
         // The namespace already covers issuer, subject and personal space.
-        format!(
-            "device-v3-{}-{}-{}-{}",
+        format!("device-v3-{client}-{root}-{namespace}-{server}")
+    }
+    fn slot(&self) -> String {
+        Self::device_slot(
             self.client_id,
             self.trusted_fingerprint(),
-            self.namespace,
-            self.fingerprint()
+            &self.namespace,
+            &self.fingerprint(),
         )
+    }
+    fn legacy_slot(namespace: &str, server: &str) -> String {
+        format!("device-{namespace}-{server}")
     }
     /// A v2 Reign installation can retain the same issuer, user, space and
     /// service identity after import. Prove the old membership to that exact
@@ -170,7 +175,7 @@ impl Account {
         if self.device()?.is_some() {
             return Ok(());
         }
-        let legacy = format!("device-{}-{}", self.namespace, self.fingerprint());
+        let legacy = Self::legacy_slot(&self.namespace, &self.fingerprint());
         let marker = format!("adopted-{legacy}");
         if self.vault.read(&marker)?.is_some() {
             return Ok(());
@@ -497,11 +502,32 @@ impl Account {
         }
         Ok(result)
     }
+    /// A previous merge in a different account or on a different device
+    /// never counts as permission to upload the current local collection.
+    pub fn owns_index(&self, store: &ProfileStore, directory: &Directory) -> bool {
+        directory
+            .devices
+            .iter()
+            .find(|p| p.this_device)
+            .is_some_and(|peer| {
+                store
+                    .sync_index()
+                    .is_some_and(|idx| idx.device == self.index_for(peer.id))
+            })
+    }
+    /// An automatic sync choice belongs to one exact device and trust root.
+    /// The opaque local binding contains no authorization secret.
+    pub fn sync_binding(&self) -> Result<String> {
+        Ok(format!(
+            "{}/{}",
+            self.slot(),
+            fingerprint(&self.member()?.identity.public)
+        ))
+    }
     fn index_id(&self, device: &Device) -> String {
-        format!(
-            "reign/{}/{}",
-            self.namespace,
-            fingerprint(&device.identity.public)
-        )
+        self.index_for(device.identity.public)
+    }
+    fn index_for(&self, public: Key) -> String {
+        format!("reign/{}/{}", self.namespace, fingerprint(&public))
     }
 }

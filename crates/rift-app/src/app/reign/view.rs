@@ -101,6 +101,22 @@ fn fingerprint_panel(label: &str, fp: &str, p: ThemePalette) -> gpui::Div {
 }
 
 impl RiftApp {
+    fn auto_sync_button(
+        &self,
+        p: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let enabled = self.settings.settings().reign_auto_sync;
+        key("reign-auto-sync")
+            .flex()
+            .items_center()
+            .gap(px(7.))
+            .py(px(5.))
+            .cursor_pointer()
+            .child(info("自动同步", p))
+            .child(workspace::motion::switch(if enabled { 1. } else { 0. }, p))
+            .on_click(cx.listener(|app, _, _, cx| app.toggle_auto_sync(cx)))
+    }
     fn public_key_button(
         &self,
         p: ThemePalette,
@@ -178,15 +194,17 @@ impl RiftApp {
             Some(Login::Link(_)) => "确认服务器",
             Some(Login::Verify(_)) => "核对服务器指纹",
             Some(Login::Consent(_)) => "登录并授权",
+            None if state.restore_pending => "恢复已登录账号",
             None => "添加 Reign 服务器",
         };
         pane = pane.child(
             row()
                 .child(symbol(Icon::Cloud, p))
                 .child(title(heading, p).text_size(px(16.)).flex_1())
-                .when(state.request.is_none() && !state.busy(), |v| {
-                    v.child(self.public_key_button(p, cx))
-                }),
+                .when(
+                    state.request.is_none() && !state.busy() && !state.restore_pending,
+                    |v| v.child(self.public_key_button(p, cx)),
+                ),
         );
         if state.busy() {
             return pane;
@@ -194,6 +212,27 @@ impl RiftApp {
         let mut buttons = row().w_full().flex_wrap().justify_end();
         let (id, action) = match &state.request {
             None => {
+                if state.restore_pending {
+                    return pane
+                        .child(info("登录信息仍在本机。请在 macOS 授权窗口中解锁钥匙串，恢复账号后会继续同步。", p))
+                        .child(row().flex_wrap().justify_end()
+                            .child(action_button("reign-use-other", "使用其他账号",false,p,
+                                cx.listener(|app,_,_,cx|{
+                                    app.reign.restore_pending=false;
+                                    app.reign.note.clear();
+                                    app.reign.failed=false;
+                                    app.reign.origin.clear();
+                                    app.focus_reign(cx);
+                                    cx.notify()
+                                })))
+                            .child(action_button(
+                                "reign-unlock",
+                                "解锁并恢复",
+                                true,
+                                p,
+                                cx.listener(|app, _, _, cx| app.restore_reign(true, cx)),
+                            )));
+                }
                 if let Some(public) = &state.route_public {
                     pane = pane.child(self.public_key_view(public, p, cx));
                 }
@@ -366,6 +405,8 @@ impl RiftApp {
                 .max_w(px(512.))
                 .child(self.reign_login_view(p, compact, cx));
         } else if let Some(user) = &state.login {
+            // Periodic revision checks keep the panel layout stable.
+            let show_controls = !state.busy() || state.auto.running;
             let fp = user.fingerprint();
             let mut header = row().flex_wrap().child(symbol(Icon::Identity, p)).child(
                 col()
@@ -374,7 +415,7 @@ impl RiftApp {
                     .child(title(user.name().to_string(), p).text_size(px(16.)))
                     .child(info(user.address().to_string(), p).truncate()),
             );
-            if !state.busy() {
+            if show_controls {
                 header = header
                     .child(self.public_key_button(p, cx))
                     .child(action_button(
@@ -401,7 +442,7 @@ impl RiftApp {
                                     .child(title("连接库同步", p))
                                     .child(info("未开启，连接仅保存在本机", p)),
                             )
-                            .when(!state.busy(), |s| {
+                            .when(show_controls, |s| {
                                 s.child(action_button(
                                     "reign-enable-sync",
                                     "授权同步",
@@ -422,15 +463,28 @@ impl RiftApp {
                             .child(col().flex_1().gap(px(3.)).child(title("连接库", p)).child(
                                 info(format!("端到端加密 · 版本 {}", directory.revision), p),
                             ))
+                            .child(self.auto_sync_button(p, cx))
                             .when(
-                                !state.busy() && state.confirm.is_none() && state.review.is_none(),
+                                show_controls && state.confirm.is_none() && state.review.is_none(),
                                 |s| {
                                     s.child(action_button(
                                         "reign-sync",
-                                        "立即同步",
+                                        if state.auto.running {
+                                            "同步中…"
+                                        } else if state.auto.paused
+                                            && state.failed
+                                            && CredentialVault::requires_unlock(&state.note)
+                                        {
+                                            "解锁并同步"
+                                        } else {
+                                            "立即同步"
+                                        },
                                         true,
                                         p,
                                         cx.listener(|app, _, _, cx| {
+                                            if app.reign.busy() {
+                                                return;
+                                            }
                                             if !app.reign.reviewed || app.reign.include_keys {
                                                 app.reign.confirm = Some(Confirm::Merge);
                                                 cx.notify();
@@ -468,6 +522,8 @@ impl RiftApp {
                                     cx.listener(|app, _, _, cx| {
                                         app.reign.review = None;
                                         app.reign.include_keys = false;
+                                        app.reign.note =
+                                            "已暂缓合并，点击「立即同步」可重新核对".into();
                                         cx.notify()
                                     }),
                                 ))
@@ -491,19 +547,19 @@ impl RiftApp {
                                 )),
                         );
                 } else {
-                    sync = sync.child(info(
-                        "连接、分组、已保存的密码、访问密钥和通用凭据会一起加密同步。",
-                        p,
-                    ));
-                    if !state.busy() && state.confirm.is_none() {
+                    sync = sync.child(info("同步连接、分组及已保存的登录凭据。", p));
+                    if show_controls && state.confirm.is_none() {
                         sync = sync.child(
                             check(
                                 "reign-include-keys",
-                                "本次同步绑定的 SSH 私钥和口令",
+                                "仅本次手动同步包含 SSH 私钥和口令",
                                 state.include_keys,
                                 p,
                             )
                             .on_click(cx.listener(|app, _, _, cx| {
+                                if app.reign.busy() {
+                                    return;
+                                }
                                 app.reign.include_keys = !app.reign.include_keys;
                                 cx.notify();
                             })),
@@ -575,7 +631,7 @@ impl RiftApp {
                         ),
                     );
                 }
-                let enabled = !state.busy() && state.confirm.is_none() && state.review.is_none();
+                let enabled = show_controls && state.confirm.is_none() && state.review.is_none();
                 let mut list =
                     panel(p).child(row().flex_wrap().child(title("同步设备", p).flex_1()).when(
                         enabled,
@@ -636,18 +692,50 @@ impl RiftApp {
                     );
                 }
                 body = body.child(list);
-            } else if !state.busy() {
-                let mut form =
-                    panel(p)
-                        .child(title("加入加密连接库", p))
-                        .child(self.render_col_input_box(
-                            "reign-name",
-                            FocusedTarget::ReignName,
-                            &state.name,
-                            "设备名称",
-                            p,
-                            cx,
-                        ));
+            } else if state.directory_pending {
+                body = body.child(
+                    panel(p).child(
+                        row()
+                            .flex_wrap()
+                            .child(title("连接库", p).flex_1())
+                            .child(self.auto_sync_button(p, cx))
+                            .child(action_button(
+                                "reign-retry",
+                                if CredentialVault::requires_unlock(&state.note) {
+                                    "解锁并重试"
+                                } else {
+                                    "重新连接"
+                                },
+                                true,
+                                p,
+                                cx.listener(|app, _, _, cx| app.run_reign(Action::Refresh, cx)),
+                            )),
+                    ),
+                );
+            } else if show_controls {
+                let mut form = panel(p)
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .child(title("加入加密连接库", p).flex_1())
+                            .child(self.auto_sync_button(p, cx)),
+                    )
+                    .child(info(
+                        if self.settings.settings().reign_auto_sync {
+                            "配对后自动合并连接和已保存的登录凭据，SSH 私钥仅手动同步。"
+                        } else {
+                            "配对后可手动合并连接和登录凭据。"
+                        },
+                        p,
+                    ))
+                    .child(self.render_col_input_box(
+                        "reign-name",
+                        FocusedTarget::ReignName,
+                        &state.name,
+                        "设备名称",
+                        p,
+                        cx,
+                    ));
                 if user.initialized() {
                     form = form
                         .child(info("在主设备的「账号与同步」中复制配对码", p))
@@ -697,7 +785,10 @@ impl RiftApp {
                 );
             }
         }
-        if !state.note.is_empty() || state.authenticating {
+        if (!state.note.is_empty()
+            && !(state.restore_pending && CredentialVault::requires_unlock(&state.note)))
+            || state.authenticating
+        {
             let mut progress = row().flex_wrap().child(
                 info(state.note.clone(), p)
                     .flex_1()

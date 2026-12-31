@@ -76,6 +76,7 @@ class MainActivity : ComponentActivity() {
                         model.message = ""
                     }
                 }
+                ForegroundSync(model)
                 Surface(Modifier.fillMaxSize(), color = Background) {
                     Box(Modifier.safeDrawingPadding().imePadding()) {
                         when {

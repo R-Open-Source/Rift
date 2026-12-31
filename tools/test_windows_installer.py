@@ -39,8 +39,8 @@ class WindowsInstallerTests(unittest.TestCase):
             notice = (self.payload / "Licenses" / name).read_bytes()
             self.assertEqual(notice, bundle.license_bytes(name))
             self.assertIn(license_file.read_bytes(), notice)
-        self.assertIn((bundle.ROOT / "vendor/fonts/NerdFontsSymbolsOnly/LICENSE").read_bytes(),
-                      (self.payload / "Licenses/FiraCode.txt").read_bytes())
+        self.assertIn((bundle.ROOT / "vendor/fonts/JetBrainsMonoNerdFontMono/NERD-FONTS-LICENSE").read_bytes(),
+                      (self.payload / "Licenses/JetBrainsMono.txt").read_bytes())
 
     def test_chinese_messages_are_available_offline(self):
         language = bundle.ROOT / "vendor/inno-setup/ChineseSimplified.isl"

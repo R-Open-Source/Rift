@@ -291,7 +291,7 @@ Powerline 圆角和箭头按字符格绘制。btop 等全屏程序大面积使�
 
 点右下角齿轮，展开「终端字体」。可以搜索本机字体，或切到「推荐」「已导入」。在设置中按 `⌘F` 或 `Ctrl+F` 直接搜索，用上下键预览，按回车或单击应用，按 Esc 收起。终端始终使用字符网格，建议优先选择等宽字体。
 
-应用内置 [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono/releases/tag/v2.304) 和 [Fira Code](https://github.com/tonsky/FiraCode/releases/tag/6.2)，已有同名字体时优先保留系统版本。提示符中的 Windows、文件夹和分支等私用区图标缺字时，应用会尝试内置的 Symbols Nerd Font Mono。无需在系统里换字体，复制内容和终端字符网格保持原样。字体来源和许可见 [vendor/fonts](vendor/fonts/README.md)。
+应用内置 [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono/releases/tag/v2.304) 和 [Fira Code](https://github.com/tonsky/FiraCode/releases/tag/6.2)，已有同名字体时优先保留系统版本。提示符中的 Windows、文件夹和分支等私用区图标缺字时，应用会尝试内置的 JetBrainsMono Nerd Font Mono。无需在系统里换字体，复制内容和终端字符网格保持原样。字体来源和许可见 [vendor/fonts](vendor/fonts/README.md)。
 
 「导入字体」可一次选择多个 TTF / OTF 文件，也可以把它们拖到字体选择区或预览区。导入后启用第一个成功载入的系列，同一系列的不同字重放在一起。单个文件上限 64 MB，已导入字体总计上限 256 MB。应用按内容去重，在 `settings.toml` 旁的 `fonts` 目录保存副本，既不上传也不安装到系统。删除图标仅移除该系列的应用副本。缺失的字体会自动回退。
 

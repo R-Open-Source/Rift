@@ -35,9 +35,9 @@ def license_bytes(name):
     data = LICENSES[name].read_bytes()
     # Earlier updaters accept only these exact archive paths. Keep both
     # font notices intact in the existing font license document.
-    if name == "FiraCode.txt":
-        data += b"\n\nSymbols Nerd Font Mono 3.5.1\n\n"
-        data += (ROOT / "vendor/fonts/NerdFontsSymbolsOnly/LICENSE").read_bytes()
+    if name == "JetBrainsMono.txt":
+        data += b"\n\nJetBrainsMono Nerd Font Mono 3.5.1\n\n"
+        data += (ROOT / "vendor/fonts/JetBrainsMonoNerdFontMono/NERD-FONTS-LICENSE").read_bytes()
     return data
 
 

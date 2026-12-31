@@ -24,7 +24,9 @@ type Batch = Arc<Mutex<Option<Key>>>;
 const ROOT_ACCOUNT: &str = "rift-local-protection-v1";
 const BUSY: &str = "本机凭据库正在使用，请稍后重试";
 const INVALID: &str = "本机凭据校验失败，已保留原数据";
-pub(super) const KEYCHAIN: &str = "需要解锁 macOS 钥匙串，请在账号与同步中授权";
+// Availability checks run in both editions, including before a user
+// signs in. Only the Online account page offers explicit sync actions.
+pub(super) const KEYCHAIN: &str = "macOS 钥匙串需要授权，请解锁后重试";
 const IO: &str = "无法读写本机加密凭据，请检查磁盘和权限";
 
 // SecKeychainSetUserInteractionAllowed is process-wide, not a per-query

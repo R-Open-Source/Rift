@@ -63,6 +63,7 @@ fn background_guard_does_not_leak_ui_state_on_failure() {
         Err("denied".into())
     });
     assert_eq!(result, Err(KEYCHAIN.into()));
+    assert!(!KEYCHAIN.contains("账号与同步"));
     assert_eq!(SecKeychain::user_interaction_allowed().unwrap(), before);
 }
 

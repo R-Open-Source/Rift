@@ -2,8 +2,10 @@
 //! a device key authorizes the device, and a separate group key opens data.
 #[cfg(test)]
 mod integration;
+mod links;
 mod login;
 mod route;
+pub use links::{LinkPreview, ROUTE_DEVICE_SLOT};
 pub use login::{Authorization, Login, Verification};
 
 use crate::wire::*;
@@ -30,6 +32,11 @@ const NO_DEVICE: &str = "请先将这台设备加入同步空间";
 
 pub trait Vault: Send + Sync {
     /// Slots are scoped separately from SSH logins. Only OS protected storage is allowed.
+    /// Desktop implementations additionally exclude other processes. The mobile
+    /// host keeps its private storage in one application process.
+    fn lock_route(&self) -> Result<Option<std::fs::File>> {
+        Ok(None)
+    }
     fn read(&self, slot: &str) -> Result<Option<Zeroizing<String>>>;
     fn write(&self, slot: &str, secret: Option<&str>) -> Result<()>;
 }

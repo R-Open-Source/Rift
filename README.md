@@ -123,7 +123,9 @@ Rift 用内置客户端建立 SSH 连接。桌面版读取已有的 `~/.ssh/know
 
 ## 账号与连接库同步
 
-Rift 0.3.0 起，Online 直接使用 Reign 的 Route 原生登录。在「连接中心 → 账号与同步」输入 `route://主机:8788`，首次连接时用管理员提供的 SHA-256 指纹验证服务器，再在 Rift 中登录。默认只登录账号。选择「同时授权连接库同步」或登录后点「授权同步」，才会请求连接库权限。加入加密连接库不会自动上传，首次手动合并需要确认。
+Rift 0.5.0 的 Online 版在「连接中心 → 账号与同步」支持粘贴完整的 Route 链接。Android 和 iOS 也可以扫描管理员出示的二维码或从图片识别。通用码包含服务器地址和 SHA-256 指纹。使用设备专属码时，先点「设备公钥」复制本机公钥给管理员，再用同一台设备接收专属码。先确认来源和目标，验证成功后才会显示账号与密码。仍可手动填写 `route://主机:8788` 并单独核对管理员提供的指纹。
+
+默认只登录账号。选择「同时授权连接库同步」或登录后点「授权同步」，才会请求连接库权限。加入加密连接库不会自动上传，首次手动合并需要确认。
 
 **从 0.4.0 起，手动同步会包含已保存的连接密码、S3 访问密钥、会话令牌和通用凭据。** 发送端先加密，接收端验证后写入本机系统凭据库。SSH 私钥及口令默认不参与同步。需要时，发送端和接收端分别勾选「本次同步绑定的 SSH 私钥和口令」。请先核对已配对设备，再确认同步。请将同一空间的设备都升级到 0.4.0 或更高版本，旧版不能读取含凭据的新文档。
 
@@ -289,7 +291,7 @@ Powerline 圆角和箭头按字符格绘制。btop 等全屏程序大面积使�
 
 点右下角齿轮，展开「终端字体」。可以搜索本机字体，或切到「推荐」「已导入」。在设置中按 `⌘F` 或 `Ctrl+F` 直接搜索，用上下键预览，按回车或单击应用，按 Esc 收起。终端始终使用字符网格，建议优先选择等宽字体。
 
-应用内置 [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono/releases/tag/v2.304) 和 [Fira Code](https://github.com/tonsky/FiraCode/releases/tag/6.2)，已有同名字体时优先保留系统版本。字体来源和许可见 [vendor/fonts](vendor/fonts/README.md)。
+应用内置 [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono/releases/tag/v2.304) 和 [Fira Code](https://github.com/tonsky/FiraCode/releases/tag/6.2)，已有同名字体时优先保留系统版本。提示符中的 Windows、文件夹和分支等私用区图标缺字时，应用会尝试内置的 Symbols Nerd Font Mono。无需在系统里换字体，复制内容和终端字符网格保持原样。字体来源和许可见 [vendor/fonts](vendor/fonts/README.md)。
 
 「导入字体」可一次选择多个 TTF / OTF 文件，也可以把它们拖到字体选择区或预览区。导入后启用第一个成功载入的系列，同一系列的不同字重放在一起。单个文件上限 64 MB，已导入字体总计上限 256 MB。应用按内容去重，在 `settings.toml` 旁的 `fonts` 目录保存副本，既不上传也不安装到系统。删除图标仅移除该系列的应用副本。缺失的字体会自动回退。
 
@@ -416,4 +418,4 @@ tools/bundle.py        # 打包桌面应用
 
 Copyright © 2026 AyasukaRan · [GNU AGPL v3.0](LICENSE) (AGPL-3.0-only)
 
-Rift 采用系列 [ROUTE-EXCEPTION](ROUTE-EXCEPTION)，允许链接未修改的官方 Route Runtime。Online 客户端和受管服务使用 [Route v1.0.0-pre.2](docs/route/UPSTREAM)，随附[二进制许可](docs/route/BINARY-LICENSE)和[第三方声明](docs/route/THIRD-PARTY-NOTICES)。
+Rift 采用系列 [ROUTE-EXCEPTION](ROUTE-EXCEPTION)，允许链接未修改的官方 Route Runtime。Online 客户端和受管服务使用 [Route v1.0.0-pre.3](docs/route/UPSTREAM)，随附[二进制许可](docs/route/BINARY-LICENSE)和[第三方声明](docs/route/THIRD-PARTY-NOTICES)。

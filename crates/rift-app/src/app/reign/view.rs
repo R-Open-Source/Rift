@@ -81,7 +81,90 @@ fn symbol(icon: Icon, p: ThemePalette) -> gpui::Div {
         .child(icon.draw(18., p.accent))
 }
 
+fn fingerprint_panel(label: &str, fp: &str, p: ThemePalette) -> gpui::Div {
+    let mut lines = col()
+        .p(px(11.))
+        .rounded(px(7.))
+        .bg(p.bg_window)
+        .gap(px(5.))
+        .child(info(label.to_owned(), p).text_size(px(11.)));
+    for segment in fp.as_bytes().chunks(32) {
+        lines = lines.child(
+            div()
+                .font_family("JetBrains Mono")
+                .text_size(px(12.))
+                .text_color(p.text_primary)
+                .child(String::from_utf8_lossy(segment).into_owned()),
+        );
+    }
+    lines
+}
+
 impl RiftApp {
+    fn public_key_button(
+        &self,
+        p: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        key("reign-public-key")
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .px(px(8.))
+            .py(px(6.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .text_size(px(12.))
+            .text_color(p.accent)
+            .hover(move |s| s.bg(p.accent_soft))
+            .child(Icon::Key.draw(14., p.accent))
+            .child(if self.reign.route_public.is_some() {
+                "收起公钥"
+            } else {
+                "设备公钥"
+            })
+            .on_click(cx.listener(|app, _, _, cx| app.show_route_public(cx)))
+    }
+    fn public_key_view(&self, public: &str, p: ThemePalette, cx: &mut Context<Self>) -> gpui::Div {
+        let copy = public.to_owned();
+        col()
+            .p(px(12.))
+            .rounded(px(8.))
+            .bg(p.bg_window)
+            .gap(px(6.))
+            .child(
+                row()
+                    .child(title("本机 Route 公钥", p))
+                    .child(div().flex_1())
+                    .child(
+                        key("reign-copy-public")
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .text_size(px(12.))
+                            .text_color(p.accent)
+                            .child(Icon::Copy.draw(14., p.accent))
+                            .child("复制公钥")
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                    copy.clone(),
+                                ));
+                                app.reign.note = "已复制设备公钥".into();
+                                app.reign.failed = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                info(public.to_owned(), p)
+                    .font_family("JetBrains Mono")
+                    .text_size(px(12.))
+                    .text_color(p.text_primary),
+            )
+            .child(info("将公钥交给管理员，获取这台设备的专属码。", p))
+    }
+
     fn reign_login_view(
         &self,
         p: ThemePalette,
@@ -91,14 +174,19 @@ impl RiftApp {
         let state = &self.reign;
         let mut pane = panel(p).p(px(if compact { 16. } else { 22. })).gap(px(14.));
         let heading = match &state.request {
+            Some(Login::Link(l)) if l.switching() => "确认切换服务器",
+            Some(Login::Link(_)) => "确认服务器",
             Some(Login::Verify(_)) => "核对服务器指纹",
             Some(Login::Consent(_)) => "登录并授权",
-            None => "Reign 账号",
+            None => "添加 Reign 服务器",
         };
         pane = pane.child(
             row()
                 .child(symbol(Icon::Cloud, p))
-                .child(title(heading, p).text_size(px(16.))),
+                .child(title(heading, p).text_size(px(16.)).flex_1())
+                .when(state.request.is_none() && !state.busy(), |v| {
+                    v.child(self.public_key_button(p, cx))
+                }),
         );
         if state.busy() {
             return pane;
@@ -106,15 +194,29 @@ impl RiftApp {
         let mut buttons = row().w_full().flex_wrap().justify_end();
         let (id, action) = match &state.request {
             None => {
+                if let Some(public) = &state.route_public {
+                    pane = pane.child(self.public_key_view(public, p, cx));
+                }
                 pane = pane
-                    .child(self.render_col_input_box(
-                        "reign-origin",
-                        FocusedTarget::ReignOrigin,
-                        &state.origin,
-                        "route://主机:8788",
-                        p,
-                        cx,
-                    ))
+                    .child(
+                        row()
+                            .w_full()
+                            .child(col().flex_1().child(self.render_col_input_box(
+                                "reign-origin",
+                                FocusedTarget::ReignOrigin,
+                                &state.origin,
+                                "Route 地址或完整链接",
+                                p,
+                                cx,
+                            )))
+                            .child(action_button(
+                                "reign-paste",
+                                "粘贴",
+                                false,
+                                p,
+                                cx.listener(|app, _, _, cx| app.paste_route(cx)),
+                            )),
+                    )
                     .child(
                         check(
                             "reign-sync-opt-in",
@@ -127,7 +229,7 @@ impl RiftApp {
                             cx.notify();
                         })),
                     );
-                if !state.origin.trim().is_empty() {
+                if Login::can_recheck(&state.origin) {
                     buttons = buttons.child(
                         key("reign-recheck")
                             .cursor_pointer()
@@ -147,26 +249,29 @@ impl RiftApp {
                 ));
                 ("reign-login", "继续")
             }
+            Some(Login::Link(link)) => {
+                let (kind, caption) = if link.is_device() {
+                    ("设备专属码 · 入口 ID", "配对指纹 · SHA-256")
+                } else {
+                    ("通用码 · 服务器地址", "根证书指纹 · SHA-256")
+                };
+                pane = pane
+                    .child(
+                        col().gap(px(4.)).child(info(kind, p)).child(
+                            div()
+                                .text_size(px(14.))
+                                .text_color(p.text_primary)
+                                .child(link.destination().to_owned()),
+                        ),
+                    )
+                    .child(fingerprint_panel(caption, link.fingerprint(), p))
+                    .child(info("请核对目标，仅在链接来自可信管理员时继续。", p));
+                ("reign-confirm-link", "信任并继续")
+            }
             Some(Login::Verify(candidate)) => {
-                let fp = candidate.fingerprint();
-                let mut lines = col()
-                    .p(px(11.))
-                    .rounded(px(7.))
-                    .bg(p.bg_window)
-                    .gap(px(5.))
-                    .child(info("SHA-256", p).text_size(px(11.)));
-                for segment in fp.as_bytes().chunks(32) {
-                    lines = lines.child(
-                        div()
-                            .font_family("JetBrains Mono")
-                            .text_size(px(12.))
-                            .text_color(p.text_primary)
-                            .child(String::from_utf8_lossy(segment).into_owned()),
-                    );
-                }
                 pane = pane
                     .child(title(state.origin.trim().to_owned(), p))
-                    .child(lines)
+                    .child(fingerprint_panel("SHA-256", &candidate.fingerprint(), p))
                     .child(info(
                         "向管理员索取指纹，或在服务器上运行 reign route-info。",
                         p,
@@ -270,15 +375,20 @@ impl RiftApp {
                     .child(info(user.address().to_string(), p).truncate()),
             );
             if !state.busy() {
-                header = header.child(action_button(
-                    "reign-logout",
-                    "退出登录",
-                    false,
-                    p,
-                    cx.listener(|app, _, _, cx| app.run_reign(Action::Logout, cx)),
-                ));
+                header = header
+                    .child(self.public_key_button(p, cx))
+                    .child(action_button(
+                        "reign-logout",
+                        "退出登录",
+                        false,
+                        p,
+                        cx.listener(|app, _, _, cx| app.run_reign(Action::Logout, cx)),
+                    ));
             }
             body = body.child(header);
+            if let Some(public) = &state.route_public {
+                body = body.child(self.public_key_view(public, p, cx));
+            }
             if !user.sync_enabled() {
                 body = body.child(
                     panel(p).child(

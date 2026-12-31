@@ -4,7 +4,12 @@
 
 ## 可选的 Reign 账号
 
-两种发行版本都可以从手机独立连接 SSH。Offline 不链接 Reign。Online 的主机页右上角有账号图标。填写 `route://主机:8788`，先核对管理员提供的服务器指纹，再在应用内登录。同步授权默认关闭。启用后再设为首台设备或加入现有加密连接库，手动取回或合并连接和凭据。详见 [Reign 部署与权限](reign.md)。
+两种发行版本都可以从手机独立连接 SSH。Offline 不链接 Reign。Online 的主机页右上角有账号图标。点开后可以粘贴管理员给的完整 Route 链接，或选择「扫码添加」。相机只在扫码时使用。没有相机或未授予权限时，可以选择「从图片识别」。二维码在本机识别。Offline 版不请求相机权限。
+
+- 通用码会显示目标地址和根证书 SHA-256 指纹。使用专属码前，在本机点「设备公钥 → 复制公钥」交给管理员。管理员为这台设备签发后，扫码确认入口 ID 和配对指纹。不要把本机私钥、账号密码或连接库配对码交给管理员。
+- 核对信息与来源后点「信任并继续」。仍可只填 `route://主机:8788`，手动核对管理员从独立渠道提供的指纹。验证通过后再输入账号和密码。
+
+同步授权默认关闭。启用后再设为首台设备或加入现有加密连接库，手动取回或合并连接和凭据。详见 [Reign 部署与权限](reign.md)。
 
 从 0.4.0 起，「取回连接」会取回直连 SSH 配置和保存的密码，不上传手机记录。「合并连接」会在确认后将本机新增的直连 SSH 和保存的凭据端到端加密同步。SSH 私钥、用户证书和口令默认关闭，需要在两端分别勾选本次同步。请先核对已配对设备。密码或密钥冲突需要确认，重复目标会跳过。手机不上传删除操作，也不修改跳板机、SMB、S3 和通用凭据。首次登录仍需核对主机指纹。验证码、Reign 登录令牌和终端内容不会写入连接库。退出账号会保留本机记录。
 
@@ -39,7 +44,7 @@ gradle -p apps/android :app:testDebugUnitTest :app:assembleDebug
 
 ### Android 发布签名
 
-公开安装包为 `Rift-<版本>-android-arm64.apk`。发布证书的 SHA-256 指纹见 [release-cert.sha256](../apps/android/release-cert.sha256)。这与 APK 文件的 SHA-256 不同。Android 通过签名识别同一个应用，升级时要沿用同一份签名。
+公开安装包为 `Rift-<版本>-Online-android-arm64.apk` 和 `Rift-<版本>-Offline-android-arm64.apk`。发布证书的 SHA-256 指纹见 [release-cert.sha256](../apps/android/release-cert.sha256)。这与 APK 文件的 SHA-256 不同。Android 通过签名识别同一个应用，升级时要沿用同一份签名。
 
 发布 Mac 使用本地的 `RiftAndroidSigner` 和登录钥匙串，CI 测试开发包并检查未签名发行包的对齐。私钥和口令均不上传。发布者先运行 `tools/mobile.sh android` 和 `gradle -p apps/android :app:testDebugUnitTest :app:assembleRelease`，再运行 `tools/package-android.sh offline` 或 `tools/package-android.sh online`。每一版都需先运行对应的 `tools/mobile.sh android offline` 或 `tools/mobile.sh android online` 并重新执行 Gradle。脚本会在签名前检查对齐，签名后验证 APK 和发布证书，把安装包写入 `target/release/updates`。首次生成签名的工具源码为 [sign-android.swift](../tools/sign-android.swift)，已有发行密钥时不可重新初始化。
 

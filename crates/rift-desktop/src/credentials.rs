@@ -1,5 +1,7 @@
 //! Connection credentials live in the operating system's secret store. Neither
 //! the keychain item name nor the profile file contains a password or access ID.
+#[cfg(feature = "online")]
+mod route;
 use rift_core::{ConnectionConfig, ConnectionProfile, SessionAuth, SshAuth};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

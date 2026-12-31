@@ -27,7 +27,16 @@ impl AccountStorage for Device {
 
 fn authorize(a: &MobileAccount, url: String, sync: bool) -> Result<AccountInfo, MobileError> {
     let mut next = a.begin_login(url, sync, false)?;
-    if next.verify {
+    if let Some(link) = next.link {
+        assert!(!link.device && next.verified_address.is_none());
+        assert!(next.permissions.is_empty());
+        assert!(a.approve_login("admin".into(), "not-sent".into()).is_err());
+        next = a.confirm_link()?;
+        assert_eq!(
+            next.verified_address.as_deref(),
+            Some(link.destination.as_str())
+        );
+    } else if next.verify {
         assert!(next.permissions.is_empty());
         assert!(a.approve_login("admin".into(), "not-sent".into()).is_err());
         next = a.verify_server(std::env::var("RIFT_TEST_PIN").unwrap())?;
@@ -39,6 +48,42 @@ fn authorize(a: &MobileAccount, url: String, sync: bool) -> Result<AccountInfo, 
         "admin".into(),
         std::fs::read_to_string(root.join("admin.secret")).unwrap(),
     )
+}
+
+#[test]
+fn scanned_input_never_probes_or_signs_in_without_confirmation() -> Result<(), MobileError> {
+    let storage = Secrets::default();
+    let app = MobileAccount::new(Box::new(Device(storage.clone())));
+    let base = "route://fixture.invalid";
+    let pin = "cd".repeat(32);
+    let raw = format!("{base}#sha256={pin}");
+    assert!(app.can_recheck(base.into()));
+    assert!(!app.can_recheck(raw.clone()));
+    for invalid in [
+        base.to_owned(),
+        format!("{base}#unknown={pin}"),
+        format!("{raw}&x=1"),
+    ] {
+        assert!(app.preview_link(invalid, false).is_err());
+    }
+    let preview = app.preview_link(raw, false)?;
+    let target = preview.link.unwrap();
+    assert_eq!(target.destination, format!("{base}:8788"));
+    assert!(!target.device && !target.switching);
+    assert_eq!(preview.fingerprint, pin);
+    assert!(preview.permissions.is_empty() && preview.verified_address.is_none());
+    assert!(app.verify_server(pin).is_err());
+    assert!(app.approve_login("demo".into(), "unused".into()).is_err());
+    app.cancel_login();
+    assert!(app.confirm_link().is_err());
+    assert!(storage.lock().unwrap().is_empty());
+    let key = app.route_public_key()?;
+    assert_eq!(key.len(), 43);
+    drop(app);
+    let reopened = MobileAccount::new(Box::new(Device(storage)));
+    assert_eq!(reopened.route_public_key()?, key);
+    assert!(reopened.saved_address()?.is_empty());
+    Ok(())
 }
 
 #[test]
@@ -54,7 +99,8 @@ fn mobile_sync() -> Result<(), MobileError> {
         a.verify_server(std::env::var("RIFT_TEST_PIN").unwrap())
             .is_err()
     );
-    let initial = authorize(&a, url.clone(), false)?;
+    let link = format!("{url}#sha256={}", std::env::var("RIFT_TEST_PIN").unwrap());
+    let initial = authorize(&a, link, false)?;
     assert!(!initial.sync_enabled && !initial.paired);
     assert!(a.join("Not allowed".into(), None).is_err());
     let granted = authorize(&a, url.clone(), true)?;

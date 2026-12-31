@@ -8,6 +8,8 @@ use gpui::{PathPromptOptions, ScrollStrategy, TextSystem, UniformListScrollHandl
 use std::borrow::Cow;
 use store::CustomFont;
 
+const SYMBOLS: &[u8] =
+    include_bytes!("../../../../vendor/fonts/NerdFontsSymbolsOnly/SymbolsNerdFontMono-Regular.ttf");
 const BUILTINS: &[(&str, &[&[u8]])] = &[
     (
         "JetBrains Mono",
@@ -29,11 +31,19 @@ const BUILTINS: &[(&str, &[&[u8]])] = &[
 
 pub(super) fn register_bundled(system: &TextSystem) -> Vec<String> {
     let before = system.all_font_names();
-    let missing = BUILTINS
+    // A symbol face can supply a missing prompt glyph, but is not a
+    // complete font for terminal text or a selectable primary family.
+    let mut missing = BUILTINS
         .iter()
         .filter(|(name, _)| !before.iter().any(|f| f.eq_ignore_ascii_case(name)))
         .flat_map(|(_, faces)| faces.iter().map(|&face| Cow::Borrowed(face)))
         .collect::<Vec<_>>();
+    if !before
+        .iter()
+        .any(|n| n.eq_ignore_ascii_case(crate::terminal_view::SYMBOLS))
+    {
+        missing.push(Cow::Borrowed(SYMBOLS));
+    }
     if missing.is_empty() || system.add_fonts(missing).is_err() {
         before
     } else {
@@ -98,6 +108,8 @@ impl Fonts {
         names.extend(self.imported.iter().map(|f| f.family.clone()));
         names.sort_unstable();
         names.dedup();
+        // The symbol companion is not a text font and cannot be a primary face.
+        names.retain(|n| !n.eq_ignore_ascii_case(crate::terminal_view::SYMBOLS));
         self.families = names
             .into_iter()
             .filter(|n| !n.trim().is_empty() && !n.starts_with(['.', '@']) && n != "LastResort")
@@ -239,7 +251,15 @@ impl RiftApp {
                 app.fonts.imported = report.files;
                 app.fonts.rebuild();
                 app.fonts.reset_search();
-                let names: Vec<_> = app.fonts.families.iter().map(|f| f.name.clone()).collect();
+                let mut names: Vec<_> = app.fonts.families.iter().map(|f| f.name.clone()).collect();
+                if app
+                    .fonts
+                    .standard
+                    .iter()
+                    .any(|n| n == crate::terminal_view::SYMBOLS)
+                {
+                    names.push(crate::terminal_view::SYMBOLS.into());
+                }
                 app.terminal_view_state.borrow_mut().update_fonts(&names);
                 let configured = &app.settings.settings().embedded_font_family;
                 let resolved = resolve_terminal_font_family(configured, &names);

@@ -115,6 +115,8 @@ jobs:
         shell: pwsh
         timeout-minutes: 3
         run: ./tools/check-windows-frame.ps1 -Executable ./target/debug/rift.exe
+      - name: Check Windows prompt glyphs in DirectWrite
+        run: cargo test --locked -p rift-app --lib --features online windows_prompt_symbols_use_nonzero_directwrite_glyphs
       - name: Check Windows hardware summary
         shell: powershell
         timeout-minutes: 2

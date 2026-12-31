@@ -5,6 +5,10 @@ use connection_order::ConnectionName;
 mod control;
 mod files;
 mod fonts;
+#[cfg(all(test, windows))]
+pub(crate) fn register_prompt_test_fonts(system: &gpui::TextSystem) -> Vec<String> {
+    fonts::register_bundled(system)
+}
 use crate::file_browser::{FileBrowser, FilePane, LEFT, Navigation, RIGHT};
 use files::FileUi;
 mod host;

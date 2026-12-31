@@ -1,9 +1,8 @@
 //! Reign v3. A certificate probe cannot collect credentials. A password is
 //! accepted only by a single-use, pinned login with a visible consent form.
 use super::*;
-use reign_client::{NativeLogin, PairingCandidate, TrustedServer};
+use reign_client::{NativeLogin, PairingCandidate};
 
-const TRUST: &str = "trust-route-v3";
 const BASIC: &[&str] = &["profile", "offline_access"];
 const LIBRARY: &[&str] = &[
     "profile",
@@ -18,6 +17,8 @@ const LIBRARY: &[&str] = &[
 struct Saved {
     client: String,
     root: String,
+    #[serde(default)]
+    address: Option<String>,
     issuer: String,
     subject: String,
     namespace: String,
@@ -56,12 +57,14 @@ impl Expected<'_> {
 }
 
 pub enum Login {
+    Link(Box<LinkPreview>),
     Verify(Verification),
     Consent(Box<Authorization>),
 }
 pub struct Verification {
     id: &'static str,
     candidate: PairingCandidate,
+    recheck: bool,
     vault: Arc<dyn Vault>,
     sync: bool,
 }
@@ -75,22 +78,6 @@ pub struct Authorization {
     upgrade: Option<Arc<Account>>,
 }
 
-fn trusted(vault: &dyn Vault) -> Result<Option<TrustedServer>> {
-    vault
-        .read(TRUST)?
-        .map(|s| {
-            serde_json::from_str(&s).map_err(|_| anyhow!("无法读取 Reign 信任记录，请重新核对指纹"))
-        })
-        .transpose()
-}
-fn native(server: TrustedServer, id: &'static str) -> Result<NativeClient> {
-    ensure!(CLIENTS.contains(&id), "不支持的 Reign 客户端");
-    let client =
-        NativeClient::new(server, id).map_err(|_| anyhow!("Reign 信任记录无效，请重新核对指纹"))?;
-    #[cfg(test)]
-    let client = client.tcp_only(std::env::var_os("RIFT_TEST_TCP").is_some());
-    Ok(client)
-}
 fn renew_at(tokens: &Tokens) -> Result<Instant> {
     let expiry = tokens.expires_in().context("缺少 Reign 授权有效期")?;
     ensure!(
@@ -113,10 +100,8 @@ impl Verification {
         );
         // The only source of expected is the user's independent pin field.
         let server = self.candidate.verify(expected)?;
-        let client = native(server, self.id)?;
-        self.vault
-            .write(TRUST, Some(&serde_json::to_string(client.server())?))?;
-        Authorization::begin(self.id, client, self.vault, self.sync, None).await
+        let client = links::native(server, self.id)?;
+        Authorization::direct(self.id, client, self.vault, self.sync, self.recheck).await
     }
 }
 impl Login {
@@ -128,19 +113,20 @@ impl Login {
         recheck: bool,
     ) -> Result<Self> {
         let address = address.trim();
-        ensure!(
-            CLIENTS.contains(&id) && address.starts_with("route://") && address.len() <= 512,
-            "请输入 route://主机:端口"
-        );
-        if !recheck
-            && let Some(server) = trusted(&*vault)?
-            && address == server.address()
-        {
-            // A changed certificate must stop the request; never fall back
-            // to discovery or to a browser on a failed authenticated connection.
-            return Authorization::begin(id, native(server, id)?, vault, sync, None).await;
+        ensure!(CLIENTS.contains(&id), "不支持的 Reign 客户端");
+        if address.contains('#') {
+            ensure!(!recheck, "重新核对指纹时请只填写服务器地址");
+            return Self::preview(id, address, vault, sync);
         }
-        let candidate = NativeClient::discover(address)
+        let address = links::target(address)?;
+        if recheck {
+            ensure!(Self::can_recheck(&address), "请使用新的设备专属码更新入口");
+        } else if let Some(client) = links::stored(id, &*vault, &address).await? {
+            let step = Authorization::begin(id, client, vault.clone(), sync, None).await?;
+            links::select(&*vault, &address)?;
+            return Ok(step);
+        }
+        let candidate = NativeClient::discover(&address)
             .await
             .map_err(|_| anyhow!("无法读取服务器指纹，请检查 Route 地址和 TCP 端口"))?;
         Ok(Self::Verify(Verification {
@@ -148,6 +134,7 @@ impl Login {
             candidate,
             vault,
             sync,
+            recheck,
         }))
     }
     pub async fn enable_sync(account: Arc<Account>) -> Result<Self> {
@@ -169,7 +156,21 @@ impl Login {
 }
 
 impl Authorization {
-    async fn begin(
+    pub(super) async fn direct(
+        id: &'static str,
+        client: NativeClient,
+        vault: Arc<dyn Vault>,
+        sync: bool,
+        recheck: bool,
+    ) -> Result<Login> {
+        let step = Self::begin(id, client.clone(), vault.clone(), sync, None).await?;
+        if let Err(e) = links::remember_direct(&*vault, client.server(), recheck).await {
+            step.cancel().await;
+            return Err(e);
+        }
+        Ok(step)
+    }
+    pub(super) async fn begin(
         id: &'static str,
         client: NativeClient,
         vault: Arc<dyn Vault>,
@@ -269,7 +270,12 @@ impl Saved {
         serde_json::from_str(raw).map_err(|_| anyhow!("无法恢复授权，请重新登录"))
     }
     fn matches(&self, client: &NativeClient, id: &str) -> bool {
-        self.client == id && self.root == client.server().fingerprint()
+        self.client == id
+            && self.root == client.server().fingerprint()
+            && self
+                .address
+                .as_deref()
+                .is_none_or(|address| address == client.server().address())
     }
     async fn rotate(&mut self, client: &NativeClient, vault: &dyn Vault) -> Result<Grant> {
         // Consume once before going on the wire. If the response is lost
@@ -295,16 +301,13 @@ impl Saved {
 }
 
 impl Account {
-    pub fn last_address(vault: &dyn Vault) -> Result<Option<String>> {
-        Ok(trusted(vault)?.map(|s| s.address().to_owned()))
-    }
     pub async fn restore(id: &'static str, vault: Arc<dyn Vault>) -> Result<Option<Self>> {
         // Never send a legacy Portal refresh token over a new connection.
         let Some(raw) = vault.read(LOGIN)? else {
             return Ok(None);
         };
         let mut previous = Saved::decode(&raw)?;
-        let client = native(trusted(&*vault)?.context("请重新核对 Reign 指纹")?, id)?;
+        let client = links::restore(id, &*vault, previous.address.as_deref()).await?;
         ensure!(previous.matches(&client, id), MISMATCH);
         let fresh = previous.rotate(&client, &*vault).await?;
         let result = Self::authorized(
@@ -359,6 +362,7 @@ impl Account {
             let saved = Saved {
                 client: id.into(),
                 root: client.server().fingerprint().to_owned(),
+                address: Some(client.server().address().into()),
                 issuer: profile.issuer,
                 subject: profile.sub,
                 namespace,

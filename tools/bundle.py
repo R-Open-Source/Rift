@@ -31,6 +31,25 @@ LICENSES = {
 EDITIONS = ("offline", "online")
 
 
+def license_bytes(name):
+    data = LICENSES[name].read_bytes()
+    # Earlier updaters accept only these exact archive paths. Keep both
+    # font notices intact in the existing font license document.
+    if name == "FiraCode.txt":
+        data += b"\n\nSymbols Nerd Font Mono 3.5.1\n\n"
+        data += (ROOT / "vendor/fonts/NerdFontsSymbolsOnly/LICENSE").read_bytes()
+    return data
+
+
+def install_licenses(folder):
+    folder.mkdir(parents=True, exist_ok=True)
+    for name in LICENSES:
+        dest = folder / name
+        temp = dest.with_name(f".{name}.{os.getpid()}.new")
+        temp.write_bytes(license_bytes(name))
+        temp.replace(dest)
+
+
 def verify_version(build, edition):
     """Do not label an out-of-date executable with the workspace version."""
     binary = build / ("rift.exe" if sys.platform == "win32" else "rift")
@@ -82,8 +101,8 @@ def update_asset(build, bundle=None, local_build=None, *, edition="online"):
             else:
                 exe = "rift.exe" if sys.platform == "win32" else "rift"
                 archive.write(build / exe, exe)
-                for name, source in LICENSES.items():
-                    archive.write(source, f"Licenses/{name}")
+                for name in LICENSES:
+                    archive.writestr(f"Licenses/{name}", license_bytes(name))
         manifest = Path(temp) / "manifest.json"
         digest = hashlib.sha256()
         with staged.open("rb") as stream:
@@ -128,8 +147,7 @@ def package_mac(build, *, stage_update=False, release_asset=False, edition="onli
         staged = Path(temp) / "Rift.app"
         app = staged / "Contents"
         install(build / "rift", app / "MacOS" / "rift")
-        for name, source in LICENSES.items():
-            install(source, app / "Resources/Licenses" / name)
+        install_licenses(app / "Resources/Licenses")
         info = dict(
             CFBundleDisplayName="Rift", CFBundleExecutable="rift",
             CFBundleIdentifier=BUNDLE_ID, CFBundleName="Rift",
@@ -201,8 +219,7 @@ def build(args, edition):
     elif args.update_asset:
         dest = update_asset(out, edition=edition)
     else:
-        for name, source in LICENSES.items():
-            install(source, out / "Licenses" / name)
+        install_licenses(out / "Licenses")
         dest = out
     if args.update_asset:
         verify_archive(dest)

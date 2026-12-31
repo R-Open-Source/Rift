@@ -43,7 +43,12 @@ jobs:
           test "$(/usr/libexec/PlistBuddy -c 'Print MinimumOSVersion' "$app/Info.plist")" = "17.0"
           version=$(awk -F'"' '/^version = /{print $2;exit}' Cargo.toml)
           test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Info.plist")" = "$version"
-      - name: Verify direct SSH and saved login in the iOS Simulator
+          if [[ "${{ matrix.edition }}" == online ]]; then
+            test -n "$(/usr/libexec/PlistBuddy -c 'Print NSCameraUsageDescription' "$app/Info.plist")"
+          else
+            ! /usr/libexec/PlistBuddy -c 'Print NSCameraUsageDescription' "$app/Info.plist" 2>/dev/null || exit 1
+          fi
+      - name: Verify SSH, saved login and optional Route controls in the iOS Simulator
         run: |
           set -euo pipefail
           python3 -m pip install --disable-pip-version-check asyncssh==2.24.2
@@ -127,3 +132,9 @@ jobs:
           release=apps/android/app/build/outputs/apk/release/app-release-unsigned.apk
           "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$release"
           test "$(unzip -p "$release" assets/rift-edition)" = "${{ matrix.edition }}"
+          permissions=$("$ANDROID_HOME/build-tools/35.0.0/aapt2" dump permissions "$release")
+          if [[ "${{ matrix.edition }}" == online ]]; then
+            grep -Fq 'android.permission.CAMERA' <<< "$permissions"
+          else
+            ! grep -Fq 'android.permission.CAMERA' <<< "$permissions" || exit 1
+          fi

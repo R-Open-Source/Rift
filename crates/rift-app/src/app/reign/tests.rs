@@ -54,6 +54,71 @@ fn optional_sign_in_does_not_replace_the_local_workspace(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+fn paste_previews_locally_and_only_copies_the_device_public_key(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(|w, cx| {
+        let app = RiftApp::new(ProfileStore::with_starter_profiles(), cx);
+        w.focus(&app.focus_handle, cx);
+        app
+    });
+    cx.simulate_resize(gpui::size(px(810.), px(700.)));
+    let wait = |cx: &mut VisualTestContext| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(12);
+        while view.read_with(cx, |app, _| app.reign.busy()) {
+            tick(cx);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        tick(cx);
+    };
+    click(cx, "library-reign");
+    wait(cx);
+    let paste = |cx: &mut VisualTestContext, raw: String| {
+        cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(raw)));
+        click(cx, "reign-paste");
+        wait(cx);
+        assert!(cx.opened_url().is_none());
+        assert!(cx.debug_bounds("reign-password").is_none());
+        assert!(cx.debug_bounds("reign-pin").is_none());
+    };
+    paste(cx, "route://fixture.invalid#unsupported=1".into());
+    assert!(view.read_with(cx, |app, _| app.reign.failed && app.reign.request.is_none()));
+    let pin = "ab".repeat(32);
+    paste(cx, format!("route://fixture.invalid#sha256={pin}"));
+    view.read_with(cx, |app, _| {
+        let Some(Login::Link(link)) = &app.reign.request else {
+            panic!("expected a preview");
+        };
+        assert_eq!(link.destination(), "route://fixture.invalid:8788");
+        assert_eq!(link.fingerprint(), pin);
+        assert!(!link.is_device() && !app.reign.wants_sync);
+        assert!(app.reign.origin.is_empty());
+    });
+    assert!(cx.debug_bounds("reign-confirm-link").is_some());
+    click(cx, "reign-cancel");
+    let mut last = None;
+    for _ in 0..2 {
+        click(cx, "reign-public-key");
+        wait(cx);
+        click(cx, "reign-copy-public");
+        let public = cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap());
+        assert_eq!(public.len(), 43);
+        assert!(
+            public
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+        );
+        if let Some(old) = last {
+            assert_eq!(old, public);
+        }
+        last = Some(public);
+        click(cx, "reign-public-key");
+        assert!(cx.debug_bounds("reign-copy-public").is_none());
+    }
+    click(cx, "library-connections");
+    assert!(cx.debug_bounds("connection-search").is_some());
+}
+
+#[gpui::test]
 #[ignore = "uses tools/test_reign.py with RIFT_TEST_DESKTOP"]
 fn desktop_login_pair_and_sign_out(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(|w, cx| {

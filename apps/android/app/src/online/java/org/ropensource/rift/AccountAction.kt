@@ -48,6 +48,8 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
     var info by mutableStateOf<AccountInfo?>(null)
     var message by mutableStateOf("")
     var origin by mutableStateOf("")
+    var publicKey by mutableStateOf("")
+        private set
     var name by mutableStateOf("我的 Android 设备")
     var code by mutableStateOf("")
     private var generation = 0
@@ -80,17 +82,58 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
         val current = generation
         challenge = null
         runTask(action) { prompt ->
-            if (current == generation && show) challenge = prompt else client.cancelLogin()
+            if (current == generation && show) {
+                if (prompt.link != null) {
+                    // Never retain the encrypted link in the visible address field.
+                    origin = ""
+                    publicKey = ""
+                }
+                prompt.verifiedAddress?.let { origin = it }
+                challenge = prompt
+            } else client.cancelLogin()
         }
     }
 
     fun start(recheck: Boolean = false) {
         val address = info?.origin ?: origin.trim()
         val sync = info != null || wantsSync
-        origin = address
+        origin = if (address.contains('#')) "" else address
         request { client.beginLogin(address, sync, recheck) }
     }
 
+    fun scan(text: String) {
+        if (!show || busy || info != null || challenge != null) return
+        val sync = wantsSync
+        origin = ""
+        request { client.previewLink(text, sync) }
+    }
+    fun paste() {
+        val clipboard = getApplication<Application>().getSystemService(ClipboardManager::class.java)
+        val raw = clipboard.primaryClip?.takeIf { it.itemCount == 1 }?.getItemAt(0)?.text?.toString()?.trim()
+        if (raw.isNullOrEmpty() || !raw.startsWith("route://") || raw.length > 2300) {
+            message = "请粘贴一个完整的 Route 地址或链接"
+        } else if (raw.contains('#')) {
+            scan(raw)
+        } else {
+            origin = raw
+            message = ""
+        }
+    }
+    fun canRecheck() = origin.isNotBlank() && client.canRecheck(origin)
+    fun confirmLink() = request { client.confirmLink() }
+    fun deviceKey() {
+        if (publicKey.isNotEmpty()) { publicKey = ""; return }
+        val serial = generation
+        runTask({ client.routePublicKey() }) {
+            if (serial == generation && show) publicKey = it
+        }
+    }
+    fun copyPublicKey() {
+        if (publicKey.isEmpty()) return
+        val clip = ClipData.newPlainText("Rift Route 公钥", publicKey)
+        getApplication<Application>().getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
+        message = "已复制设备公钥"
+    }
     fun verify(pin: String) = request { client.verifyServer(pin) }
 
     fun approve(username: String, password: String) {
@@ -107,6 +150,8 @@ internal class AccountModel(app: Application) : AndroidViewModel(app) {
         includeKeys = false
         review = null
         generation++
+        publicKey = ""
+        if (origin.contains('#')) origin = ""
         client.cancelLogin()
         challenge = null
         code = ""
@@ -186,6 +231,16 @@ internal fun AccountAction(model: SessionModel) {
     var confirm by remember { mutableStateOf<AccountPeer?>(null) }
     var merge by remember { mutableStateOf(false) }
     val can = !state.busy
+    var scanning by remember { mutableStateOf(false) }
+    if (scanning) {
+        ServerScanner(activity) { result ->
+            scanning = false
+            if (result != null) state.scan(result)
+        }
+        // Keep a single modal window. When a camera frame decodes immediately,
+        // a sheet behind the scanner can stay hidden as the dialog detaches.
+        return
+    }
     ModalBottomSheet(onDismissRequest = {
         state.cancel(); state.code = ""; state.show = false
     }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
@@ -193,11 +248,36 @@ internal fun AccountAction(model: SessionModel) {
             .padding(horizontal = 24.dp).padding(bottom = 30.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text("账号与同步", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                if (state.challenge == null) TextButton(onClick = state::deviceKey, enabled = can) {
+                    Text(if (state.publicKey.isBlank()) "设备公钥" else "收起公钥")
+                }
                 if (info != null && state.challenge == null) TextButton(onClick = state::logout, enabled = can) { Text("退出登录") }
             }
             if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             val prompt = state.challenge
-            if (prompt != null) {
+            if (state.publicKey.isNotBlank() && prompt == null) {
+                Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surfaceVariant) {
+                    Column(Modifier.fillMaxWidth().padding(12.dp)) {
+                        Text(state.publicKey, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodyMedium)
+                        Text("将公钥交给管理员，获取本机专属码。", style = MaterialTheme.typography.bodySmall)
+                        TextButton(onClick = state::copyPublicKey) { Text("复制公钥") }
+                    }
+                }
+            }
+            val link = prompt?.link
+            if (prompt != null && link != null) {
+                Text(if (link.switching) "确认切换服务器" else "确认服务器", style = MaterialTheme.typography.titleMedium)
+                Text(if (link.device) "设备专属码 · 入口 ID" else "通用码 · 服务器地址")
+                Text(link.destination, fontFamily = FontFamily.Monospace)
+                Text(if (link.device) "配对指纹 · SHA-256" else "根证书指纹 · SHA-256")
+                Text(prompt.fingerprint.chunked(32).joinToString("\n"), fontFamily = FontFamily.Monospace,
+                    style = MaterialTheme.typography.bodySmall)
+                Text("请核对目标，仅在链接来自可信管理员时继续。", style = MaterialTheme.typography.bodyMedium)
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Button(onClick = state::confirmLink, enabled = can) { Text("信任并继续") }
+                    TextButton(onClick = state::cancel) { Text("取消") }
+                }
+            } else if (prompt != null) {
                 // Input lives only in this sheet. Nothing enters savedInstanceState.
                 var pin by remember(prompt) { mutableStateOf("") }
                 var user by remember(prompt) { mutableStateOf("") }
@@ -212,7 +292,7 @@ internal fun AccountAction(model: SessionModel) {
                         }
                     }
                 }
-                Text(state.origin, style = MaterialTheme.typography.bodyMedium)
+                if (state.origin.isNotBlank()) Text(state.origin, style = MaterialTheme.typography.bodyMedium)
                 if (prompt.verify) {
                     Text("核对服务器指纹", style = MaterialTheme.typography.titleMedium)
                     Text("SHA-256\n" + prompt.fingerprint.chunked(32).joinToString("\n"),
@@ -241,16 +321,21 @@ internal fun AccountAction(model: SessionModel) {
                     TextButton(onClick = state::cancel) { Text("取消") }
                 }
             } else if (info == null) {
-                OutlinedTextField(state.origin, { state.origin = it }, label = { Text("Reign 服务器") },
-                    placeholder = { Text("route://主机:8788") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                Text("添加 Reign 服务器", style = MaterialTheme.typography.titleMedium)
+                OutlinedTextField(state.origin, { state.origin = it }, label = { Text("Route 地址或完整链接") },
+                    placeholder = { Text("route://主机:8788") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
                     singleLine = true, enabled = can, modifier = Modifier.fillMaxWidth())
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    OutlinedButton(modifier = Modifier.weight(1f), onClick = { scanning = true }, enabled = can) { Text("扫码添加") }
+                    OutlinedButton(modifier = Modifier.weight(1f), onClick = state::paste, enabled = can) { Text("粘贴链接") }
+                }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(state.wantsSync, { state.wantsSync = it }, enabled = can)
                     Text("同时授权连接库同步")
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(onClick = { state.start() }, enabled = can && state.origin.isNotBlank()) { Text("继续") }
-                    if (state.origin.isNotBlank())
+                    if (state.canRecheck())
                         TextButton(onClick = { state.start(true) }, enabled = can) { Text("重新核对指纹") }
                     TextButton(onClick = { state.cancel(); state.show = false }) { Text("暂不登录") }
                 }

@@ -323,6 +323,15 @@ fn main() {
         );
         assert_glyph_rasterizes(&platform_ts, &text_system, family, 'M', 14.);
     }
+    for ch in ['\u{f17a}', '\u{f07b}', '\u{f024b}'] {
+        assert_glyph_rasterizes(
+            &platform_ts,
+            &text_system,
+            "Symbols Nerd Font Mono",
+            ch,
+            14.,
+        );
+    }
     #[cfg(target_os = "macos")]
     check_font_library(&mut cx, has_renderer);
 

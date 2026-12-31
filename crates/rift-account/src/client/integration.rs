@@ -1,4 +1,5 @@
 //! Driven by tools/test_reign.py, against a disposable, real Reign process.
+mod link_tests;
 use super::*;
 use rift_core::{ConnectionConfig, ConnectionProfile, SshAuth, SshConfig};
 use std::{
@@ -87,13 +88,12 @@ async fn native_without_portal() -> Result<()> {
     ensure!(vault.0.lock().unwrap().is_empty());
     let auth = request(id, vault.clone(), false).await?;
     ensure!(
-        NativeClient::new(
-            serde_json::from_str(&vault.read("trust-route-v3")?.unwrap())?,
-            id
-        )?
-        .begin(&["profile", "rift:terminal"])
-        .await
-        .is_err()
+        links::stored(id, &*vault, &origin)
+            .await?
+            .context("no saved direct record")?
+            .begin(&["profile", "rift:terminal"])
+            .await
+            .is_err()
     );
     Login::Consent(Box::new(auth)).cancel().await;
     ensure!(vault.read(LOGIN)?.is_none());
@@ -181,6 +181,7 @@ async fn signal(root: &Path, name: &str) -> Result<()> {
 #[ignore = "requires tools/test_reign.py and a disposable Reign instance"]
 async fn cross_device() -> Result<()> {
     let root = PathBuf::from(std::env::var("RIFT_TEST_DATA")?);
+    link_tests::roundtrip(&root).await?;
     let cache = Arc::new(Memory::default());
     let empty = ProfileStore::new_in_memory();
     let a = login(CLIENTS[0], cache.clone(), "admin").await?;

@@ -9,9 +9,10 @@ authors.workspace = true
 
 [features]
 default = []
-online = []
+online = ["dep:directories"]
 
 [dependencies]
+directories = { workspace = true, optional = true }
 # Both editions can unlock local SSH files imported by Online.
 rift-library.workspace = true
 portable-pty.workspace = true

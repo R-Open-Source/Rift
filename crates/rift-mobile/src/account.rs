@@ -57,7 +57,18 @@ pub struct AccountInfo {
 }
 
 #[derive(uniffi::Record)]
+pub struct LinkTarget {
+    pub destination: String,
+    pub device: bool,
+    pub switching: bool,
+}
+
+#[derive(uniffi::Record)]
 pub struct LoginPrompt {
+    pub link: Option<LinkTarget>,
+    /// Set only after verification. This is a canonical address or an opaque
+    /// Route ID, never the original link or a decrypted device endpoint.
+    pub verified_address: Option<String>,
     pub verify: bool,
     pub expires_ms: u32,
     pub fingerprint: String,
@@ -105,7 +116,22 @@ impl MobileAccount {
         }
         let next = result?;
         let prompt = match &next {
+            Login::Link(link) => LoginPrompt {
+                link: Some(LinkTarget {
+                    destination: link.destination().to_owned(),
+                    device: link.is_device(),
+                    switching: link.switching(),
+                }),
+                verified_address: None,
+                verify: false,
+                expires_ms: 0,
+                fingerprint: link.fingerprint().to_owned(),
+                app: String::new(),
+                permissions: vec![],
+            },
             Login::Verify(first) => LoginPrompt {
+                link: None,
+                verified_address: None,
                 verify: true,
                 expires_ms: 0,
                 fingerprint: first.fingerprint(),
@@ -113,6 +139,8 @@ impl MobileAccount {
                 permissions: vec![],
             },
             Login::Consent(auth) => LoginPrompt {
+                verified_address: Some(auth.address().to_owned()),
+                link: None,
                 verify: false,
                 expires_ms: auth.remaining().as_millis() as u32,
                 fingerprint: auth.fingerprint().to_string(),
@@ -201,6 +229,38 @@ impl MobileAccount {
             .map_err(fail)?
             .unwrap_or_default())
     }
+    /// This is a Route public key, unrelated to SSH and library pairing.
+    pub fn route_public_key(&self) -> Result<String, MobileError> {
+        let _guard = self.lock()?;
+        self.execute(Account::route_public_key(&*self.storage))
+    }
+    pub fn can_recheck(&self, origin: String) -> bool {
+        Login::can_recheck(&origin)
+    }
+    /// Camera and image inputs are complete links only. Never probe a QR's
+    /// content as an ordinary address if SDK parsing fails.
+    pub fn preview_link(&self, text: String, sync: bool) -> Result<LoginPrompt, MobileError> {
+        let text = Zeroizing::new(text);
+        let current = self.lock()?;
+        if current.is_some() || self.prompt.lock().unwrap().is_some() {
+            return Err(fail("请先退出当前账号或取消正在进行的登录"));
+        }
+        self.challenge(async { Login::preview(self.client, &text, self.storage.clone(), sync) })
+    }
+
+    pub fn confirm_link(&self) -> Result<LoginPrompt, MobileError> {
+        let _guard = self.lock()?;
+        let mut prompt = self.prompt.lock().unwrap();
+        if !matches!(*prompt, Some(Login::Link(_))) {
+            return Err(fail("请先核对服务器链接"));
+        }
+        let Some(Login::Link(link)) = prompt.take() else {
+            unreachable!()
+        };
+        drop(prompt);
+        self.challenge(link.confirm())
+    }
+
     pub fn begin_login(
         &self,
         origin: String,
@@ -217,6 +277,7 @@ impl MobileAccount {
             }
             return self.challenge(Login::enable_sync(account.clone()));
         }
+        let origin = Zeroizing::new(origin);
         self.challenge(Login::start(
             self.client,
             &origin,

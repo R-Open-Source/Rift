@@ -26,12 +26,27 @@ fn network() -> Result<&'static Runtime, String> {
 
 struct SystemVault(CredentialVault);
 impl Vault for SystemVault {
+    fn lock_route(&self) -> anyhow::Result<Option<std::fs::File>> {
+        self.0.lock_route().map_err(anyhow::Error::msg)
+    }
     fn read(&self, slot: &str) -> anyhow::Result<Option<Zeroizing<String>>> {
+        if slot == rift_account::ROUTE_DEVICE_SLOT {
+            return self.0.read_route_device(slot).map_err(anyhow::Error::msg);
+        }
         self.0
             .read_password(&LoginKey::reign(slot))
             .map_err(anyhow::Error::msg)
     }
     fn write(&self, slot: &str, secret: Option<&str>) -> anyhow::Result<()> {
+        if slot == rift_account::ROUTE_DEVICE_SLOT {
+            return self
+                .0
+                .save_route_device(
+                    slot,
+                    secret.ok_or_else(|| anyhow::anyhow!("不能移除设备密钥"))?,
+                )
+                .map_err(anyhow::Error::msg);
+        }
         let key = LoginKey::reign(slot);
         match secret {
             Some(value) => self.0.set_password(&key, value),
@@ -53,6 +68,7 @@ pub(super) struct Panel {
     pub(super) name: String,
     pub(super) code: Zeroizing<String>,
     login: Option<Arc<Account>>,
+    route_public: Option<String>,
     directory: Option<Directory>,
     review: Option<Review>,
     confirm: Option<Confirm>,
@@ -84,6 +100,7 @@ impl Default for Panel {
             .into(),
             code: Zeroizing::default(),
             login: None,
+            route_public: None,
             directory: None,
             review: None,
             confirm: None,
@@ -108,6 +125,10 @@ impl Panel {
         self.task.is_some()
     }
     pub(super) fn leave_page(&mut self) {
+        self.route_public = None;
+        if self.origin.contains('#') {
+            self.origin.zeroize();
+        }
         self.include_keys = false;
         self.review = None;
         if self.authenticating
@@ -167,6 +188,7 @@ struct MergedLibrary {
 
 enum Outcome {
     Challenge(Login),
+    RoutePublic(String),
     Login(Arc<Account>, Option<Directory>, Option<String>),
     Devices(Directory),
     Invite(Zeroizing<String>),
@@ -240,6 +262,12 @@ impl RiftApp {
     fn finish_account(&mut self, result: Outcome, cx: &mut Context<Self>) {
         let mut focus = FocusedTarget::None;
         match result {
+            Outcome::RoutePublic(public) => {
+                self.reign.route_public = Some(public);
+                if self.reign.login.is_none() {
+                    focus = FocusedTarget::ReignOrigin;
+                }
+            }
             Outcome::Challenge(request) => {
                 if !self.showing_reign() {
                     if let Ok(rt) = network() {
@@ -247,10 +275,17 @@ impl RiftApp {
                     }
                     return;
                 }
-                focus = if matches!(request, Login::Verify(_)) {
-                    FocusedTarget::ReignPin
-                } else {
-                    FocusedTarget::ReignUser
+                focus = match &request {
+                    Login::Link(_) => {
+                        self.reign.origin.zeroize();
+                        self.reign.route_public = None;
+                        FocusedTarget::None
+                    }
+                    Login::Verify(_) => FocusedTarget::ReignPin,
+                    Login::Consent(auth) => {
+                        self.reign.origin = auth.address().to_owned();
+                        FocusedTarget::ReignUser
+                    }
                 };
                 if let Login::Consent(auth) = &request {
                     let serial = self.reign.serial;
@@ -434,6 +469,50 @@ impl RiftApp {
         }
     }
 
+    fn show_route_public(&mut self, cx: &mut Context<Self>) {
+        if self.reign.route_public.take().is_some() {
+            cx.notify();
+            return;
+        }
+        let vault = SystemVault(self.vault.clone());
+        self.account_task(
+            "正在读取设备公钥…",
+            true,
+            async move {
+                Ok(Outcome::RoutePublic(
+                    Account::route_public_key(&vault).await?,
+                ))
+            },
+            cx,
+        );
+    }
+
+    fn paste_route(&mut self, cx: &mut Context<Self>) {
+        let Some(raw) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            self.reign.failed = true;
+            self.reign.note = "剪贴板中没有 Route 链接".into();
+            cx.notify();
+            return;
+        };
+        let text = raw.trim();
+        if !text.starts_with("route://") || text.len() > 2300 || text.contains(['\r', '\n']) {
+            self.reign.failed = true;
+            self.reign.note = "请粘贴一个完整的 Route 地址或链接".into();
+            cx.notify();
+            return;
+        }
+        self.reign.origin = text.into();
+        self.reign.failed = false;
+        self.reign.note.clear();
+        self.set_focused_target(FocusedTarget::ReignOrigin);
+        self.sync_text_editor();
+        // A paste may preview a link but can never dial a bare endpoint.
+        if text.contains('#') {
+            self.login_reign(false, cx);
+        }
+        cx.notify();
+    }
+
     fn cancel_login(&mut self, cx: &mut Context<Self>) {
         self.reign.cancel();
         self.reign.note.clear();
@@ -450,6 +529,7 @@ impl RiftApp {
         }
         let request = self.reign.request.take();
         let valid = match &request {
+            Some(Login::Link(_)) => true,
             Some(Login::Verify(_)) => !self.reign.pin.trim().is_empty(),
             Some(Login::Consent(_)) => {
                 !self.reign.username.trim().is_empty() && !self.reign.password.is_empty()
@@ -458,6 +538,7 @@ impl RiftApp {
         };
         if !valid {
             self.reign.note = match &request {
+                Some(Login::Link(_)) => unreachable!(),
                 Some(Login::Verify(_)) => "请填写管理员提供的指纹",
                 Some(Login::Consent(_)) => "请填写账号和密码",
                 None => "请填写 Reign 服务器地址",
@@ -468,7 +549,7 @@ impl RiftApp {
             cx.notify();
             return;
         }
-        let origin = self.reign.origin.trim().to_owned();
+        let origin = Zeroizing::new(self.reign.origin.trim().to_owned());
         let vault = Arc::new(SystemVault(self.vault.clone()));
         let sync = self.reign.wants_sync;
         let current = self.reign.login.clone();
@@ -479,8 +560,14 @@ impl RiftApp {
         self.set_focused_target(FocusedTarget::None);
         self.sync_text_editor();
         let submitting = matches!(request, Some(Login::Consent(_)));
+        let preview = request.is_none() && current.is_none() && origin.contains('#');
+        if preview {
+            self.reign.origin.zeroize();
+        }
         self.account_task(
-            if submitting {
+            if preview {
+                "正在读取连接信息…"
+            } else if submitting {
                 "正在登录…"
             } else {
                 "正在连接 Reign…"
@@ -488,6 +575,7 @@ impl RiftApp {
             !submitting,
             async move {
                 let next = match request {
+                    Some(Login::Link(link)) => link.confirm().await?,
                     Some(Login::Verify(probe)) => probe.verify(&pin).await?,
                     Some(Login::Consent(authorization)) => {
                         return Self::account_ready(

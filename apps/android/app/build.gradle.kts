@@ -35,6 +35,12 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
     buildFeatures { compose = true }
+    if (edition == "online") {
+        sourceSets.getByName("test").java.srcDir("src/onlineTest/java")
+        for (kind in listOf("debug", "release")) {
+            sourceSets.getByName(kind).manifest.srcFile("src/online/AndroidManifest.xml")
+        }
+    }
     sourceSets.getByName("main") {
         java.srcDir("../../generated/android")
         java.srcDir("src/$edition/java")
@@ -53,6 +59,10 @@ dependencies {
     implementation("androidx.compose.material:material-icons-core:1.7.8")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("net.java.dev.jna:jna:5.17.0@aar")
+    if (edition == "online") {
+        implementation("com.google.zxing:core:3.5.4")
+        implementation("com.journeyapps:zxing-android-embedded:4.3.0@aar")
+    }
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test:runner:1.6.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")

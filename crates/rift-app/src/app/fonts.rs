@@ -19,6 +19,14 @@ const BUILTINS: &[(&str, &[&[u8]])] = &[
         ],
     ),
     (
+        // GPUI measures "m" before accepting an explicitly selected face
+        // on macOS and Linux. A symbols-only font is skipped there.
+        crate::terminal_view::SYMBOLS,
+        &[include_bytes!(
+            "../../../../vendor/fonts/JetBrainsMonoNerdFontMono/JetBrainsMonoNerdFontMono-Regular.ttf"
+        )],
+    ),
+    (
         "Fira Code",
         &[
             include_bytes!("../../../../vendor/fonts/FiraCode/FiraCode-Regular.ttf"),

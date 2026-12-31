@@ -66,6 +66,7 @@ else
     printf 'MARKETING_VERSION = %s\nCURRENT_PROJECT_VERSION = %s\n' "$version" "$number" > "$generated/Version.xcconfig"
     if [[ "$edition" == online ]]; then
         echo 'SWIFT_ACTIVE_COMPILATION_CONDITIONS = $(inherited) RIFT_ONLINE' >> "$generated/Version.xcconfig"
+        echo 'INFOPLIST_KEY_NSCameraUsageDescription = 使用相机扫描管理员提供的 Reign 服务器二维码。' >> "$generated/Version.xcconfig"
     fi
     sim=aarch64-apple-ios-sim
     if [[ "$(uname -m)" == x86_64 ]]; then sim=x86_64-apple-ios; fi

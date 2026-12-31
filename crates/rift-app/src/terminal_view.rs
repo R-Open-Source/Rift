@@ -58,7 +58,12 @@ impl TerminalViewState {
             .collect::<Vec<_>>();
         names.sort();
         names.dedup();
-        names.sort_by_key(|name| !name.to_ascii_lowercase().ends_with("mono"));
+        names.sort_by_key(|name| {
+            (
+                !prompt_fallback(name),
+                !name.to_ascii_lowercase().ends_with("mono"),
+            )
+        });
         self.symbol_fonts = names.into_iter().map(|name| font(name.clone())).collect();
     }
 
@@ -687,9 +692,52 @@ impl TerminalViewState {
     }
 }
 
+pub(crate) const SYMBOLS: &str = "JetBrainsMono Nerd Font Mono";
+
+// DirectWrite can expose the legacy family (name ID 1) instead of
+// the longer typographic family (name ID 16).
+fn prompt_fallback(name: &str) -> bool {
+    name.eq_ignore_ascii_case(SYMBOLS) || name.eq_ignore_ascii_case("JetBrainsMono NFM")
+}
+
+// GetGlyphIndices can succeed with glyph 0 (.notdef) on Windows. Checking
+// advance alone therefore treats an empty box as a usable prompt symbol.
+// Trust the actual shaped run, preserving a user's patched face when it covers
+// the cell. Never change the primary font metrics or the PTY text.
+fn shape_cell(
+    system: &gpui::WindowTextSystem,
+    text: gpui::SharedString,
+    size: Pixels,
+    mut run: TextRun,
+    symbols: &[gpui::Font],
+) -> gpui::ShapedLine {
+    let primary = system.shape_line(text.clone(), size, std::slice::from_ref(&run), None);
+    if !text.chars().next().is_some_and(private_use) {
+        return primary;
+    }
+    let covers = |shaped: &gpui::ShapedLine, face: &gpui::Font| {
+        let id = system.resolve_font(face);
+        shaped
+            .runs
+            .iter()
+            .any(|r| r.font_id == id && r.glyphs.iter().any(|g| g.id.0 != 0))
+    };
+    if covers(&primary, &run.font) {
+        return primary;
+    }
+    for face in symbols {
+        run.font = face.clone();
+        let shaped = system.shape_line(text.clone(), size, std::slice::from_ref(&run), None);
+        if covers(&shaped, face) {
+            return shaped;
+        }
+    }
+    primary
+}
+
 pub(crate) fn is_symbol_font(family: &str) -> bool {
     let name = family.to_ascii_lowercase().replace(' ', "");
-    name.contains("nerdfont") || name.contains("powerline")
+    prompt_fallback(family) || name.contains("nerdfont") || name.contains("powerline")
 }
 
 fn private_use(ch: char) -> bool {
@@ -922,26 +970,7 @@ pub(crate) fn terminal_canvas(
                         {
                             continue;
                         }
-                        // CoreText doesn't reliably substitute private-use glyphs. Give shell
-                        // prompt icons a matching installed face without changing grid metrics.
                         let mut cell_font = font.clone();
-                        if let Some(ch) = cell.text.chars().next().filter(|ch| private_use(*ch)) {
-                            let text_system = window.text_system();
-                            let has_glyph = |face: &gpui::Font| {
-                                text_system
-                                    .advance(text_system.resolve_font(face), font_size, ch)
-                                    .is_ok()
-                            };
-                            if !has_glyph(&font)
-                                && let Some(face) = state
-                                    .borrow()
-                                    .symbol_fonts
-                                    .iter()
-                                    .find(|face| has_glyph(face))
-                            {
-                                cell_font = face.clone();
-                            }
-                        }
                         if cell.bold {
                             cell_font = cell_font.bold();
                         }
@@ -965,10 +994,13 @@ pub(crate) fn terminal_canvas(
                             }),
                             strikethrough: None,
                         };
-                        let shaped =
-                            window
-                                .text_system()
-                                .shape_line(text.into(), font_size, &[run], None);
+                        let shaped = shape_cell(
+                            window.text_system(),
+                            text.into(),
+                            font_size,
+                            run,
+                            &state.borrow().symbol_fonts,
+                        );
                         let _ = shaped.paint(
                             origin,
                             px(line_height),
@@ -1376,5 +1408,64 @@ mod key_tests {
         assert_eq!(encoded("shift-tab", false), b"\x1b[Z");
         assert_eq!(encoded("ctrl-space", false), [0]);
         assert_eq!(encoded("ctrl-c", false), [3]);
+    }
+}
+
+#[cfg(test)]
+mod symbol_tests {
+    use super::*;
+    #[test]
+    fn prompt_symbols_do_not_depend_on_system_nerd_fonts() {
+        let data = include_bytes!(
+            "../../../vendor/fonts/JetBrainsMonoNerdFontMono/JetBrainsMonoNerdFontMono-Regular.ttf"
+        );
+        let ttf = ttf_parser::Face::parse(data, 0).unwrap();
+        let fonts = TerminalViewState::with_fonts(&["Consolas".to_string(), SYMBOLS.into()]);
+        assert_eq!(fonts.symbol_fonts.len(), 1);
+        for c in [
+            '\u{f17a}',
+            '\u{f07b}',
+            '\u{f303}',
+            '\u{e0b0}',
+            '\u{e0a0}',
+            '\u{f024b}',
+        ] {
+            assert!(
+                private_use(c) && ttf.glyph_index(c).is_some_and(|g| g.0 != 0),
+                "{c:?}"
+            );
+        }
+        assert!(ttf.glyph_index('m').is_some_and(|g| g.0 != 0));
+        assert!(is_symbol_font("JetBrainsMono NFM"));
+        assert!(!private_use('中'));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_prompt_symbols_use_nonzero_directwrite_glyphs() {
+        let platform = gpui_platform::current_platform(false);
+        let ts = std::sync::Arc::new(gpui::TextSystem::new(platform.text_system()));
+        let names = crate::app::register_prompt_test_fonts(&ts);
+        let fallback = names
+            .iter()
+            .find(|name| prompt_fallback(name))
+            .expect("missing bundled prompt font");
+        let state = TerminalViewState::with_fonts(&names);
+        let system = gpui::WindowTextSystem::new(ts);
+        for ch in ['\u{f17a}', '\u{f07b}', '\u{f024b}'] {
+            let text = ch.to_string();
+            let run = TextRun {
+                len: text.len(),
+                font: font("Consolas").bold(),
+                color: rgb(0xffffff).into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let glyph = shape_cell(&system, text.into(), px(13.), run, &state.symbol_fonts);
+            assert!(glyph.runs.iter().any(|r| r.font_id
+                == system.resolve_font(&font(fallback.clone()))
+                && r.glyphs.iter().any(|g| g.id.0 != 0)));
+        }
     }
 }

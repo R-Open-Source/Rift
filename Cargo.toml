@@ -17,7 +17,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.93"
 license = "AGPL-3.0-only"
@@ -27,9 +27,10 @@ authors = ["AyasukaRan"]
 [workspace.dependencies]
 rift-library = { path = "crates/rift-library" }
 rift-account = { path = "crates/rift-account" }
-reign-client = { default-features = false, git = "https://github.com/R-Open-Source/Reign.git", tag = "v0.5.0-pre.1" }
-reign-service = { git = "https://github.com/R-Open-Source/Reign.git", tag = "v0.5.0-pre.1" }
-reign-package = { git = "https://github.com/R-Open-Source/Reign.git", tag = "v0.5.0-pre.1" }
+reign-client = { default-features = false, git = "https://github.com/R-Open-Source/Reign.git", tag = "v0.5.1-pre.1" }
+reign-link = { git = "https://github.com/R-Open-Source/Reign.git", tag = "v0.5.1-pre.1" }
+reign-service = { git = "https://github.com/R-Open-Source/Reign.git", tag = "v0.5.1-pre.1" }
+reign-package = { git = "https://github.com/R-Open-Source/Reign.git", tag = "v0.5.1-pre.1" }
 
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

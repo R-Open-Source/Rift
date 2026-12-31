@@ -56,6 +56,7 @@ private final class ReignModel: ObservableObject {
     @Published var message = ""
     @Published var name = UIDevice.current.userInterfaceIdiom == .pad ? "我的 iPad" : "我的 iPhone"
     @Published var origin = ""
+    @Published var publicKey = ""
     @Published var code = ""
     private var generation = 0
     private let client: MobileAccount
@@ -103,14 +104,45 @@ private final class ReignModel: ObservableObject {
                 self.client.cancelLogin()
                 return
             }
+            if next.link != nil { self.publicKey = "" }
+            if let verified = next.verifiedAddress { self.origin = verified }
             self.prompt = next
         }
     }
     func begin(recheck: Bool = false) {
         let address = info?.origin ?? origin.trimmingCharacters(in: .whitespacesAndNewlines)
         let sync = info != nil || wantsSync
-        origin = address
+        origin = address.contains("#") ? "" : address
         request { try $0.beginLogin(origin: address, sync: sync, recheck: recheck) }
+    }
+    func scan(_ text: String) {
+        guard !busy, info == nil, prompt == nil else { return }
+        let sync = wantsSync
+        origin = ""
+        request { try $0.previewLink(text: text, sync: sync) }
+    }
+    func paste(_ values: [String]) {
+        guard values.count == 1, let value = values.first?.trimmingCharacters(in: .whitespacesAndNewlines),
+              value.hasPrefix("route://"), value.utf8.count <= 2300 else {
+            message = "请粘贴一个完整的 Route 地址或链接"
+            return
+        }
+        if value.contains("#") { scan(value) }
+        else { origin = value; message = "" }
+    }
+    var canRecheck: Bool { !origin.isEmpty && client.canRecheck(origin: origin) }
+    func confirmLink() { request { try $0.confirmLink() } }
+    func deviceKey() {
+        if !publicKey.isEmpty { publicKey = ""; return }
+        let token = generation
+        perform({ try $0.routePublicKey() }) { key in
+            if self.generation == token { self.publicKey = key }
+        }
+    }
+    func copyDeviceKey() {
+        guard !publicKey.isEmpty else { return }
+        UIPasteboard.general.setItems([["public.utf8-plain-text": publicKey]], options: [.localOnly: true])
+        message = "已复制设备公钥"
     }
     func verify(_ pin: String) {
         request { try $0.verifyServer(pin: pin) }
@@ -122,6 +154,8 @@ private final class ReignModel: ObservableObject {
     func cancel() {
         review = nil
         includeKeys = false
+        publicKey = ""
+        if origin.contains("#") { origin = "" }
         generation += 1
         client.cancelLogin()
         prompt = nil
@@ -193,6 +227,7 @@ struct AccountSheet: View {
     @State private var password = ""
     @State private var pin = ""
     @State private var merge = false
+    @State private var scanning = false
     @State private var removing: AccountPeer?
     @Environment(\.dismiss) private var dismiss
 
@@ -200,9 +235,11 @@ struct AccountSheet: View {
         NavigationStack {
             Form {
                 if state.busy { ProgressView().frame(maxWidth: .infinity) }
-                if let prompt = state.prompt {
+                if let prompt = state.prompt, let link = prompt.link {
+                    linkPreview(prompt, link)
+                } else if let prompt = state.prompt {
                     Section {
-                        Text(state.origin).font(.footnote)
+                        if !state.origin.isEmpty { Text(state.origin).font(.footnote) }
                         if prompt.verify {
                             Text("核对服务器指纹").font(.headline)
                             Text(prompt.fingerprint).font(.footnote.monospaced())
@@ -242,25 +279,20 @@ struct AccountSheet: View {
                 } else if let info = state.info {
                     signedIn(info).disabled(state.busy)
                 } else {
-                    Section {
-                        TextField("route://主机:8788", text: $state.origin)
-                            .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
-                            .accessibilityIdentifier("reign.origin")
-                        Toggle("同时授权连接库同步", isOn: $state.wantsSync)
-                        Button("继续") { state.begin() }.accessibilityIdentifier("reign.login")
-                            .disabled(state.origin.isEmpty)
-                        if !state.origin.isEmpty {
-                            Button("重新核对指纹") { state.begin(recheck: true) }
-                        }
-                        Button("暂不登录") { dismiss() }
-                    }
-                    .disabled(state.busy)
+                    addServer
                 }
+                if state.prompt == nil { deviceKey }
                 if !state.message.isEmpty { Text(state.message).font(.callout).textSelection(.enabled) }
             }
             .navigationTitle("账号与同步").navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("完成") { dismiss() }.accessibilityIdentifier("reign.done") }
             .onAppear { state.refresh() }
+            .sheet(isPresented: $scanning) {
+                ServerScanner { code in
+                    scanning = false
+                    state.scan(code)
+                }
+            }
             .onDisappear { clearFields(); state.cancel() }
             .confirmationDialog("登录凭据不同", isPresented: Binding(get: { state.review != nil },
                 set: { if !$0 { state.review = nil } }), titleVisibility: .visible, presenting: state.review) { pending in
@@ -280,6 +312,63 @@ struct AccountSheet: View {
                 Button("移除「\(peer.label)」", role: .destructive) { state.remove(peer) }
             } message: { _ in Text("移除后无法继续同步，已保存的连接保留。") }
         }
+    }
+    private var addServer: some View {
+        Section("添加 Reign 服务器") {
+            TextField("Route 地址或完整链接", text: $state.origin)
+                .keyboardType(.asciiCapable).textInputAutocapitalization(.never).autocorrectionDisabled()
+                .privacySensitive().accessibilityIdentifier("reign.origin")
+            HStack {
+                Button { scanning = true } label: { Label("扫码添加", systemImage: "qrcode.viewfinder") }
+                    .accessibilityIdentifier("reign.scan")
+                Spacer()
+                PasteButton(payloadType: String.self, onPaste: state.paste)
+                    .accessibilityIdentifier("reign.paste")
+            }
+            .buttonStyle(.borderless)
+            Toggle("同时授权连接库同步", isOn: $state.wantsSync)
+            Button("继续") { state.begin() }.accessibilityIdentifier("reign.login")
+                .disabled(state.origin.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            if state.canRecheck {
+                Button("重新核对指纹") { state.begin(recheck: true) }
+            }
+            Button("暂不登录") { dismiss() }
+        }
+        .disabled(state.busy)
+    }
+    private var deviceKey: some View {
+        Section {
+            Button { state.deviceKey() } label: {
+                Label(state.publicKey.isEmpty ? "设备公钥" : "收起公钥", systemImage: "key")
+            }
+            .accessibilityIdentifier("reign.deviceKey")
+            if !state.publicKey.isEmpty {
+                Text(state.publicKey).font(.callout.monospaced()).textSelection(.enabled)
+                    .accessibilityIdentifier("reign.devicePublic")
+                Button("复制公钥", action: state.copyDeviceKey).accessibilityIdentifier("reign.copyPublic")
+            }
+        } footer: {
+            if !state.publicKey.isEmpty { Text("将公钥交给管理员，获取本机专属码。") }
+        }.disabled(state.busy)
+    }
+    private func linkPreview(_ prompt: LoginPrompt, _ link: LinkTarget) -> some View {
+        Section {
+            Text(link.device ? "设备专属码 · 入口 ID" : "通用码 · 服务器地址")
+                .foregroundStyle(.secondary)
+            Text(link.destination).font(.body.monospaced()).textSelection(.enabled)
+                .accessibilityIdentifier("reign.destination")
+            VStack(alignment: .leading, spacing: 6) {
+                Text(link.device ? "配对指纹 · SHA-256" : "根证书指纹 · SHA-256")
+                    .foregroundStyle(.secondary)
+                Text(String(prompt.fingerprint.prefix(32)) + "\n" + String(prompt.fingerprint.suffix(32)))
+                    .font(.footnote.monospaced()).textSelection(.enabled).minimumScaleFactor(0.72)
+            }
+            Text("请核对目标，仅在链接来自可信管理员时继续。").font(.callout)
+            Button("信任并继续", action: state.confirmLink).accessibilityIdentifier("reign.confirmLink")
+            Button("取消", role: .cancel) { clearFields(); state.cancel() }
+                .accessibilityIdentifier("reign.cancelLink")
+        } header: { Text(link.switching ? "确认切换服务器" : "确认服务器") }
+        .disabled(state.busy)
     }
     private func clearFields() {
         username = ""

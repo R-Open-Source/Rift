@@ -16,6 +16,35 @@ final class LoginTests: XCTestCase {
         accountProof.name = "Rift-iOS-Reign"
         accountProof.lifetime = .keepAlways
         add(accountProof)
+        let scan = app.buttons["reign.scan"]
+        XCTAssertTrue(scan.exists)
+        XCTAssertTrue(app.descendants(matching: .any)["reign.paste"].exists)
+        let key = app.buttons["reign.deviceKey"]
+        key.tap()
+        let copy = app.buttons["reign.copyPublic"]
+        XCTAssertTrue(copy.waitForExistence(timeout: 12))
+        copy.tap()
+        XCTAssertTrue(app.staticTexts["已复制设备公钥"].waitForExistence(timeout: 5))
+        key.tap()
+        scan.tap()
+        let cancel = app.buttons["reign.scan.cancel"]
+        XCTAssertTrue(cancel.waitForExistence(timeout: 8))
+        XCTAssertTrue(app.descendants(matching: .any)["reign.scan.photo"].exists)
+        cancel.tap()
+        XCTAssertTrue(cancel.waitForNonExistence(timeout: 5))
+        let origin = app.textFields["reign.origin"]
+        origin.tap()
+        origin.typeText("route://demo.invalid#sha256=" + String(repeating: "a", count: 64))
+        app.buttons["reign.login"].tap()
+        XCTAssertTrue(app.buttons["reign.confirmLink"].waitForExistence(timeout: 12))
+        XCTAssertFalse(app.secureTextFields["reign.password"].exists)
+        XCTAssertFalse(app.textFields["reign.pin"].exists)
+        let preview = XCTAttachment(screenshot: app.screenshot())
+        preview.name = "Rift-iOS-Route"
+        preview.lifetime = .keepAlways
+        add(preview)
+        app.buttons["reign.cancelLink"].tap()
+        XCTAssertTrue(app.buttons["reign.login"].waitForExistence(timeout: 5))
         app.buttons["reign.done"].tap()
         XCTAssertTrue(app.buttons["reign.login"].waitForNonExistence(timeout: 5))
         #else

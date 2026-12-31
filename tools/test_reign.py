@@ -23,6 +23,7 @@ sys.path.insert(0, str(REIGN / "tests"))
 import e2e
 import pg
 import portal
+from onboarding import LinkPage
 from services import HOME, exported, free_port, import_file, wait_for
 
 
@@ -265,6 +266,25 @@ def admin_portal(cmd, tmp, env, origin, address, pin, password, lab):
         stop()
 
 
+def issue_links(admin, csrf, address, public):
+    """Issue fresh server and recipient-specific codes using Reign's real admin UI."""
+    assert re.fullmatch(r"[A-Za-z0-9_-]{43}", public)
+    page = "/admin/connect"
+    fields = e2e.Inputs(admin.call(page)).values
+    admin.call(page, dict(csrf=csrf, revision=fields["revision"], public=address, lan=""), 303)
+    direct = LinkPage(admin.call(page))
+    assert direct.link("server-link").startswith(address + "#sha256=")
+    revision = e2e.Inputs(admin.call(page)).values["revision"]
+
+    def issue():
+        data = dict(csrf=csrf, revision=revision, network="public", device_public=public, days=1)
+        result = LinkPage(admin.call(page + "/invite", data, 200))
+        assert address not in result.link("device-link")
+        return result
+
+    return direct, issue(), issue()
+
+
 def lifecycle(work, admin, csrf, backups):
     for action in [
         "upgrade",
@@ -476,6 +496,15 @@ def exercise(tmp):
             while client.poll() is None:
                 if time.monotonic() > until:
                     raise TimeoutError("Rift account smoke test")
+                flag = tmp / "issue-fixture"
+                if flag.is_file():
+                    direct, first, second = issue_links(
+                        admin, csrf, address, (tmp / "recipient").read_text()
+                    )
+                    (tmp / "universal").write_text(direct.link("server-link"))
+                    (tmp / "device-a").write_text(first.link("device-link"))
+                    (tmp / "device-b").write_text(second.link("device-link"))
+                    flag.unlink()
                 lifecycle(tmp, admin, csrf, backups)
                 if (tmp / "restart").is_file():
                     for action, label in [("stop", "已停用"), ("start", "运行中")]:

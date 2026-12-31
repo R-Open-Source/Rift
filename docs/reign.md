@@ -1,6 +1,6 @@
 # Rift 与 Reign
 
-从 Rift 0.3.0 开始，Online 使用 [Reign 统一接入规范 v3](https://github.com/R-Open-Source/Reign/blob/v0.5.0-pre.1/docs/integration.md) 和 [Route 原生登录](https://github.com/R-Open-Source/Reign/blob/v0.5.0-pre.1/docs/native-login.md)。桌面、Android 和 iOS 共用同一套登录与同步逻辑。
+从 Rift 0.3.0 开始，Online 使用 [Reign 统一接入规范 v3](https://github.com/R-Open-Source/Reign/blob/v0.5.1-pre.1/docs/integration.md) 和 [Route 原生登录](https://github.com/R-Open-Source/Reign/blob/v0.5.1-pre.1/docs/native-login.md)。桌面、Android 和 iOS 共用同一套登录与同步逻辑。
 
 ## 两个版本都可以免登录使用
 
@@ -17,15 +17,32 @@
 
 ## 登录
 
-1. 桌面打开「连接中心 → 账号与同步」。手机点主机页的账号图标。填写自己的 Reign 地址，如 `route://192.168.1.50:8788`、`route://home.example` 或 `route://[fd00::50]:8788`。省略端口时使用 8788。地址中不填密码、用户、路径或查询参数。
-2. 首次连接仅探测公开证书。在可信渠道向管理员索取 64 位 SHA-256 指纹并填写。核对失败立即停止，核对前不显示密码输入框。已核对的服务器信任信息保存在系统保护的存储中。更换证书根时，点击「重新核对指纹」，重新通过独立渠道确认。
-3. 核对应用名和授权项，在 Rift 中输入账号、密码，点击「登录并授权」。可以取消或暂不登录。客户端不需要本机 Portal、浏览器或回调端口。密码只用于当前登录，不写入连接配置。保持登录所需的刷新凭据由系统凭据库保护。
-4. 默认仅登录账号。需要同步时选择「同时授权连接库同步」，或者登录后点击「授权同步」并以同一账号确认。只登录时不会申请 Rift 业务权限。
-5. 首台设备设置名称，选择「设为首台设备」。其他设备登录同一账号并授权同步后，在主设备复制一次性连接库配对码，通过安全渠道交给新设备。该码以 `rift2.` 开头，有效期 10 分钟。新邀请会替换旧邀请。每个个人空间最多 24 台设备。
+桌面打开「连接中心 → 账号与同步」，手机点主机页的账号图标。Rift 0.5.0 使用 Reign 公共 SDK `v0.5.1-pre.1`，可按管理员给的信息选择入口。
+
+| 收到的内容 | 操作和核验 |
+| --- | --- |
+| 通用码或链接 | 粘贴完整链接，保留 `#sha256=` 后的指纹。手机也可以「扫码添加」或从图片识别。核对地址、根证书指纹和来源后点「信任并继续」 |
+| 设备专属码或链接 | 在接收设备点「设备公钥 → 复制公钥」，只把这 43 位公钥交给管理员。用同一设备扫码或粘贴，核对入口 ID、配对指纹和来源后确认 |
+| 裸地址与单独提供的指纹 | 例如 `route://home.example` 或 `route://[fd00::50]:8788`，默认端口 8788。只填写地址，首次探测后需输入从独立可信渠道获得的 64 位 SHA-256 指纹。根证书更换时通过「重新核对指纹」确认 |
+
+扫码和粘贴都先在本机预览，确认前不连接目标。来源不明时请取消。服务器验证通过后才会显示密码框。链接损坏、指纹不匹配、错设备、专属码过期或版本回退时会停止，不会删除链接片段改为直连。
+
+设备密钥由 SDK 在本机生成。私钥与最新配对文件、指纹及版本记录一起受本机系统凭据保护，Windows 在凭据管理器保存加密密钥，在本机保存加密后的设备记录。重启沿用原配对。退出登录会撤销账号授权，保留本机的服务器信任和设备身份。换设备后请使用新设备的公钥重新申请专属码。Route 设备私钥与 SSH 密钥、连接库同步密钥相互独立，不进入连接库。
+
+### 账号和连接库分别授权
+
+1. 核对应用名和授权项3. 核对应用名和授权项，在 Rift 中输入账号、密码，点击「登录并授权」。可以取消或暂不登录。客户端不需要本机 Portal、浏览器或回调端口。密码只用于当前登录，不写入连接配置。保持登录所需的刷新凭据由系统凭据库保护。
+2. 默认仅登录账号。需要同步时选择「同时授权连接库同步」，或者登录后点击「授权同步」并以同一账号确认。只登录时不会申请 Rift 业务权限。
+3. 首台设备设置名称，选择「设为首台设备」。其他设备登录同一账号并授权同步后，在主设备复制一次性连接库配对码，通过安全渠道交给新设备。该码以 `rift2.` 开头，有效期 10 分钟。新邀请会替换旧邀请。每个个人空间最多 24 台设备。
+
+### 常见问题
+
+- 使用专属码时，先在接收设备上生成公钥。管理员更换目标或轮换叶证书后，请为原设备重新签发。同一设备身份已绑定的入口 ID 或签发身份变化时，原配对不会被新链接静默覆盖。
+- 在 Windows 终端执行 `docker compose` 时若出现 `no configuration file provided: not found`，请检查命令在哪台机器、哪个目录执行。在实际部署 Reign 的主机上进入含 `compose.yaml` 的目录。使用离线包时也可以从解压目录运行 `docker compose -f ./deploy/compose.yaml ps`，确认服务后再执行管理命令。首次初始化管理端的 `setup-code` 不能用作客户端连接码。
 
 ## 同步哪些内容
 
-Rift 0.4.0 在连接库里加入了登录凭据。先将同一空间下的客户端都更新到 0.4.0 或更新版本。旧连接库可直接读取。第一次写入凭据后，0.3.0 会拒绝含有新字段的文档，避免把新凭据覆盖掉。已经部署 Reign v3 的管理员只需要更新 Rift 服务包，数据库结构和发布公钥保持不变。
+Rift 0.4.0 在连接库里加入了登录凭据。先将同一空间下的客户端都更新到 0.4.0 或更新版本。旧连接库可直接读取。第一次写入凭据后，0.3.0 会拒绝含有新字段的文档，避免把新凭据覆盖掉。已有 Reign v3 实例的管理员请先将宿主更新到 v0.5.1-pre.1 或支持本包的兼容版本，再导入 Rift 0.5.0 服务包。数据库结构和发布公钥保持不变。
 
 1. 先在主设备核对「同步设备」。只把信任的设备加入个人空间。
 2. 在保存了密码的设备上点「立即同步」。首次合并会提示同步范围。如果系统凭据库锁定，解锁后再试。
@@ -55,21 +72,22 @@ Rift 0.4.0 在连接库里加入了登录凭据。先将同一空间下的客户
 
 ## 管理员部署
 
-按 [Reign 部署手册](https://github.com/R-Open-Source/Reign/blob/v0.5.0-pre.1/docs/deployment.md) 准备 Reign v0.5.0-pre.1 和 PostgreSQL 17 或 18。Rift 只用受管数据库，无需对象存储。服务器证书、数据库地址、管理权限都由 Reign 持有。Rift 不需要独立容器、业务端口或额外的数据库配置。
+按 [Reign 部署手册](https://github.com/R-Open-Source/Reign/blob/v0.5.1-pre.1/docs/deployment.md) 准备 Reign v0.5.1-pre.1 和 PostgreSQL 17 或 18。Rift 只用受管数据库，无需对象存储。服务器证书、数据库地址、管理权限都由 Reign 持有。Rift 不需要独立容器、业务端口或额外的数据库配置。
 
 1. 从可信来源核对 [Rift 发布公钥](../server/reign/publisher.pub)。在 Reign 的 `REIGN_PUBLISHERS` 中追加该公钥，保留其他软件的发布者。多把公钥用英文逗号分隔。
 2. 在 [Rift 预发布页](https://github.com/R-Open-Source/Rift/releases) 下载与 **Reign 进程** CPU 匹配的 Linux amd64 或 arm64 签名服务包，在管理后台的服务中心导入。若使用签名目录，把 `catalog.rgi` 和两个原名服务包放在同一 HTTPS 目录，按 Reign 文档配置目录地址。GitHub Release 带重定向的下载链接适合手动导入。
-3. 为客户端开放 Route 入口。首次核验需要 TCP 可达。登录终端所在局域网的示例地址是 `192.168.1.50:8788`。在管理员的可信终端运行下列命令，分发实际地址和指纹。
+3. 为客户端开放 Route 入口。首次核验需要 TCP 可达。登录终端所在局域网的示例地址是 `192.168.1.50:8788`。在 Reign「连接客户端」里选好公网或内网地址，再分享通用码或按接收设备公钥签发专属码。用命令行时，请在含 `compose.yaml` 的部署目录运行。离线部署包的该目录为 `deploy`。以下命令依次获取手动核对信息和完整通用链接。
 
 ```sh
 docker compose exec -T reign /reign route-info --address 192.168.1.50:8788
+docker compose exec -T reign /reign route-info --address 192.168.1.50:8788 --format link
 ```
 
 ### 从 Reign v0.4 升级
 
 **请先备份，并在独立副本验证恢复。** 旧 SQLite 服务包不能直接装到 Reign v3，旧浏览器授权也不会传给新地址。
 
-1. 按 [Reign 的 SQLite 离线迁移步骤](https://github.com/R-Open-Source/Reign/blob/v0.5.0-pre.1/docs/recovery.md#从-sqlite-离线迁移) 把旧实例导出并导入空的 PostgreSQL 实例。保留原 issuer、服务 ID、账号身份、空间、信任根和发布者。
+1. 按 [Reign 的 SQLite 离线迁移步骤](https://github.com/R-Open-Source/Reign/blob/v0.5.1-pre.1/docs/recovery.md#从-sqlite-离线迁移) 把旧实例导出并导入空的 PostgreSQL 实例。保留原 issuer、服务 ID、账号身份、空间、信任根和发布者。
 2. 在新实例安装更高版本的 Rift v3 服务包。宿主在候选库提供旧表行。Rift 从 `data_version = 1` 导入到 2，在同一事务里恢复空间身份、加密文档、设备、邀请和幂等回执。遇到不支持的格式、未知表、缺失关联或剩余行会终止切换。
 3. 在原设备重新核对服务器并登录，明确授权同步。只有个人空间和同步服务身份与旧记录一致，且设备仍被授权并能解密设备目录时，才会沿用原 Reign 设备身份。旧记录保留。独立 RiftServer 的数据不在此迁移范围内。
 4. 先检查设备列表、版本和本地连接，再手动合并。恢复备份会撤销已有授权。客户端会阻止低版本连接库自动覆盖本机。
@@ -102,4 +120,4 @@ signer="$HOME/Library/Application Support/Rift/Signing/Reign/RiftReignSigner"
 "$signer" publish server/reign "$builds" "$output"
 ```
 
-在线客户端及受管服务使用官方 Route Runtime v1.0.0-pre.2。分发时附带 [链接许可](../ROUTE-EXCEPTION)、[SDK 版本](route/UPSTREAM)、[运行库许可](route/BINARY-LICENSE) 和 [第三方声明](route/THIRD-PARTY-NOTICES)。
+在线客户端及受管服务使用官方 Route Runtime v1.0.0-pre.3。分发时附带 [链接许可](../ROUTE-EXCEPTION)、[SDK 版本](route/UPSTREAM)、[运行库许可](route/BINARY-LICENSE) 和 [第三方声明](route/THIRD-PARTY-NOTICES)。

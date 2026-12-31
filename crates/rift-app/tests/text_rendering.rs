@@ -323,6 +323,19 @@ fn main() {
         );
         assert_glyph_rasterizes(&platform_ts, &text_system, family, 'M', 14.);
     }
+    let prompt_family = platform_ts
+        .all_font_names()
+        .into_iter()
+        .find(|n| {
+            matches!(
+                n.as_str(),
+                "JetBrainsMono Nerd Font Mono" | "JetBrainsMono NFM"
+            )
+        })
+        .expect("missing bundled prompt font");
+    for ch in ['m', '\u{f17a}', '\u{f07b}', '\u{f024b}'] {
+        assert_glyph_rasterizes(&platform_ts, &text_system, &prompt_family, ch, 14.);
+    }
     #[cfg(target_os = "macos")]
     check_font_library(&mut cx, has_renderer);
 

@@ -21,10 +21,11 @@ snow = { version = "0.10.3", default-features = false, features = ["std", "ring-
 zeroize = { workspace = true, features = ["derive"] }
 rift-core = { workspace = true, optional = true }
 rift-library = { workspace = true, optional = true }
+reign-link = { workspace = true, optional = true }
 reign-client = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["sync", "macros"] }
 uuid = { workspace = true, optional = true }
 
 [features]
 default = []
-client = ["dep:reign-client", "dep:rift-core", "dep:rift-library", "dep:tokio", "dep:uuid"]
+client = ["dep:reign-link", "dep:reign-client", "dep:rift-core", "dep:rift-library", "dep:tokio", "dep:uuid"]
